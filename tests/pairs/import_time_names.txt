@@ -247,11 +247,11 @@ else:
 def pick(x):
     return asyncio.gather(fetch(x))
 === expect
-m.check_word: same_error
+m.check_word: output_changed
 m.given_check: same
 m.given_word: outside_changed
 m.given_save: same
 m.given_ask: outside_changed
 m.given_module: outside_changed
-m.given_plain: unknown
+m.given_plain: same
 m.pick: unknown

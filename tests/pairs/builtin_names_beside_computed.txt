@@ -1,0 +1,43 @@
+Names of builtins in a module that sets attributes of modules by
+computed names.
+=== base m.py
+import sys
+
+def patch(parent, tail, value):
+    setattr(sys.modules[parent], tail, value)
+
+def cached(func):
+    def wrapped(self):
+        try:
+            return getattr(self, "x")
+        except AttributeError:
+            return func(self)
+    return wrapped
+
+def use(n):
+    return cached, n
+
+def other(n):
+    return n + 1
+=== head m.py
+import sys
+
+def patch(parent, tail, value):
+    setattr(sys.modules[parent], tail, value)
+
+def cached(func):
+    def wrapped(self):
+        try:
+            return getattr(self, "x")
+        except AttributeError:
+            return func(self)
+    return wrapped
+
+def use(n):
+    out = (cached, n)
+    return out
+
+def other(n):
+    return n + 2
+=== expect
+m.use: same

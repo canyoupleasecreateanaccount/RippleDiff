@@ -78,6 +78,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "copy.deepcopy",
     "json.dumps",
     "json.loads",
+    "ast.literal_eval",
     "dataclasses.replace",
     "dataclasses.asdict",
     "dataclasses.astuple",
@@ -1159,6 +1160,22 @@ impl Interp<'_> {
                     ))),
                 }
             }
+            // Of a text that is no plain data the error's text is not known.
+            "ast.literal_eval" => {
+                let made = match args.as_slice() {
+                    [Value::Str(text)] => super::literal_text(text),
+                    _ => None,
+                };
+                match made {
+                    Some(v) => Ok(Some(v)),
+                    None => {
+                        let args: Vec<Val> = args.into_iter().map(Some).collect();
+                        let named: Vec<(String, Val)> =
+                            kwargs.into_iter().map(|(k, v)| (k, Some(v))).collect();
+                        Ok(self.external_call("ast.literal_eval", &args, &named))
+                    }
+                }
+            }
             "json.loads" => {
                 let text = match args.as_slice() {
                     [Value::Str(s)] => s.to_string(),
@@ -1268,28 +1285,61 @@ impl Interp<'_> {
                     ));
                 }
                 if def
-                    .fields
+                    .taken()
                     .iter()
                     .any(|f| matches!(f.default, super::super::enums::FieldDefault::Opaque))
                 {
                     return Ok(self.unknown("replace() on a dataclass with field() options is outside the simulation subset"));
                 }
                 let mut new_kwargs: Vec<(String, Val)> = Vec::new();
-                for field in &def.fields {
+                for field in def.taken() {
+                    if field.no_init && !def.attrs {
+                        if kwargs.iter().any(|(k, _)| *k == field.name) {
+                            return Err(type_error(format!(
+                                "field {} is declared with init=False, it cannot be specified with replace()",
+                                field.name
+                            )));
+                        }
+                        continue;
+                    }
                     let v = match kwargs.iter().find(|(k, _)| *k == field.name) {
                         Some((_, v)) => v.clone(),
-                        None => match o.attrs.borrow().iter().find(|(k, _)| *k == field.name) {
-                            Some((_, v)) => v.clone(),
-                            None => {
-                                return Ok(self.unknown(format!("field {} is not set", field.name)));
+                        None => {
+                            let required = super::super::enums::FieldDefault::Required;
+                            if field.init_only && field.default == required {
+                                return Err(type_error(format!(
+                                    "InitVar '{}' must be specified with replace()",
+                                    field.name
+                                )));
                             }
-                        },
+                            let held = o
+                                .attrs
+                                .borrow()
+                                .iter()
+                                .find(|(k, _)| *k == field.name)
+                                .map(|(_, v)| v.clone());
+                            match held {
+                                Some(v) => v,
+                                // The default, an attribute of the class.
+                                None if field.init_only
+                                    && let Some(Some(v)) =
+                                        self.get_attribute(&args[0], &field.name, depth)? =>
+                                {
+                                    v
+                                }
+                                None => {
+                                    return Ok(
+                                        self.unknown(format!("field {} is not set", field.name))
+                                    );
+                                }
+                            }
+                        }
                     };
                     new_kwargs.push((field.name.clone(), Some(v)));
                 }
                 if let Some((k, _)) = kwargs
                     .iter()
-                    .find(|(k, _)| !def.fields.iter().any(|f| f.name == *k))
+                    .find(|(k, _)| !def.taken().iter().any(|f| f.name == *k))
                 {
                     return Err(type_error(format!(
                         "{}.__init__() got an unexpected keyword argument '{k}'",
@@ -1421,7 +1471,13 @@ impl Interp<'_> {
                     .find(|(k, _)| *k == f)
                     .map(|(_, x)| x.clone())
                 else {
-                    return Ok(self.unknown(format!("field {f} is not set")));
+                    return match o.unknown_reason(&f) {
+                        Some(why) => Ok(self.unknown(why)),
+                        None => Err(Abort::Raise {
+                            exc: "AttributeError".into(),
+                            msg: self.no_attribute(o, &f),
+                        }),
+                    };
                 };
                 let Some(x) = self.as_plain(&x, dict, level + 1)? else {
                     return Ok(None);

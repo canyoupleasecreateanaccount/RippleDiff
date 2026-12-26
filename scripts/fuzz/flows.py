@@ -37,7 +37,7 @@ NEW_LIST = ["[{x}]"] * 6 + [
     "list(map(lambda q: q, [{x}]))",
     "collections.deque([{x}])",
     "copy.copy([{x}])",
-    "sorted([{x}], key=id)",
+    "sorted([{x}], key=bool)",
     "[q for q in [{x}]]",
     "[{x}] * 2",
     "[*({x},)]",
@@ -73,7 +73,7 @@ LIST_ITEM = ["{e}[0]"] * 5 + [
     "next(itertools.chain({e}, []))",
     "next(enumerate({e}))[1]",
     "next(zip({e}, [0]))[0]",
-    "max({e}, key=id)",
+    "max({e}, key=bool)",
     "functools.reduce(lambda p, q: p, {e})",
     "copy.copy({e})[0]",
     "[q for q in {e}][0]",
@@ -111,12 +111,12 @@ KEPT = [
     ("functools.partial(operator.itemgetter(0), [{e}])", "{h}()"),
     ("[{e}].copy", "{h}()[0]"),
     ("dict(a={e})", "{h}['a']"),
-    ("max({e}, {e}, key=id)", "{h}"),
+    ("max({e}, {e}, key=bool)", "{h}"),
 ]
 KEPT_LIST = [
     ("{e}.__getitem__", "{h}(0)"),
     ("functools.partial(operator.getitem, {e}, 0)", "{h}()"),
-    ("functools.partial(max, {e}, key=id)", "{h}()"),
+    ("functools.partial(max, {e}, key=bool)", "{h}()"),
     ("{e}.copy", "{h}()[0]"),
     ("{e}.__iter__", "next({h}())"),
 ]

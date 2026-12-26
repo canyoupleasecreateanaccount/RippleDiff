@@ -1,0 +1,125 @@
+Modules of the code given as values: the same where their text and that
+of all the modules they import is.
+=== base plain.py
+"""Unchanged, imports nothing that changed."""
+import os
+import leaf
+
+def run(x):
+    return leaf.LIMIT + x
+=== base leaf.py
+LIMIT = 3
+=== base over.py
+"""Unchanged itself."""
+def run(x):
+    import inner
+    return inner.scale(x)
+=== base inner.py
+def scale(x):
+    return x * 2
+=== base dyn.py
+import importlib
+
+def run(name):
+    return importlib.import_module(name)
+=== base m.py
+import dyn
+import inner
+import over
+import plain
+
+ACTIVE = None
+
+def a1(n):
+    return plain, n
+
+def a2(n):
+    return over, n
+
+def a3(n):
+    return inner, n
+
+def a4(n):
+    return dyn, n
+
+def a5(n):
+    global ACTIVE
+    ACTIVE = plain
+    return n
+
+def a6(n):
+    global ACTIVE
+    ACTIVE = over
+    return n
+
+def a7(n):
+    return {"backend": plain, "n": n}
+=== head plain.py
+"""Unchanged, imports nothing that changed."""
+import os
+import leaf
+
+def run(x):
+    return leaf.LIMIT + x
+=== head leaf.py
+LIMIT = 3
+=== head over.py
+"""Unchanged itself."""
+def run(x):
+    import inner
+    return inner.scale(x)
+=== head inner.py
+def scale(x):
+    return x * 3
+=== head dyn.py
+import importlib
+
+def run(name):
+    return importlib.import_module(name)
+=== head m.py
+import dyn
+import inner
+import over
+import plain
+
+ACTIVE = None
+
+def a1(n):
+    out = (plain, n)
+    return out
+
+def a2(n):
+    out = (over, n)
+    return out
+
+def a3(n):
+    out = (inner, n)
+    return out
+
+def a4(n):
+    out = (dyn, n)
+    return out
+
+def a5(n):
+    global ACTIVE
+    ACTIVE = plain
+    out = n
+    return out
+
+def a6(n):
+    global ACTIVE
+    ACTIVE = over
+    out = n
+    return out
+
+def a7(n):
+    out = {"backend": plain, "n": n}
+    return out
+=== expect
+m.a1: same
+m.a2: outside_changed
+m.a3: outside_changed
+m.a4: unknown
+m.a5: same
+m.a6: outside_changed
+m.a7: same

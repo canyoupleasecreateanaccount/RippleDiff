@@ -79,6 +79,8 @@ complete report still leaves out (changelog, 0.9.0):
 - Calls of a library's object whose method has the name of a changed
   function (`client.send(...)`) when nothing says what `client` is
   (sendgrid, PyHive).
+- `operator.methodcaller("m", 1)(C(field=v))` with a container class of the
+  repository: what the method gives is not linked to the object.
 
 ## From the work on UNKNOWN cases
 
@@ -112,6 +114,14 @@ complete report still leaves out (changelog, 0.9.0):
 - `copy.copy()` of an object whose class overrides the methods that store
   its items (`append`, `__setitem__`); the same item popped and added again
   while an `OrderedDict` is iterated, which CPython notices.
+- A loop over a value from outside has at most one item, also when code of
+  the repository then unpacks or indexes what it made of the items
+  (`a, b = [int(x) for x in text.split(",")]`): the run ends with "not
+  enough values to unpack" where the program would go on. 227 of 57,000
+  cases on 16 pilot commits.
+- `dataclasses.fields(obj)`, `io.StringIO(text).readline` as a value,
+  `exec`, `globals()`, `reversed()` of a value from outside,
+  `list.insert` with an index from outside.
 
 ## From the work on UNKNOWN cases
 
@@ -740,7 +750,7 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   set by custom exception constructors beyond `args`.
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
-- More of the standard library: `ChainMap`, `fractions.Fraction`,
+- More of the standard library: `fractions.Fraction`,
   `urllib.parse`, `pathlib.Path`, `array`; `sort_keys` with keys of mixed
   kinds (CPython's error text depends on its sort's comparison order).
 - `asyncio` beyond `sleep` and the primitives of one task (`gather`,

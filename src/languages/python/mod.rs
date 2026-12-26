@@ -5284,7 +5284,14 @@ fn build_flow(
             Some((format!("{class}.{name}"), p.1.clone()))
         })
         .collect();
-    record_links(&mut g, &made, &slots, &selves, enums, side.prefix());
+    // Parameter number `i` of the `__post_init__` of a class, after `self`.
+    let hook_param = |class: &str, i: usize| {
+        let (symbol, _) = enums.find_method(class, "__post_init__")?;
+        let c = callables.get(&symbol)?;
+        Some(infos.get(&c.id)?.params.get(i + 1)?.1.clone())
+    };
+    let prefix = side.prefix();
+    record_links(&mut g, &made, &slots, &selves, enums, prefix, &hook_param);
     self_attributes(
         &mut g,
         &selves,
@@ -6774,7 +6781,7 @@ fn instance_class<'r>(enums: &'r enums::EnumIndex, module: &str, text: &str) -> 
 /// of the class and its bases, and through parameters annotated with them.
 /// The object itself may get there through code outside the analyzed code.
 /// One a class of other code defines (a model of pydantic or Django) keeps
-/// the arguments by their names.
+/// the arguments by their names. An `InitVar` is given to `__post_init__`.
 fn record_links(
     g: &mut FlowGraph,
     made: &[(&str, &str)],
@@ -6782,6 +6789,7 @@ fn record_links(
     selves: &[MethodSelf],
     enums: &enums::EnumIndex,
     prefix: &str,
+    hook_param: &dyn Fn(&str, usize) -> Option<String>,
 ) {
     if made.is_empty() {
         return;
@@ -6809,14 +6817,17 @@ fn record_links(
     for (call, class) in made {
         let record = &enums.records[*class];
         let given: Vec<&str> = record
-            .fields
+            .taken()
             .iter()
             .filter(|f| !f.no_init)
             .map(|f| f.name.as_str())
             .collect();
         let plain = record.kind == enums::RecordKind::Plain;
-        let by_place = record.fields.iter().filter(|f| !f.no_init && !f.kw_only);
+        let by_place = record.taken().iter().filter(|f| !f.no_init && !f.kw_only);
         let by_place: Vec<&str> = by_place.map(|f| f.name.as_str()).collect();
+        let handed: Vec<&str> = (record.taken().iter().filter(|f| f.init_only))
+            .map(|f| f.name.as_str())
+            .collect();
         for slot in slots.get(*call).into_iter().flatten() {
             let index = slot.strip_prefix("args[").and_then(|s| s.strip_suffix(']'));
             let fields = match (index, slot.strip_prefix("kw:")) {
@@ -6830,6 +6841,13 @@ fn record_links(
                 _ => Vec::new(),
             };
             for field in fields {
+                if let Some(i) = handed.iter().position(|f| *f == field) {
+                    if let Some(p) = hook_param(class, i) {
+                        let to = link(call, &p, EdgeKind::ArgToParam, Some(slot.clone()));
+                        g.links.push(to);
+                    }
+                    continue;
+                }
                 let hub = format!("{prefix}:hub:field:{class}.{field}");
                 if !g.hubs.contains(&hub) {
                     let classes = std::iter::once(*class).chain(record.bases.iter().map(|b| &**b));

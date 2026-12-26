@@ -1,0 +1,84 @@
+The same with a loop over patterns in what the generator calls.
+=== base m.py
+import re
+import urllib.request
+
+class Lazy:
+    def __init__(self, gen):
+        self.gen = gen
+        self.items = []
+
+def page(url):
+    text = urllib.request.urlopen(url).read().decode()
+    for p in [r"window\[['\"]yt['\"]]\s*=\s*", r"yt\s*=\s*"]:
+        found = re.compile(p).search(text)
+        if found:
+            break
+    if not found:
+        raise ValueError("no x")
+    return found.group(1)
+
+class Channel:
+    def __init__(self, url: str):
+        self.url = url
+
+    def pages(self):
+        for n in ("a", "b"):
+            yield page(self.url + n)
+
+    def g1(self):
+        return self.pages()
+
+    def g2(self):
+        return Lazy(self.pages())
+
+    def g3(self):
+        return list(self.pages())
+
+    def g4(self):
+        return [Lazy(self.pages())]
+=== head m.py
+import re
+import urllib.request
+
+class Lazy:
+    def __init__(self, gen):
+        self.gen = gen
+        self.items = []
+
+def page(url):
+    text = urllib.request.urlopen(url).read().decode()
+    for p in [r"window\[['\"]yt['\"]]\s*=\s*", r"yt\s*=\s*"]:
+        found = re.compile(p).search(text)
+        if found:
+            break
+    if not found:
+        raise ValueError("no x here")
+    return found.group(1)
+
+class Channel:
+    def __init__(self, url: str):
+        self.url = url
+
+    def pages(self):
+        for n in ("a", "b"):
+            yield page(self.url + n)
+
+    def g1(self):
+        return self.pages()
+
+    def g2(self):
+        return Lazy(self.pages())
+
+    def g3(self):
+        return list(self.pages())
+
+    def g4(self):
+        return [Lazy(self.pages())]
+=== expect
+m.page: same same_error
+m.Channel.pages: same
+m.Channel.g1: same
+m.Channel.g2: same
+m.Channel.g3: same same_error
+m.Channel.g4: same

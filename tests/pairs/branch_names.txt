@@ -126,6 +126,13 @@ def closure(k):
         return list(k)
     n = 1
     return {"run": run, "n": n}
+
+
+def set_by_code(k):
+    def run():
+        return made(k)
+    n = 1
+    return {"run": run, "n": n}
 === base s.py
 import remote
 from star import *
@@ -262,6 +269,13 @@ def closure(k):
         return list(k)
     n = 2 - 1
     return {"run": run, "n": n}
+
+
+def set_by_code(k):
+    def run():
+        return made(k)
+    n = 2 - 1
+    return {"run": run, "n": n}
 === head s.py
 import remote
 from star import *
@@ -288,6 +302,7 @@ m.handler_new_import: outside_changed
 m.handler_new_function: outside_changed
 m.handler_new_branch: outside_changed
 d.closure: same
-e.closure: unknown
+e.closure: same
+e.set_by_code: unknown
 s.closure: same
 h.closure: outside_changed

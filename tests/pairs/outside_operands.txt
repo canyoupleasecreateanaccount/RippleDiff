@@ -1,0 +1,420 @@
+Operators, `%`, slices and text methods with values from outside.
+=== base m.py
+import csv
+import dataclasses
+import io
+import sys
+
+import click
+import foreign
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Gen:
+    options: str
+    tick: int = field(init=False)
+    notes: list = field(init=False)
+    sync: "Sync" = field(init=False)
+
+    def start(self, n):
+        self.tick = n
+        self.notes = []
+        self.sync = Sync(n)
+
+    def shifted(self, x):
+        return x + self.tick, limit()
+
+    def left(self):
+        return [n for n in self.notes], limit()
+
+    def at(self, x):
+        return self.sync.at(x), limit()
+
+
+class Sync:
+    def __init__(self, n):
+        self.n = n
+
+    def at(self, x):
+        return self.n * x
+
+
+class Parser:
+    def __init__(self, n):
+        self.n = n
+
+
+def limit():
+    return 1
+
+
+def get_parser():
+    try:
+        return get_parser.cache
+    except AttributeError:
+        get_parser.cache = Parser(3)
+        return get_parser.cache
+
+
+def a01():
+    return get_parser().n, limit()
+
+
+def a02():
+    g = Gen("x")
+    try:
+        g.tick
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def a03():
+    g = Gen("x")
+    return repr(g), limit()
+
+
+def a04():
+    return len(sys.argv), sys.argv[1:], limit()
+
+
+def a05():
+    return " ".join(sys.argv), sys.argv[0], limit()
+
+
+def a06():
+    if "--x" in sys.argv:
+        return 5, limit()
+    return 6, limit()
+
+
+def a07(xs, a, b):
+    ys = foreign.load(xs)
+    ys[a:b] = [1, 2]
+    return ys, limit()
+
+
+def a08():
+    xs = [1, 2, 3]
+    a = foreign.at(1)
+    b = foreign.at(2)
+    xs[a:b] = [4]
+    return xs, limit()
+
+
+def a09():
+    xs = [1, 2, 3]
+    a = foreign.at(1)
+    b = foreign.at(2)
+    return xs[a:b], limit()
+
+
+@click.group()
+@click.option("--x")
+def cli(x):
+    return x
+
+
+def a10(v):
+    cli.params[0].default = v
+    return limit()
+
+
+def a11(v):
+    foreign.setting = v
+    return foreign.setting, limit()
+
+
+def a12():
+    return float(foreign.load(1)), limit()
+
+
+def a13():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".replace("a", a), "a-b".replace(str(a), str(b)), "a-b".replace(a, "x"), limit()
+
+
+def a14():
+    get = foreign.load(1).__getitem__
+    return get("a"), limit()
+
+
+def a15():
+    text = foreign.read()
+    return [row[0] for row in csv.reader(io.StringIO(text), delimiter=",")], limit()
+
+
+def a16():
+    f = io.StringIO(foreign.read())
+    return foreign.tokens(f.readline), limit()
+
+
+def a17():
+    f = io.StringIO("a\nb")
+    return foreign.tokens(f.readline), limit()
+
+
+def a18():
+    xs = [str(foreign.load(1)), str(foreign.load(2)), "a"]
+    return sorted(xs), limit()
+
+
+def a19():
+    d = {"a": 1, foreign.load(1): 2}
+    d[foreign.load(2)] = 3
+    return d, limit()
+
+
+def a20():
+    s = {(foreign.load(1), 1), (foreign.load(2), 2)}
+    return s, limit()
+
+
+def a21():
+    s = {(foreign.load(1), 1), (foreign.load(2), 1)}
+    return s, limit()
+
+
+def a22():
+    text = foreign.read()
+    return [line for line in io.StringIO(text)], io.StringIO(text).read(), limit()
+
+
+def a23():
+    xs = [foreign.load(1), foreign.load(2), foreign.load(3)]
+    return max(xs), min(xs), limit()
+
+
+def a24():
+    a = set(foreign.load(1))
+    b = set(foreign.load(2))
+    return sorted(a - b), a | b, a & b, limit()
+
+
+def a25(names):
+    return csv.DictReader(io.StringIO(foreign.read())).fieldnames, limit()
+=== head m.py
+import csv
+import dataclasses
+import io
+import sys
+
+import click
+import foreign
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Gen:
+    options: str
+    tick: int = field(init=False)
+    notes: list = field(init=False)
+    sync: "Sync" = field(init=False)
+
+    def start(self, n):
+        self.tick = n
+        self.notes = []
+        self.sync = Sync(n)
+
+    def shifted(self, x):
+        return x + self.tick, limit()
+
+    def left(self):
+        return [n for n in self.notes], limit()
+
+    def at(self, x):
+        return self.sync.at(x), limit()
+
+
+class Sync:
+    def __init__(self, n):
+        self.n = n
+
+    def at(self, x):
+        return self.n * x
+
+
+class Parser:
+    def __init__(self, n):
+        self.n = n
+
+
+def limit():
+    return 2
+
+
+def get_parser():
+    try:
+        return get_parser.cache
+    except AttributeError:
+        get_parser.cache = Parser(3)
+        return get_parser.cache
+
+
+def a01():
+    return get_parser().n, limit()
+
+
+def a02():
+    g = Gen("x")
+    try:
+        g.tick
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def a03():
+    g = Gen("x")
+    return repr(g), limit()
+
+
+def a04():
+    return len(sys.argv), sys.argv[1:], limit()
+
+
+def a05():
+    return " ".join(sys.argv), sys.argv[0], limit()
+
+
+def a06():
+    if "--x" in sys.argv:
+        return 5, limit()
+    return 6, limit()
+
+
+def a07(xs, a, b):
+    ys = foreign.load(xs)
+    ys[a:b] = [1, 2]
+    return ys, limit()
+
+
+def a08():
+    xs = [1, 2, 3]
+    a = foreign.at(1)
+    b = foreign.at(2)
+    xs[a:b] = [4]
+    return xs, limit()
+
+
+def a09():
+    xs = [1, 2, 3]
+    a = foreign.at(1)
+    b = foreign.at(2)
+    return xs[a:b], limit()
+
+
+@click.group()
+@click.option("--x")
+def cli(x):
+    return x
+
+
+def a10(v):
+    cli.params[0].default = v
+    return limit()
+
+
+def a11(v):
+    foreign.setting = v
+    return foreign.setting, limit()
+
+
+def a12():
+    return float(foreign.load(1)), limit()
+
+
+def a13():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".replace("a", a), "a-b".replace(str(a), str(b)), "a-b".replace(a, "x"), limit()
+
+
+def a14():
+    get = foreign.load(1).__getitem__
+    return get("a"), limit()
+
+
+def a15():
+    text = foreign.read()
+    return [row[0] for row in csv.reader(io.StringIO(text), delimiter=",")], limit()
+
+
+def a16():
+    f = io.StringIO(foreign.read())
+    return foreign.tokens(f.readline), limit()
+
+
+def a17():
+    f = io.StringIO("a\nb")
+    return foreign.tokens(f.readline), limit()
+
+
+def a18():
+    xs = [str(foreign.load(1)), str(foreign.load(2)), "a"]
+    return sorted(xs), limit()
+
+
+def a19():
+    d = {"a": 1, foreign.load(1): 2}
+    d[foreign.load(2)] = 3
+    return d, limit()
+
+
+def a20():
+    s = {(foreign.load(1), 1), (foreign.load(2), 2)}
+    return s, limit()
+
+
+def a21():
+    s = {(foreign.load(1), 1), (foreign.load(2), 1)}
+    return s, limit()
+
+
+def a22():
+    text = foreign.read()
+    return [line for line in io.StringIO(text)], io.StringIO(text).read(), limit()
+
+
+def a23():
+    xs = [foreign.load(1), foreign.load(2), foreign.load(3)]
+    return max(xs), min(xs), limit()
+
+
+def a24():
+    a = set(foreign.load(1))
+    b = set(foreign.load(2))
+    return sorted(a - b), a | b, a & b, limit()
+
+
+def a25(names):
+    return csv.DictReader(io.StringIO(foreign.read())).fieldnames, limit()
+=== expect
+m.Gen.shifted: output_changed
+m.Gen.left: output_changed
+m.Gen.at: output_changed
+m.a01: output_changed
+m.a02: output_changed
+m.a03: same_error
+m.a04: output_changed
+m.a05: output_changed
+m.a06: output_changed
+m.a07: output_changed
+m.a08: unknown
+m.a09: output_changed
+m.a10: unknown
+m.a11: output_changed
+m.a12: output_changed
+m.a13: output_changed
+m.a14: output_changed
+m.a15: output_changed
+m.a16: output_changed
+m.a17: output_changed
+m.a18: output_changed
+m.a19: output_changed
+m.a20: output_changed
+m.a21: output_changed
+m.a22: output_changed
+m.a23: output_changed
+m.a24: output_changed
+m.a25: output_changed

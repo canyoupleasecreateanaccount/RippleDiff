@@ -432,6 +432,12 @@ class MutableMapping(Mapping):
         return default
 
 
+def _past_items(v, i):
+    # The simulation answers this itself for an item of a value from outside
+    # the analyzed code, which has one for every index.
+    return False
+
+
 class Sequence(Reversible, Collection):
     @abstractmethod
     def __getitem__(self, index):
@@ -442,6 +448,8 @@ class Sequence(Reversible, Collection):
         try:
             while True:
                 v = self[i]
+                if _past_items(v, i):
+                    return
                 yield v
                 i += 1
         except IndexError:

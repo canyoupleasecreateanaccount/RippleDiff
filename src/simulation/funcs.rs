@@ -136,6 +136,24 @@ pub struct Stubbed {
     pub args: Vec<Option<Value>>,
 }
 
+/// Whether two results hold other values from outside, by the names these
+/// have, and nothing else that is not known: no code, no attribute without
+/// a known value, no value made from one that is not known.
+pub fn other_outside_values(x: &Value, y: &Value) -> bool {
+    let names = |v: &Value| -> Vec<String> {
+        let held = value::held_externals(v);
+        let label = |v: &Value| match v {
+            Value::Object(o) => value::placeholder_label(&o.class).to_owned(),
+            other => other.to_string(),
+        };
+        held.iter().map(label).collect()
+    };
+    let (b, a) = (names(x), names(y));
+    let unknown = |n: &String| n.contains(value::UNKNOWN_ARGUMENT);
+    let open = |v: &Value| holds_code(v) || value::holds_unknown_attr(v);
+    b != a && !b.iter().chain(&a).any(unknown) && !open(x) && !open(y)
+}
+
 /// What one of the runs that gave the same did outside the analyzed code
 /// and the other did not: a call whose result nothing used (`requests.post`
 /// with another body), or one a stub gave the result of. `None`: nothing,
@@ -964,20 +982,8 @@ impl Cx<'_> {
                 unchanged(self.before, self.after, &b[value::RESULT_OF.len()..]).map(|_| true)
             }
             (Value::Func(f), Value::Func(g)) => self.same_func(f, g, depth).then_some(true),
-            // A module of the code given as a value: its text says whether
-            // it changed, not whether what it runs did.
-            (Value::Module(m), Value::Module(n)) if m == n => {
-                let text = |env: &dyn SimEnv| env.parsed_module(m).map(|p| p.text.clone());
-                match (text(self.before), text(self.after)) {
-                    // Outside the repository.
-                    (None, None) => return Some(true),
-                    (b, a) if b != a => {
-                        self.cause = Some(Cause::Changed(format!("the module {m}")));
-                    }
-                    _ => {}
-                }
-                None
-            }
+            // A module of the code given as a value.
+            (Value::Module(m), Value::Module(n)) if m == n => self.module_same(m).then_some(true),
             // A coroutine object not yet awaited (`asyncio.gather(fetch(a))`):
             // the same unchanged function called with the same arguments.
             (Value::Coro(c), Value::Coro(d)) => {
@@ -1044,10 +1050,7 @@ impl Cx<'_> {
                     (None, None) if followed(&g) && followed(&h) && g.kind == h.kind => {
                         let rest =
                             |g: &value::GenState| g.items[g.pos.min(g.items.len())..].to_vec();
-                        let ends = match (&g.end, &h.end) {
-                            (value::GenEnd::Raise(a, _), value::GenEnd::Raise(b, _)) => a == b,
-                            (a, b) => a == b,
-                        };
+                        let ends = g.end.is_like(&h.end);
                         match self.all(&rest(&g), &rest(&h), depth)? {
                             true if ends => Some(true),
                             _ => Some(false),
@@ -1151,7 +1154,7 @@ impl Cx<'_> {
                         self.cause = Some(Cause::Other(format!(
                             "{x} was made from a value that is not known"
                         )));
-                    } else if value::is_external(&o.class) && value::is_external(&p.class) {
+                    } else if value::is_placeholder(&o.class) && value::is_placeholder(&p.class) {
                         let b = value::placeholder_label(&o.class);
                         let a = value::placeholder_label(&p.class);
                         if self.outside.is_none() && outside::differ(b, a) {
@@ -1319,9 +1322,30 @@ impl Cx<'_> {
             {
                 Some(false)
             }
+            // Neither is a value ever equal to what holds it.
+            _ if self.holds(x, y) || self.holds(y, x) => Some(false),
             _ if holds_code(x) || holds_code(y) => None,
             _ => plain(x, y),
         }
+    }
+
+    /// Whether `x` is a container or an object of the analyzed code that
+    /// holds the value from outside `y`.
+    fn holds(&mut self, x: &Value, y: &Value) -> bool {
+        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_placeholder(&o.class));
+        let holder = match x {
+            Value::List(_) | Value::Tuple(_) | Value::Dict(_) => true,
+            Value::Object(_) => !outside(x),
+            _ => false,
+        };
+        if !holder || !outside(y) {
+            return false;
+        }
+        let (cause, named) = (self.cause.take(), self.outside.take());
+        let held = value::held_externals(x);
+        let found = held.iter().any(|v| self.same(v, y, 1) == Some(true));
+        (self.cause, self.outside) = (cause, named);
+        found
     }
 
     /// The code that surely changed in what the functions and classes of
@@ -2466,6 +2490,59 @@ impl Cx<'_> {
             "{full} is computed by other code at import time"
         )));
         None
+    }
+
+    /// Whether a module is the same in both versions with all it can run
+    /// and read: its text and that of every module of the code it imports,
+    /// also in functions, and what the import leaves in their names. Not
+    /// known where one of them imports by a computed name.
+    fn module_same(&mut self, name: &str) -> bool {
+        let sides = [self.before, self.after];
+        let mut todo = vec![name.to_owned()];
+        let mut seen = BTreeSet::new();
+        while let Some(m) = todo.pop() {
+            if !seen.insert(m.clone()) {
+                continue;
+            }
+            let (b, a) = match sides.map(|e| e.parsed_module(&m)) {
+                [Some(b), Some(a)] => (b, a),
+                // Outside the repository.
+                [None, None] => continue,
+                _ => {
+                    self.cause = Some(Cause::Changed(format!("the module {m}")));
+                    return false;
+                }
+            };
+            if b.text != a.text {
+                self.cause = Some(Cause::Changed(format!("the module {m}")));
+                return false;
+            }
+            if ["importlib", "__import__", "exec(", "runpy"]
+                .iter()
+                .any(|by_name| b.text.contains(by_name))
+            {
+                return false;
+            }
+            for env in sides {
+                todo.extend(env.enums().modules_imported(b, &m));
+            }
+        }
+        // Names of these modules that other code of the import sets.
+        let inside = |full: &str| {
+            full.match_indices('.')
+                .any(|(at, _)| seen.contains(&full[..at]))
+        };
+        let mut set: BTreeSet<&String> = BTreeSet::new();
+        for env in sides {
+            let e = env.enums();
+            set.extend(
+                (e.module_changed.iter())
+                    .chain(e.module_stored.keys())
+                    .chain(e.class_changed.keys())
+                    .filter(|full| inside(full)),
+            );
+        }
+        set.into_iter().all(|full| self.same_import_runs(full))
     }
 
     /// Whether the import runs the same code for the value of `full`, a

@@ -1,0 +1,132 @@
+Lists, tuples and sets built from a value from outside.
+=== base m.py
+import foreign
+
+
+def limit():
+    return 1
+
+
+def e01():
+    ext = foreign.load(1)
+    return list(ext), tuple(ext), set(ext), [1] + list(ext), (1,) + tuple(ext), {1} | set(ext), limit()
+
+
+def e02():
+    ext = foreign.load(1)
+    xs = [1] + list(ext)
+    xs.append(3)
+    xs.sort()
+    return xs, len(xs), limit()
+
+
+def e03():
+    ext = foreign.load(1)
+    xs = list(ext)
+    if xs:
+        return xs[0], limit()
+    return None, limit()
+
+
+def e04():
+    ext = foreign.load(1)
+    xs = [1] + list(ext)
+    if xs:
+        return xs[0], limit()
+    return None, limit()
+
+
+def e05(v):
+    ext = foreign.load(1)
+    n = [v]
+    n += ext
+    m = [v]
+    m.extend(ext)
+    return n, m, limit()
+
+
+def e06():
+    ext = foreign.load(1)
+    return isinstance(list(ext), list), isinstance([1] + list(ext), list), isinstance(set(ext), (list, tuple)), limit()
+
+
+def e07():
+    ext = foreign.load(1)
+    a, *b = [1] + list(ext)
+    return a, b, limit()
+
+
+def e08():
+    ext = foreign.load(1)
+    xs = [1, *[x for x in ext]]
+    return xs, limit()
+=== head m.py
+import foreign
+
+
+def limit():
+    return 2
+
+
+def e01():
+    ext = foreign.load(1)
+    return list(ext), tuple(ext), set(ext), [1] + list(ext), (1,) + tuple(ext), {1} | set(ext), limit()
+
+
+def e02():
+    ext = foreign.load(1)
+    xs = [1] + list(ext)
+    xs.append(3)
+    xs.sort()
+    return xs, len(xs), limit()
+
+
+def e03():
+    ext = foreign.load(1)
+    xs = list(ext)
+    if xs:
+        return xs[0], limit()
+    return None, limit()
+
+
+def e04():
+    ext = foreign.load(1)
+    xs = [1] + list(ext)
+    if xs:
+        return xs[0], limit()
+    return None, limit()
+
+
+def e05(v):
+    ext = foreign.load(1)
+    n = [v]
+    n += ext
+    m = [v]
+    m.extend(ext)
+    return n, m, limit()
+
+
+def e06():
+    ext = foreign.load(1)
+    return isinstance(list(ext), list), isinstance([1] + list(ext), list), isinstance(set(ext), (list, tuple)), limit()
+
+
+def e07():
+    ext = foreign.load(1)
+    a, *b = [1] + list(ext)
+    return a, b, limit()
+
+
+def e08():
+    ext = foreign.load(1)
+    xs = [1, *[x for x in ext]]
+    return xs, limit()
+=== expect
+m.e01: output_changed
+m.e02: output_changed
+m.e03: output_changed
+m.e04: output_changed
+m.e05: output_changed
+m.e06: output_changed
+m.e07: output_changed
+m.e08: output_changed

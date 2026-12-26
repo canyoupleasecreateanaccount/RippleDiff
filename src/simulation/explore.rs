@@ -1651,6 +1651,11 @@ fn record_fields(
     if RECORD_DEPTH.with(|d| d.get()) >= 2 {
         return None;
     }
+    // What only `__post_init__` gets (`InitVar`), when it runs.
+    let hooked = |e: &&dyn SimEnv| e.enums().find_method(class, "__post_init__").is_some();
+    if envs.iter().any(hooked) && !def.given.is_empty() {
+        def.fields = std::mem::take(&mut def.given);
+    }
     // A field only one version has, with a default (`py_out_param: bool =
     // False` added by the change): it keeps that default, so both versions
     // build the same object, as a constructor parameter only one version
@@ -1660,7 +1665,7 @@ fn record_fields(
             || envs.iter().all(|e| {
                 e.enums()
                     .module_record(class)
-                    .is_none_or(|d| d.fields.iter().any(|g| g.name == f.name))
+                    .is_none_or(|d| d.taken().iter().any(|g| g.name == f.name))
             })
     });
     RECORD_DEPTH.with(|d| d.set(d.get() + 1));
@@ -1700,12 +1705,12 @@ fn made_by_call(class: &str, def: &RecordDef, envs: &[&dyn SimEnv]) -> bool {
     let takes = |e: &&dyn SimEnv| {
         e.enums()
             .module_record(class)
-            .is_none_or(|d| (def.fields.iter()).all(|f| d.fields.iter().any(|g| g.name == f.name)))
+            .is_none_or(|d| (def.fields.iter()).all(|f| d.taken().iter().any(|g| g.name == f.name)))
     };
     let computed = |e: &&dyn SimEnv| {
         e.enums().module_record(class).is_some_and(|d| {
             let known = |name: &str| def.fields.iter().any(|f| f.name == name);
-            (d.fields.iter())
+            (d.taken().iter())
                 .any(|f| !known(&f.name) && !matches!(f.default, FieldDefault::Literal(_)))
         })
     };
@@ -1742,14 +1747,15 @@ fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: bool) -> 
         frozen: def.frozen,
         eq: def.eq,
         order: def.order,
-        fields: def.fields.iter().map(|f| f.name.clone()).collect(),
+        fields: (def.fields.iter().filter(|f| !f.init_only))
+            .map(|f| f.name.clone())
+            .collect(),
         unshown: def.unshown(),
         uncompared: def.uncompared(),
         attrs: Tracked::new(
-            def.fields
-                .iter()
-                .map(|f| f.name.clone())
-                .zip(values)
+            (def.fields.iter().zip(values))
+                .filter(|(f, _)| !f.init_only)
+                .map(|(f, v)| (f.name.clone(), v))
                 .collect(),
         ),
         unresolved: false,
@@ -1786,9 +1792,6 @@ fn record_candidates(
     Some(out)
 }
 
-/// A type tag for an unannotated parameter from how the function uses it:
-/// str methods or comparisons with strings make it a str, `.get()` or
-/// string subscripts a dict, `.append()` a list. `None` when unclear.
 /// A synthesized input: parameter, label, attribute dimensions, and for
 /// `=None` parameters the dimension choosing between None and the object.
 type Synthesized = (String, String, Vec<(String, usize)>, Option<usize>);
@@ -2434,6 +2437,77 @@ fn opaque_class(ty: &str) -> Option<(bool, String)> {
     })
 }
 
+/// Gives the made-up objects of the inputs names of their own where several
+/// are named after one class (`a: Foo, b: Foo`): `<Foo>` and `<Foo@2>`. What
+/// comes from one of them is then not taken for what comes from another.
+fn tell_apart(dims: &mut [(String, &'static str, Vec<Value>)], synthesized: &mut [Synthesized]) {
+    let mut used: BTreeMap<String, usize> = BTreeMap::new();
+    for (_, label, _, _) in synthesized {
+        *label = next_name(label, &mut used);
+    }
+    for (_, _, values) in dims {
+        // Each value of an input takes the place of the others.
+        let mut most = used.clone();
+        for v in values {
+            let mut here = used.clone();
+            *v = numbered(v, &mut here);
+            for (label, n) in here {
+                let m = most.entry(label).or_default();
+                *m = n.max(*m);
+            }
+        }
+        used = most;
+    }
+}
+
+fn next_name(label: &str, used: &mut BTreeMap<String, usize>) -> String {
+    use crate::languages::python::value;
+    let label = value::unnumbered(label);
+    let n = used.entry(label.to_owned()).or_default();
+    *n += 1;
+    match *n {
+        1 => label.to_owned(),
+        n => format!("{label}{}{n}", value::NUMBERED),
+    }
+}
+
+/// `v` with the made-up objects in it named by `next_name`.
+fn numbered(v: &Value, used: &mut BTreeMap<String, usize>) -> Value {
+    use crate::languages::python::value;
+    let mut all = |items: &[(String, Value)]| -> Vec<(String, Value)> {
+        items
+            .iter()
+            .map(|(k, x)| (k.clone(), numbered(x, used)))
+            .collect()
+    };
+    match v {
+        Value::Object(o) if value::is_synthesized(&o.class) => {
+            let label = value::synthesized_label(&o.class);
+            if label.starts_with("module-level ") {
+                return v.clone();
+            }
+            let attrs = all(&o.attrs.borrow());
+            value::synthesized_object(&next_name(label, used), attrs)
+        }
+        Value::New(n) => Value::New(std::rc::Rc::new(value::NewVal {
+            class: n.class.clone(),
+            args: all(&n.args),
+            unfinished: n.unfinished,
+        })),
+        Value::List(l) if l.kind == value::ListKind::Plain => {
+            Value::list(l.borrow().iter().map(|x| numbered(x, used)).collect())
+        }
+        Value::Tuple(items) => Value::tuple(items.iter().map(|x| numbered(x, used)).collect()),
+        Value::Dict(d) if d.kind == value::DictKind::Plain => Value::dict(
+            d.borrow()
+                .iter()
+                .map(|(k, x)| (k.clone(), numbered(x, used)))
+                .collect(),
+        ),
+        v => v.clone(),
+    }
+}
+
 /// An input whose class the analyzed code does not show: an object that
 /// gives external values for its attributes and calls.
 fn external_input(label: &str) -> Value {
@@ -3016,6 +3090,9 @@ fn comprehensions(e: &Expr) -> &[ast::Comprehension] {
     }
 }
 
+/// A type tag for an unannotated parameter from how the function uses it:
+/// str methods or comparisons with strings make it a str, `.get()` or
+/// string subscripts a dict, `.append()` a list. `None` when unclear.
 fn infer_from_usage(def: &StmtFunctionDef, param: &str) -> Option<String> {
     infer_from_usage_at(def, param, 0)
 }
@@ -3844,10 +3921,13 @@ fn explore_rounds(
         &mut found,
         &mut held,
     )?;
-    // A constructor that turns away most of the values made up for it
-    // (`raise TypeError("Expected a Database, got 0")`) may want objects
-    // the code does not show: the same round with objects for the
-    // parameters nothing tells the type of.
+    // The cases of the rounds replaced or left behind, for `carry_changed`.
+    let mut left: Vec<ExploreCase> = Vec::new();
+    // Code that turns away most of the values made up for it (a constructor
+    // with `raise TypeError("Expected a Database, got 0")`, `json.loads(1)`)
+    // may want objects the code does not show: the same round with objects
+    // for the parameters nothing tells the type of.
+    let mut made_up = None;
     let retyped = ExploreOptions {
         untyped_as_objects: true,
         ..*options
@@ -3873,7 +3953,9 @@ fn explore_rounds(
             && !next.cases.is_empty()
             && turned_away(&next) * best.cases.len() * 2 < turned_away(&best) * next.cases.len()
         {
-            (best, found, held) = (next, names, next_held);
+            left.extend(best.cases.iter().cloned());
+            made_up = Some(std::mem::replace(&mut best, next));
+            (found, held) = (names, next_held);
             &retyped
         } else {
             options
@@ -3923,8 +4005,6 @@ fn explore_rounds(
     // round already tried.
     let mut candidates = std::mem::take(&mut found);
     let mut tried: BTreeSet<String> = BTreeSet::new();
-    // The cases of the rounds replaced or left behind, for `carry_changed`.
-    let mut left: Vec<ExploreCase> = Vec::new();
     // Rounds left behind one after another: after two, or once a quarter
     // of the steps are spent, the time goes to the other functions.
     let mut failed = 0;
@@ -4145,12 +4225,14 @@ fn explore_rounds(
         trial: false,
         ..*options
     };
-    if best.skipped.is_none()
-        && best.counts.unknown > 0
-        && best.open_questions
-        && SPENT.with(|s| s.get()) <= MAX_EXPLORE_STEPS * 3 / 4
-        && !past_deadline()
+    if best.skipped.is_none() && best.counts.unknown > 0 && best.open_questions && !past_deadline()
     {
+        // Steps a round of stubs spent on a loop without an end do not
+        // take its turn: it always has a quarter of them.
+        let over = SPENT
+            .with(|s| s.get())
+            .saturating_sub(MAX_EXPLORE_STEPS * 3 / 4);
+        SPENT.with(|s| s.set(s.get() - over));
         let last = ExploreOptions {
             answer_rest: Some(&best),
             ..*options
@@ -4165,6 +4247,7 @@ fn explore_rounds(
             &mut Vec::new(),
             &mut Vec::new(),
         )?;
+        SPENT.with(|s| s.set(s.get() + over));
         let unknown = |e: &Exploration| (e.counts.unknown as usize, e.cases.len().max(1));
         let ((nu, nn), (bu, bn)) = (unknown(&next), unknown(&best));
         // On a tie the last round says more: how far the cases go once the
@@ -4203,7 +4286,7 @@ fn explore_rounds(
                 why.as_deref().unwrap_or("an error")
             )
         };
-        if best.cases.iter().all(|c| c.unknown) {
+        if nothing_settled(&best) {
             first.notes.push(note("the function itself was not run"));
             first.ran.clear();
             return Ok(first);
@@ -4212,11 +4295,26 @@ fn explore_rounds(
             "the object is what the rest of the constructor makes, and the attributes it could not compute are values from outside",
         ));
     }
+    // Nothing is settled with objects either: that the code does not take
+    // the other values is at least what both versions do.
+    if let Some(first) = made_up
+        && nothing_settled(&best)
+    {
+        best = first;
+        left.clear();
+    }
     best.ran.clear();
     drop_undefined(&mut best);
     drop_wrong_kinds(&mut best);
+    drop_unbuilt(&mut best);
     carry_changed(&mut best, left);
     Ok(best)
+}
+
+/// Whether no case says anything: a named difference in the use of outside
+/// code, which counts as unknown while rounds are compared, does.
+fn nothing_settled(e: &Exploration) -> bool {
+    e.cases.iter().all(|c| c.unknown && !c.outside_changed)
 }
 
 /// Cases in which the enclosing function did not come to the `def` of a
@@ -4253,6 +4351,38 @@ fn drop_undefined(best: &mut Exploration) {
     }
 }
 
+/// Cases with an object the constructor of one version does not make
+/// (`Stats(db)` raises now where it left that to its methods before): in
+/// that version there is none to call the function with, and what the
+/// constructor does differently is its own finding. They stay when no
+/// other case was settled.
+fn drop_unbuilt(best: &mut Exploration) {
+    if nothing_settled(best) {
+        return;
+    }
+    let mut why = None;
+    let counts = &mut best.counts;
+    let all = best.cases.len();
+    best.cases.retain(|c| {
+        let failed = (c.unknown && !c.outside_changed)
+            .then(|| [&c.before, &c.after].into_iter().find_map(build_failure))
+            .flatten();
+        let gone = failed.is_some();
+        if gone {
+            counts.unknown -= 1;
+            counts.external -= u32::from(c.external);
+            why = why.take().or(failed);
+        }
+        !gone
+    });
+    if let Some(why) = why {
+        let gone = all - best.cases.len();
+        best.notes.push(format!(
+            "{gone} case(s) left out: the constructor of one version does not make an object they use ({why})"
+        ));
+    }
+}
+
 /// The rules that leave a case unknown because a value Explore made up is
 /// of a kind the code does not take.
 const WRONG_STUB: &str = "a generated stub value of the wrong kind: an attribute was looked up on a number or None that a stubbed call returned";
@@ -4270,7 +4400,7 @@ fn drop_wrong_kinds(best: &mut Exploration) {
                 .as_deref()
                 .is_some_and(|r| [WRONG_STUB, WRONG_INPUT, BOTH_REJECT].contains(&r))
     };
-    if best.cases.iter().all(|c| c.unknown) {
+    if nothing_settled(best) {
         return;
     }
     let all = best.cases.len();
@@ -4283,6 +4413,15 @@ fn drop_wrong_kinds(best: &mut Exploration) {
             "{gone} case(s) left out: they only show that the code does not take a value made up for an input or an outside call"
         ));
     }
+}
+
+/// Whether a version ran out of steps.
+fn ran_out(c: &ExploreCase) -> bool {
+    let out = |r: &CaseResult| {
+        r.status == RunStatus::Unknown
+            && (r.reason.as_deref()).is_some_and(|why| why.contains("step budget of "))
+    };
+    out(&c.before) || out(&c.after)
 }
 
 /// Whether two cases ran on the same values.
@@ -4320,8 +4459,30 @@ fn unbuilt(e: &Exploration) -> usize {
         .count()
 }
 
-/// The cases whose input the constructor turned away with an error about the kind of value it got.
+/// The cases that only show that the code does not take the kind of a value
+/// made up for an input: the constructor turned it away with an error about
+/// it, or both versions did.
 fn turned_away(e: &Exploration) -> usize {
+    // Not text for a number: the number is what the code tells of.
+    let misfit = |r: &CaseResult| {
+        exception_of(r.status, r.reason.as_deref(), r.result.as_ref()).is_some_and(|reason| {
+            // Nor a float for an integer.
+            let number = ["an integer", "integers", "non-int", "must be int"];
+            wrong_kind_reason(reason)
+                && [
+                    "'int'",
+                    "'float'",
+                    "'NoneType'",
+                    "not int",
+                    "not float",
+                    "not None",
+                ]
+                .iter()
+                .any(|t| reason.contains(t))
+                && !number.iter().any(|t| reason.contains(t))
+                || needs_text(reason).is_some()
+        })
+    };
     let refused = |r: &CaseResult| {
         r.reason.as_deref().is_some_and(|reason| {
             reason.starts_with("input '")
@@ -4334,7 +4495,9 @@ fn turned_away(e: &Exploration) -> usize {
     };
     e.cases
         .iter()
-        .filter(|c| refused(&c.before) || refused(&c.after))
+        .filter(|c| {
+            refused(&c.before) || refused(&c.after) || misfit(&c.before) && misfit(&c.after)
+        })
         .count()
 }
 
@@ -5191,7 +5354,8 @@ struct ExploreOptions<'a> {
     /// End the round after [`TRIAL_CASES`] cases when all of them stop on
     /// values a next round can give.
     trial: bool,
-    /// Whether constructor parameters whose type nothing tells get objects
+    /// Whether parameters whose type nothing tells, of the function and of
+    /// the constructor of `self`, and attributes of the inputs get objects
     /// from outside the analyzed code (see `turned_away`).
     untyped_as_objects: bool,
     /// Whether the constructor of `self` goes on after what fails in it (see
@@ -5914,7 +6078,7 @@ fn explore_round(
                 let deep = users
                     .iter()
                     .any(|(d, p)| object_use(d, p).deep.contains(attr));
-                (tag.is_some() || !deep).then_some(tag)
+                (tag.is_some() || !deep && !untyped_as_objects).then_some(tag)
             };
             let valued: Vec<(String, Option<String>)> = attrs
                 .iter()
@@ -5971,6 +6135,10 @@ fn explore_round(
             }
             None
         });
+        if untyped_as_objects && ty.is_none() && default.is_none() && seen.is_empty() {
+            dims.push((name.clone(), "input", vec![external_input(name)]));
+            continue;
+        }
         let mut generated =
             candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before]);
         // A dict read by key (`d["name"]`, `d.get("age")`): dicts with
@@ -6330,7 +6498,7 @@ fn explore_round(
     // The clock is a boundary too: `date.today()` gets date values.
     for c in &clocks {
         stubs.remove(c);
-        let values = match fixed_stubs.get(c) {
+        let mut values = match fixed_stubs.get(c) {
             Some(v) => vec![v.clone()],
             None => match ENVIRONMENT_CALLS.iter().find(|(n, _)| n == c) {
                 Some((name, ty)) => environment_values(name, ty),
@@ -6345,6 +6513,12 @@ fn explore_round(
                 }
             },
         };
+        // The command line is also left as a value from outside: with the
+        // values above, most programs only complain about their arguments.
+        if c == "sys.argv" && !fixed_stubs.contains_key(c) {
+            values.push(Value::None);
+            real_call.insert(dims.len());
+        }
         dims.push((c.clone(), "stub", values));
     }
     for s in stubs {
@@ -6384,6 +6558,7 @@ fn explore_round(
             (0..made_by.len()).map(|i| Value::Int(i as i64)).collect(),
         ));
     }
+    tell_apart(&mut dims, &mut synthesized);
     // Reserve at most a quarter of the existing budget for caller replay.
     let preferred = &preferred[..preferred.len().min(max_cases / 4)];
     let mut preferred_vectors = prefer_inputs(&mut dims, &params, preferred);
@@ -7356,6 +7531,18 @@ fn explore_round(
             cut_short = true;
             break;
         }
+        // Made-up results that keep a loop going (the next page of a list):
+        // the other cases would only spend the steps of the rounds to come.
+        if more
+            && !unknown_stubs.is_empty()
+            && cases.len() == TRIAL_CASES
+            && cases.iter().all(ran_out)
+        {
+            notes.push(format!(
+                "Explore stopped after {TRIAL_CASES} cases: all of them ran out of steps"
+            ));
+            break;
+        }
         if more
             && tried.len() >= pairs
             && let Some(reason) = same_unknown_reason(&cases)
@@ -7587,7 +7774,11 @@ fn confidence(
 /// An AttributeError for a method a number, a bool, None, a str or a
 /// container lacks: what a made-up stub value of the wrong kind gives.
 fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
-    side_exception(r).is_some_and(|reason| {
+    side_exception(r).is_some_and(wrong_kind_reason)
+}
+
+fn wrong_kind_reason(reason: &str) -> bool {
+    {
         let scalar = ["'int'", "'float'", "'bool'", "'NoneType'"];
         let builtin = ["'str'", "'list'", "'dict'", "'tuple'", "'set'"];
         builtin
@@ -7633,12 +7824,63 @@ fn wrong_kind_error(r: &crate::model::SideRun) -> bool {
             || reason.starts_with("TypeError: can only concatenate ")
             || reason.starts_with("TypeError: can't multiply sequence by non-int")
             || reason.starts_with("TypeError: bad operand type for unary ")
-            || kind_in_text(reason).is_some()
+            || needs_text(reason).is_some()
             // A made-up value where a class is needed (`issubclass(cls, X)`).
             || reason.starts_with("TypeError: issubclass() arg 1 must be a class")
             || reason.starts_with("TypeError: isinstance() arg 2 must be a type")
             || reason.starts_with("TypeError: issubclass() arg 2 must be a class")
-    })
+    }
+}
+
+/// The type of a value that a function of Python turned away for text (or
+/// for the kinds it takes beside text), empty where the error does not name
+/// it: `json.loads(1)`, `eval(1)`, `"a".replace(1, "b")`. Only the texts
+/// Python itself gives: a check of the analyzed code is a result.
+fn needs_text(reason: &str) -> Option<&str> {
+    const NAMED: &[&str] = &[
+        "the JSON object must be str, bytes or bytearray, not ",
+        "int() argument must be a string, a bytes-like object or a real number, not ",
+        "float() argument must be a string or a real number, not ",
+        "argument should be a bytes-like object or ASCII string, not ",
+        "a bytes-like object is required, not ",
+        "join() argument must be str, bytes, or os.PathLike object, not ",
+        "stat: path should be string, bytes, os.PathLike or integer, not ",
+        "attribute name must be string, not ",
+        "startswith first arg must be str or a tuple of str, not ",
+        "endswith first arg must be str or a tuple of str, not ",
+        "fromhex() argument must be str, not ",
+        "must be str or None, not ",
+        "must be str, not ",
+        "str expected, not ",
+        "%d format: a real number is required, not ",
+        "ord() expected string of length 1, but ",
+    ];
+    const UNNAMED: &[&str] = &[
+        "eval() arg 1 must be a string, bytes or code object",
+        "fromisoformat: argument must be str",
+        "strip arg must be None or str",
+        "can only join an iterable",
+    ];
+    // `replace() argument 1 must be str, not int`.
+    const NUMBERED: &[&str] = &[
+        "strptime", "replace", "find", "rfind", "index", "rindex", "count", "encode", "decode",
+    ];
+    if let Some(ty) = kind_in_text(reason) {
+        return Some(ty);
+    }
+    let rest = reason.strip_prefix("TypeError: ")?;
+    if UNNAMED.contains(&rest) {
+        return Some("");
+    }
+    let numbered = || {
+        let (name, rest) = rest.split_once("() argument ")?;
+        let (_, ty) = rest.split_once(" must be str, not ")?;
+        NUMBERED.contains(&name).then_some(ty)
+    };
+    let ty = NAMED.iter().find_map(|t| rest.strip_prefix(t));
+    let ty = ty.or_else(numbered)?;
+    let ty = ty.strip_suffix(" found").unwrap_or(ty).trim_matches('\'');
+    Some(if ty == "None" { "NoneType" } else { ty })
 }
 
 /// The type of a value code that needs text turned away: `re.match(p, 1)`,
@@ -7662,10 +7904,18 @@ fn kind_in_text(reason: &str) -> Option<&str> {
 /// returned raised after its items (`<generator object f> yielding 1, then
 /// raising TypeError: ...`), which is the same error read later.
 fn side_exception(r: &crate::model::SideRun) -> Option<&str> {
-    match r.status {
-        RunStatus::Error => r.reason.as_deref(),
+    exception_of(r.status, r.reason.as_deref(), r.result.as_ref())
+}
+
+fn exception_of<'a>(
+    status: RunStatus,
+    reason: Option<&'a str>,
+    result: Option<&'a TypedValue>,
+) -> Option<&'a str> {
+    match status {
+        RunStatus::Error => reason,
         RunStatus::Value => {
-            let res = r.result.as_ref().filter(|v| v.ty == "generator")?;
+            let res = result.filter(|v| v.ty == "generator")?;
             res.repr.rsplit_once("raising ").map(|(_, e)| e)
         }
         _ => None,
@@ -7716,7 +7966,7 @@ fn wrong_kind_type(reason: &str) -> Option<&str> {
     {
         return Some("tuple|list");
     }
-    if let Some(ty) = kind_in_text(reason) {
+    if let Some(ty) = needs_text(reason).filter(|t| !t.is_empty()) {
         return Some(ty);
     }
     // `unsupported operand type(s) for **: 'str' and 'int'`: either side.
@@ -8177,6 +8427,31 @@ mod tests {
                 .iter()
                 .all(|v| matches!(v, Value::Int(_) | Value::Float(_)))
         );
+    }
+
+    #[test]
+    fn errors_of_python_itself_tell_that_text_was_needed() {
+        for (reason, ty) in [
+            ("TypeError: str expected, not int", Some("int")),
+            (
+                "TypeError: the JSON object must be str, bytes or bytearray, not float",
+                Some("float"),
+            ),
+            (
+                "TypeError: replace() argument 1 must be str, not int",
+                Some("int"),
+            ),
+            (
+                "TypeError: eval() arg 1 must be a string, bytes or code object",
+                Some(""),
+            ),
+            ("TypeError: name must be str, not int", None),
+            ("ValueError: str expected, not int", None),
+            ("TypeError", None),
+        ] {
+            assert_eq!(needs_text(reason), ty, "{reason}");
+            assert_eq!(wrong_kind_reason(reason), ty.is_some(), "{reason}");
+        }
     }
 
     #[test]

@@ -18,6 +18,27 @@ pub(super) fn holds_new(v: &Value, depth: usize) -> bool {
 }
 
 impl Interp<'_> {
+    /// An input just built, with the fields its dataclass leaves to code
+    /// that runs later (`tick: int = field(init=False)`, set by a method
+    /// that is called first): each is a value from outside.
+    pub(super) fn with_late_fields(&mut self, made: Val) -> Val {
+        if let Some(Value::Object(o)) = &made
+            && o.kind == value::ObjectKind::Dataclass
+            && let Some(def) = self.snap.enums().record_def(&o.class)
+        {
+            let late = |f: &&super::super::enums::FieldDef| {
+                f.no_init && o.get(&f.name).is_none() && o.unknown_reason(&f.name).is_none()
+            };
+            for f in def.fields.iter().filter(late) {
+                let label = format!("{}.{}", o.class_name(), f.name);
+                if let Some(v) = self.external(&label) {
+                    o.attrs.quiet_mut().push((f.name.clone(), v));
+                }
+            }
+        }
+        made
+    }
+
     /// `v` with the objects it describes, made by calling their classes,
     /// the innermost first. `None`: one of them is not known.
     pub(super) fn built_input(&mut self, v: &Value) -> R<Val> {
@@ -37,7 +58,8 @@ impl Interp<'_> {
                 let on = (n.unfinished)
                     .then(|| self.construct_on(&n.class, name, positional.clone(), kwargs.clone()))
                     .flatten();
-                return on.unwrap_or_else(|| self.construct(&n.class, positional, kwargs, 0));
+                let made = on.unwrap_or_else(|| self.construct(&n.class, positional, kwargs, 0))?;
+                return Ok(self.with_late_fields(made));
             }
             Value::List(l) => all(l.borrow().clone())?.map(Value::list),
             Value::Tuple(items) => all(items.to_vec())?.map(Value::tuple),

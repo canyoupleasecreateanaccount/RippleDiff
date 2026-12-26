@@ -144,6 +144,10 @@ fn other(b: &str, a: &str, depth: usize) -> bool {
     if let (Some(x), Some(y)) = (within(&b, "-("), within(&a, "-(")) {
         return other(&x, &y, depth + 1);
     }
+    // `x` and `x + 1`.
+    if shifted(&b, within(&a, "(")) || shifted(&a, within(&b, "(")) {
+        return true;
+    }
     if let (Some(x), Some(y)) = (within(&b, "("), within(&a, "(")) {
         let space = |r: &str| r.starts_with(' ').then_some(1);
         let (x, y) = (split(&x, space), split(&y, space));
@@ -186,6 +190,32 @@ fn other(b: &str, a: &str, depth: usize) -> bool {
             &y.values.iter().map(String::as_str).collect::<Vec<_>>(),
         )
         .is_some_and(|(v, w)| other(v, w, depth + 1))
+}
+
+/// Whether `sum`, the inside of an operation in parentheses, is `value`
+/// with a constant that makes it another one: `value + 1`, `value * 2`.
+fn shifted(value: &str, sum: Option<String>) -> bool {
+    let Some(sum) = sum else {
+        return false;
+    };
+    let parts = split(&sum, |r: &str| r.starts_with(' ').then_some(1));
+    let [l, op, r] = parts.as_slice() else {
+        return false;
+    };
+    let same = |v: &str| {
+        let v = whole(v);
+        v == value
+            || v.strip_prefix("<external ")
+                .and_then(|v| v.strip_suffix('>'))
+                == Some(value)
+    };
+    let by = |c: &str| match (*op, literal(c)) {
+        ("+" | "-", Some(Literal::Number(n))) => n != 0.0,
+        ("+", Some(Literal::Text(t))) => !t.is_empty(),
+        ("*" | "/", Some(Literal::Number(n))) => n != 1.0 && n != 0.0,
+        _ => false,
+    };
+    same(l) && by(r) || same(r) && matches!(*op, "+" | "*") && by(l)
 }
 
 /// A text of known texts and values between them, and of such texts.
@@ -773,6 +803,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_value_moved_by_a_constant_is_surely_another_one() {
+        for (b, a, surely) in [
+            ("load()#1", "(<external load()#1> + 1)", true),
+            ("load()#1", "(<external load()#1> * 2)", true),
+            ("load()#1", "(<external load()#1> + 0)", false),
+            ("load()#1", "(<external load()#1> * 1)", false),
+            ("load()#1", "(<external load()#1> * 0)", false),
+            ("load()#1", "(<external other()#1> + 1)", false),
+        ] {
+            assert_eq!(surely_other(b, a), surely, "{b} / {a}");
+        }
+    }
+
+    #[test]
     fn the_calls_that_part_are_shown() {
         for (b, a, expected) in [
             (
@@ -901,6 +945,11 @@ mod tests {
                 format!("str(<external ({x} + 1)>, 'b')"),
                 format!("str(<external ({x} + 2)>, 'b')"),
             ),
+            // The value itself and what a constant makes of it.
+            (x.to_owned(), format!("<external ({x} + 1)>")),
+            ("f(1)#1".to_owned(), format!("({x} - 2)")),
+            (format!("('a' + {x})"), x.to_owned()),
+            (format!("(2 * {x})"), x.to_owned()),
             // Two places, of the same length.
             (
                 format!("str('a1', {x}, 'b1')"),
@@ -925,6 +974,11 @@ mod tests {
         }
         for (b, a) in [
             (format!("({x} + 1)"), format!("({x} + 1.0)")),
+            (x.to_owned(), format!("({x} + 0)")),
+            (x.to_owned(), format!("({x} * 1)")),
+            (x.to_owned(), format!("({x} + '')")),
+            (x.to_owned(), format!("({y} + 1)")),
+            (x.to_owned(), format!("({x} % 2)")),
             (format!("({x} * 0)"), format!("({x} * 1)")),
             (format!("({x} % 2)"), format!("({x} % 3)")),
             (format!("({x} + 1)"), format!("({x} - 1)")),

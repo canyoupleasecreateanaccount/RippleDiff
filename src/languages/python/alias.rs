@@ -8143,12 +8143,14 @@ impl<'m> Aliases<'m> {
         class: &str,
         family: u32,
     ) {
-        let order: Vec<String> = self
-            .enums
-            .records
-            .get(class)
-            .map(|d| d.fields.iter().map(|f| f.name.clone()).collect())
-            .unwrap_or_default();
+        let taken = |by_place: bool| -> Vec<String> {
+            let of = self.enums.records.get(class).map_or(&[][..], |d| d.taken());
+            of.iter()
+                .filter(|f| !f.no_init && !(by_place && f.kw_only))
+                .map(|f| f.name.clone())
+                .collect()
+        };
+        let (order, all) = (taken(true), taken(false));
         let mut starred = false;
         for (i, (star, from)) in values.iter().enumerate() {
             starred |= star;
@@ -8174,7 +8176,7 @@ impl<'m> Aliases<'m> {
                     self.assign(from, at, &HERE, false);
                 }
                 None => {
-                    for n in &order {
+                    for n in &all {
                         let key = self.text(n);
                         let from = self.load(from, key);
                         let at = self.place(Place::Attr(family, n.clone()));

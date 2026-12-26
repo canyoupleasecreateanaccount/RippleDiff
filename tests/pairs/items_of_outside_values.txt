@@ -1,0 +1,223 @@
+Items of outside values in displays, arguments and own iterables.
+=== base n8.py
+level = 3
+
+
+def current():
+    return level
+=== base m.py
+import foreign
+import n8 as state
+
+
+def limit():
+    return 1
+
+
+def c01(pos):
+    seen = set()
+    seen.add(pos)
+    pos = pos.move(1)
+    return pos in seen, limit()
+
+
+def c02(value):
+    if value in (None, "a", "b"):
+        return 5, limit()
+    return value.x, limit()
+
+
+def c03(v):
+    state.level = v
+    return state.level, state.current(), limit()
+
+
+def c04(v):
+    setattr(state, "level", v)
+    return state.current(), limit()
+
+
+def c05(v):
+    state.fresh = v
+    return state.fresh, limit()
+
+
+def c06(v):
+    ext = foreign.load(1)
+    return [v, *ext], (1, *ext, 2), {v, *ext}, limit()
+
+
+def c07(v):
+    ext = foreign.load(1)
+    xs = [v, *ext[1:2], *reversed([3, 4])]
+    ys = foreign.load(2)
+    ys[1:2] = xs
+    return ys, xs, limit()
+
+
+def c08(v):
+    ext = foreign.load(1)
+    xs = [v, *ext]
+    n = 0
+    for x in xs:
+        n += 1
+    return n, len(xs), xs[0], limit()
+
+
+def c09(v):
+    ext = foreign.load(1)
+    a, b, *c = [v, *ext]
+    return a, b, c, limit()
+
+
+def c10():
+    return foreign.call(1, *foreign.load(1), 2), limit()
+
+
+def c11():
+    return helper(1, *foreign.load(1)), limit()
+
+
+def helper(*args):
+    return len(args)
+
+
+def c12():
+    return [*foreign.load(1)], (*foreign.load(1),), {*foreign.load(1)}, limit()
+
+
+def c13(v):
+    ext = foreign.load(1)
+    xs = [v, *ext]
+    if xs:
+        xs.append(3)
+        return xs, limit()
+    return None, limit()
+
+
+def c14():
+    a, b, c = foreign.load(1), foreign.load(2), foreign.load(3)
+    return a < b, b > a, a >= b, b <= a, a == b, limit()
+
+
+def c15():
+    a, b = foreign.load(1), foreign.load(2)
+    if a < b:
+        return b < a, limit()
+    return a >= b, limit()
+=== head m.py
+import foreign
+import n8 as state
+
+
+def limit():
+    return 2
+
+
+def c01(pos):
+    seen = set()
+    seen.add(pos)
+    pos = pos.move(1)
+    return pos in seen, limit()
+
+
+def c02(value):
+    if value in (None, "a", "b"):
+        return 5, limit()
+    return value.x, limit()
+
+
+def c03(v):
+    state.level = v
+    return state.level, state.current(), limit()
+
+
+def c04(v):
+    setattr(state, "level", v)
+    return state.current(), limit()
+
+
+def c05(v):
+    state.fresh = v
+    return state.fresh, limit()
+
+
+def c06(v):
+    ext = foreign.load(1)
+    return [v, *ext], (1, *ext, 2), {v, *ext}, limit()
+
+
+def c07(v):
+    ext = foreign.load(1)
+    xs = [v, *ext[1:2], *reversed([3, 4])]
+    ys = foreign.load(2)
+    ys[1:2] = xs
+    return ys, xs, limit()
+
+
+def c08(v):
+    ext = foreign.load(1)
+    xs = [v, *ext]
+    n = 0
+    for x in xs:
+        n += 1
+    return n, len(xs), xs[0], limit()
+
+
+def c09(v):
+    ext = foreign.load(1)
+    a, b, *c = [v, *ext]
+    return a, b, c, limit()
+
+
+def c10():
+    return foreign.call(1, *foreign.load(1), 2), limit()
+
+
+def c11():
+    return helper(1, *foreign.load(1)), limit()
+
+
+def helper(*args):
+    return len(args)
+
+
+def c12():
+    return [*foreign.load(1)], (*foreign.load(1),), {*foreign.load(1)}, limit()
+
+
+def c13(v):
+    ext = foreign.load(1)
+    xs = [v, *ext]
+    if xs:
+        xs.append(3)
+        return xs, limit()
+    return None, limit()
+
+
+def c14():
+    a, b, c = foreign.load(1), foreign.load(2), foreign.load(3)
+    return a < b, b > a, a >= b, b <= a, a == b, limit()
+
+
+def c15():
+    a, b = foreign.load(1), foreign.load(2)
+    if a < b:
+        return b < a, limit()
+    return a >= b, limit()
+=== expect
+m.c01: output_changed
+m.c02: output_changed
+m.c03: output_changed
+m.c04: output_changed
+m.c05: output_changed
+m.c06: unknown
+m.c07: output_changed
+m.c08: output_changed
+m.c09: same_error output_changed
+m.c10: output_changed
+m.c11: output_changed
+m.c12: unknown
+m.c13: output_changed
+m.c14: output_changed
+m.c15: output_changed

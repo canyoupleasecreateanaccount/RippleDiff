@@ -1,0 +1,346 @@
+Outside values as dict keys, set items and items of containers.
+=== base m.py
+import collections
+import foreign
+
+
+def a01():
+    k = foreign.load()
+    d = {"a": 1, "b": 2}
+    return d.get(k, 3), limit()
+
+
+def a02():
+    k = foreign.load()
+    d = {}
+    d[k] = 1
+    return d, limit()
+
+
+def a03():
+    k = foreign.load()
+    d = {"a": 1}
+    d[k] = 2
+    return d, limit()
+
+
+def a04():
+    d = {}
+    for k in ("a", foreign.load(1), foreign.load(2)):
+        d[k] = d.get(k, 0) + 1
+    return d, limit()
+
+
+def a05():
+    d = collections.Counter()
+    d[foreign.load(1)] += 1
+    d[foreign.load(2)] += 1
+    return d, limit()
+
+
+def a06():
+    d = collections.defaultdict(list)
+    d[foreign.load(1)].append(1)
+    d[foreign.load(2)].append(2)
+    return dict(d), limit()
+
+
+def a07():
+    s = set()
+    s.add(foreign.load(1))
+    s.add(foreign.load(2))
+    return len(s), limit()
+
+
+def a08():
+    return {foreign.load(1), foreign.load(2), "a"}, limit()
+
+
+def a09():
+    return {foreign.load(1): 1, foreign.load(2): 2}, limit()
+
+
+def a10():
+    return {k: 1 for k in [foreign.load(1), foreign.load(2)]}, limit()
+
+
+def a11():
+    d = {foreign.load(1): 1}
+    return d["a"], limit()
+
+
+def a12():
+    d = {foreign.load(1): 1}
+    d["a"] = 5
+    return d, limit()
+
+
+def a13():
+    d = {"a": 1}
+    d.setdefault(foreign.load(1), []).append(3)
+    return d, limit()
+
+
+def a14():
+    a, b = {foreign.load(1)}, {foreign.load(2)}
+    return a - b, a | b, a & b, limit()
+
+
+def a15():
+    a, b = {foreign.load(1), 5}, {foreign.load(2)}
+    return sorted(a - b), limit()
+
+
+def a16():
+    d = {"a": 1}
+    d.update({foreign.load(1): 4})
+    return d, limit()
+
+
+def a17():
+    d = {"a": 1, "b": 2}
+    d.pop(foreign.load(1), None)
+    return d, limit()
+
+
+def a18():
+    d = {"a": 1, "b": 2}
+    del d[foreign.load(1)]
+    return d, limit()
+
+
+def a19():
+    xs = ["a", "b"]
+    return xs.index(foreign.load(1)), xs.count(foreign.load(2)), limit()
+
+
+def a20():
+    xs = ["a", foreign.load(1)]
+    xs.remove("b")
+    return xs, limit()
+
+
+def a21():
+    return dict([(foreign.load(1), 2), (foreign.load(2), 3)]), limit()
+
+
+def a22():
+    return {**{"a": 1}, **{foreign.load(1): 2}}, limit()
+
+
+def a23():
+    return {foreign.load(1): 1} == {foreign.load(2): 1}, limit()
+
+
+def a24():
+    k = foreign.load()
+    d = {"a": 1, "b": 2}
+    return d[k], limit()
+
+
+def a25():
+    seen = set()
+    out = []
+    for x in ("a", foreign.load(1), "b", foreign.load(2)):
+        if x in seen:
+            continue
+        seen.add(x)
+        out.append(x)
+    return out, limit()
+
+
+def a26():
+    d = {(foreign.load(1), 1): 2}
+    d[("a", 1)] = 3
+    d["b"] = 4
+    return d, limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import collections
+import foreign
+
+
+def a01():
+    k = foreign.load()
+    d = {"a": 1, "b": 2}
+    return d.get(k, 3), limit()
+
+
+def a02():
+    k = foreign.load()
+    d = {}
+    d[k] = 1
+    return d, limit()
+
+
+def a03():
+    k = foreign.load()
+    d = {"a": 1}
+    d[k] = 2
+    return d, limit()
+
+
+def a04():
+    d = {}
+    for k in ("a", foreign.load(1), foreign.load(2)):
+        d[k] = d.get(k, 0) + 1
+    return d, limit()
+
+
+def a05():
+    d = collections.Counter()
+    d[foreign.load(1)] += 1
+    d[foreign.load(2)] += 1
+    return d, limit()
+
+
+def a06():
+    d = collections.defaultdict(list)
+    d[foreign.load(1)].append(1)
+    d[foreign.load(2)].append(2)
+    return dict(d), limit()
+
+
+def a07():
+    s = set()
+    s.add(foreign.load(1))
+    s.add(foreign.load(2))
+    return len(s), limit()
+
+
+def a08():
+    return {foreign.load(1), foreign.load(2), "a"}, limit()
+
+
+def a09():
+    return {foreign.load(1): 1, foreign.load(2): 2}, limit()
+
+
+def a10():
+    return {k: 1 for k in [foreign.load(1), foreign.load(2)]}, limit()
+
+
+def a11():
+    d = {foreign.load(1): 1}
+    return d["a"], limit()
+
+
+def a12():
+    d = {foreign.load(1): 1}
+    d["a"] = 5
+    return d, limit()
+
+
+def a13():
+    d = {"a": 1}
+    d.setdefault(foreign.load(1), []).append(3)
+    return d, limit()
+
+
+def a14():
+    a, b = {foreign.load(1)}, {foreign.load(2)}
+    return a - b, a | b, a & b, limit()
+
+
+def a15():
+    a, b = {foreign.load(1), 5}, {foreign.load(2)}
+    return sorted(a - b), limit()
+
+
+def a16():
+    d = {"a": 1}
+    d.update({foreign.load(1): 4})
+    return d, limit()
+
+
+def a17():
+    d = {"a": 1, "b": 2}
+    d.pop(foreign.load(1), None)
+    return d, limit()
+
+
+def a18():
+    d = {"a": 1, "b": 2}
+    del d[foreign.load(1)]
+    return d, limit()
+
+
+def a19():
+    xs = ["a", "b"]
+    return xs.index(foreign.load(1)), xs.count(foreign.load(2)), limit()
+
+
+def a20():
+    xs = ["a", foreign.load(1)]
+    xs.remove("b")
+    return xs, limit()
+
+
+def a21():
+    return dict([(foreign.load(1), 2), (foreign.load(2), 3)]), limit()
+
+
+def a22():
+    return {**{"a": 1}, **{foreign.load(1): 2}}, limit()
+
+
+def a23():
+    return {foreign.load(1): 1} == {foreign.load(2): 1}, limit()
+
+
+def a24():
+    k = foreign.load()
+    d = {"a": 1, "b": 2}
+    return d[k], limit()
+
+
+def a25():
+    seen = set()
+    out = []
+    for x in ("a", foreign.load(1), "b", foreign.load(2)):
+        if x in seen:
+            continue
+        seen.add(x)
+        out.append(x)
+    return out, limit()
+
+
+def a26():
+    d = {(foreign.load(1), 1): 2}
+    d[("a", 1)] = 3
+    d["b"] = 4
+    return d, limit()
+
+
+def limit():
+    return 2
+=== expect
+m.a01: output_changed
+m.a02: output_changed
+m.a03: output_changed
+m.a04: output_changed
+m.a05: output_changed
+m.a06: output_changed
+m.a07: output_changed
+m.a08: output_changed
+m.a09: output_changed
+m.a10: output_changed
+m.a11: same_error output_changed
+m.a12: output_changed
+m.a13: same_error output_changed
+m.a14: output_changed
+m.a15: output_changed
+m.a16: output_changed
+m.a17: output_changed
+m.a18: same_error output_changed
+m.a19: output_changed unknown
+m.a20: same_error output_changed
+m.a21: output_changed
+m.a22: output_changed
+m.a23: output_changed
+m.a24: same_error output_changed
+m.a25: output_changed
+m.a26: output_changed

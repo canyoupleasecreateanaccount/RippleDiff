@@ -49,8 +49,15 @@ const ABSTRACT_CLASSES: &[&str] = &[
 
 /// Its classes that can be used as they are. Code may name `collections`,
 /// which stays a module outside but for them.
-const CLASSES: &[&str] = &["collections.UserDict", "collections.UserList"];
+const CLASSES: &[&str] = &[
+    "collections.ChainMap",
+    "collections.UserDict",
+    "collections.UserList",
+];
 const CONCRETE: &str = "_collections_user";
+
+/// Whether an index is past the items of a sequence of unknown length.
+pub const PAST_ITEMS: &str = "_collections_abc._past_items";
 
 /// The module of functions the simulation calls itself.
 const FUNCTIONS: &str = "_functions";
@@ -240,6 +247,7 @@ pub fn abstract_class(symbol: &str) -> Option<&str> {
 fn holds(symbol: &str) -> bool {
     [
         "_collections_abc.",
+        "collections.ChainMap",
         "collections.User",
         "_functions.",
         "_builtins.",
@@ -283,7 +291,7 @@ pub fn is_method(symbol: &str) -> bool {
         .iter()
         .any(|m| symbol.starts_with(m))
         && symbol.matches('.').count() == 1;
-    !of_module && function(symbol).is_some()
+    !of_module && symbol != PAST_ITEMS && function(symbol).is_some()
 }
 
 pub fn module_of(symbol: &str) -> Option<&'static str> {

@@ -191,10 +191,42 @@ const LARGE_PYCG_CAP: u32 = 100;
 /// Most seconds spent exploring with --explore.
 const DEFAULT_EXPLORE_SECONDS: u64 = 60;
 
-/// The rank for Explore of functions a changed value gets to only through an
-/// object or a container that holds it: after changed functions, what they
-/// call, their callers and the readers of changed names.
-const REACHED_THROUGH_OBJECTS: u8 = 4;
+/// How a function Explore may run is tied to the change.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    Changed,
+    /// It calls a changed function, or reads a value the change sets at
+    /// import, over as many steps.
+    Uses(u32),
+    /// It holds what a call of a changed function gave at import.
+    HoldsResult(u32),
+    /// A changed value gets to it only through an object or a container
+    /// that holds it.
+    ThroughObjects(u32),
+    /// A changed function calls it.
+    Called,
+}
+
+impl Tie {
+    /// How far from the change it is: Explore runs the nearest functions
+    /// first. On 57 pilot commits 10% of the changed functions it ran gave
+    /// another result, 8%, 4% and 2% of those one, two and three steps
+    /// away, a fifth of those one or two steps away through an object, one
+    /// in 250 of those farther away and none of what changed functions call.
+    fn rank(self) -> (u32, Tie) {
+        let far = match self {
+            Tie::Changed => 0,
+            Tie::Uses(steps) => steps.max(1),
+            Tie::HoldsResult(steps) | Tie::ThroughObjects(steps) => steps.saturating_add(2),
+            Tie::Called => NEAR + 3,
+        };
+        (far, self)
+    }
+}
+
+/// Explore runs the functions at most this far from the change before all
+/// others, whoever calls whom.
+const NEAR: u32 = 3;
 
 /// Most functions explored with --explore.
 const DEFAULT_EXPLORED_FUNCTIONS: usize = 100;
@@ -1211,12 +1243,13 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     if args.explore {
         // Stub values from saved scenarios are kept fixed.
         let fixed = fixed_stubs(&specs);
-        // Give the budget first to changed functions, then to their nearest
-        // callers. Callees that receive changed values use any remaining slots.
+        // Give the budget first to changed functions, then to the functions
+        // nearest to them. Callees that receive changed values use any
+        // remaining slots.
         let mut relevant = BTreeMap::new();
-        let mut include = |symbol: &str, priority: (u8, u32)| {
-            let current = relevant.entry(symbol.to_owned()).or_insert(priority);
-            *current = (*current).min(priority);
+        let mut include = |symbol: &str, tie: Tie| {
+            let current = relevant.entry(symbol.to_owned()).or_insert(tie.rank());
+            *current = (*current).min(tie.rank());
         };
         let changed_functions: BTreeSet<&str> = changed
             .iter()
@@ -1224,7 +1257,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .map(|c| c.symbol.as_str())
             .collect();
         for &symbol in &changed_functions {
-            include(symbol, (0, 0));
+            include(symbol, Tie::Changed);
         }
         for set in &change_sets {
             for i in live_impacts
@@ -1233,33 +1266,31 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             {
                 for c in &i.callees {
                     if set.scope_functions.contains(&c.symbol) {
-                        include(&c.symbol, (2, 0));
+                        include(&c.symbol, Tie::Called);
                     }
                 }
                 for c in &i.callers {
                     if set.scope_functions.contains(&c.symbol) {
-                        include(&c.symbol, (1, c.distance));
+                        include(&c.symbol, Tie::Uses(c.distance));
                     }
                 }
             }
         }
         // The functions that read a value the change sets at import are as
-        // near as the direct callers of a changed function; what they lead
-        // to comes after the other callers, and those that hold what a call
-        // of a changed function gave at import come last.
+        // near as the callers of a changed function.
         for r in &at_import {
             for (f, steps) in &r.readers {
-                include(f, (if *steps == 1 { 1 } else { 2 }, *steps));
+                include(f, Tie::Uses(*steps));
             }
             for (f, steps) in &r.of_calls {
-                include(f, (3, *steps));
+                include(f, Tie::HoldsResult(*steps));
             }
         }
         // The other functions a changed value gets to, through an object or
         // a container that holds it.
         for v in &value_impacts {
             for n in v.before.iter().chain(&v.after) {
-                include(&n.function, (REACHED_THROUGH_OBJECTS, n.distance));
+                include(&n.function, Tie::ThroughObjects(n.distance));
             }
         }
         // A nested function runs only inside its enclosing call: explore the
@@ -1282,7 +1313,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             }
             Some(owner)
         };
-        let nested: Vec<(String, (u8, u32), String)> = relevant
+        let nested: Vec<(String, (u32, Tie), String)> = relevant
             .iter()
             .filter_map(|(s, p)| nested_owner(s).map(|o| (s.clone(), *p, o)))
             .collect();
@@ -1335,7 +1366,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             }
         }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
-        let late = entries.partition_point(|(_, (group, _))| *group < REACHED_THROUGH_OBJECTS);
+        let late = entries.partition_point(|(_, (far, _))| *far <= NEAR);
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let replay = simulation::explore::Replay::new(&before, &after, &entries);
         let members = simulation::changed_members(&changed, &impacts, &before, &after);
@@ -2218,6 +2249,23 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
 mod tests {
     use super::*;
     use crate::languages::python::bundle::{BundleData, SimBundle};
+
+    #[test]
+    fn explore_runs_the_functions_nearest_to_the_change_first() {
+        let order = [
+            Tie::Changed,
+            Tie::Uses(1),
+            Tie::Uses(2),
+            Tie::Uses(3),
+            Tie::ThroughObjects(1),
+            Tie::Uses(4),
+            Tie::ThroughObjects(2),
+            Tie::Called,
+        ];
+        assert!(order.windows(2).all(|w| w[0].rank() < w[1].rank()));
+        assert!(Tie::Uses(NEAR).rank().0 <= NEAR);
+        assert!(Tie::Called.rank().0 > NEAR);
+    }
 
     /// Simulation on a JSON round-tripped slice bundle (as embedded in
     /// report.html) must equal simulation on the full snapshot.

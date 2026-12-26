@@ -439,7 +439,7 @@ m.r2: output_changed
 m.r3: output_changed
 m.r4: output_changed
 m.r5: same output_changed
-m.r6: same_error
+m.r6: output_changed
 m.r7: output_changed
 m.r9: output_changed
 m.j1: output_changed

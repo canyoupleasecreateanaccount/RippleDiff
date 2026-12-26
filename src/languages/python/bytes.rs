@@ -883,6 +883,131 @@ pub fn binop_add(a: &[u8], other: &Value) -> Flow {
     }
 }
 
+/// `fmt % args` for bytes; `outside` tells the values whose content is not
+/// known, which are taken to fit where they are given.
+pub fn percent(fmt: &[u8], args: &Value, outside: &dyn Fn(&Value) -> bool) -> Flow {
+    let unknown =
+        |why: &str| Flow::Unknown(format!("bytes % formatting {why} is outside the subset"));
+    let raise = |exc: &str, msg: String| Flow::Raise {
+        exc: exc.into(),
+        msg,
+    };
+    let latin = |b: &[u8]| b.iter().map(|b| char::from(*b)).collect::<String>();
+    let given: Vec<Value> = match args {
+        Value::Tuple(items) => items.to_vec(),
+        one => vec![one.clone()],
+    };
+    // The same as text, where each byte is one character.
+    let (mut text, mut values) = (String::new(), Vec::new());
+    let mut rest = fmt.iter().copied().peekable();
+    let mut wrong = None;
+    while let Some(b) = rest.next() {
+        text.push(char::from(b));
+        if b != b'%' {
+            continue;
+        }
+        while let Some(b) = rest.next_if(|b| b"-+ 0#123456789.hlL".contains(b)) {
+            text.push(char::from(b));
+        }
+        let Some(conv) = rest.next() else { break };
+        if b"(*".contains(&conv) {
+            return unknown("with names or `*`");
+        }
+        let Some(v) = (conv != b'%').then(|| given.get(values.len())).flatten() else {
+            text.push(char::from(conv));
+            continue;
+        };
+        let bytes = match v {
+            Value::Bytes(b) => Some(b.clone()),
+            v => super::value::byte_view(v),
+        };
+        let (conv, v) = match (conv, v) {
+            (b's' | b'b' | b'c', v) if outside(v) => ('s', Value::str("")),
+            (
+                b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G',
+                v,
+            ) if outside(v) => (char::from(conv), Value::Int(0)),
+            (b'r' | b'a', v) if outside(v) => ('s', Value::str("")),
+            (b's' | b'b' | b'c', Value::Object(_) | Value::Enum(_) | Value::Class(_)) => {
+                return unknown("of an object");
+            }
+            (b's' | b'b', v) => match bytes {
+                Some(b) => ('s', Value::str(&latin(&b))),
+                None => {
+                    wrong = Some(raise(
+                        "TypeError",
+                        format!(
+                            "%b requires a bytes-like object, or an object that implements __bytes__, not '{}'",
+                            v.type_name()
+                        ),
+                    ));
+                    break;
+                }
+            },
+            (b'c', v) => {
+                let one = match (bytes.as_deref(), v) {
+                    (Some([b]), _) => Some(i64::from(*b)),
+                    (_, Value::Int(n)) => Some(*n),
+                    (_, Value::Bool(b)) => Some(i64::from(*b)),
+                    _ => None,
+                };
+                match one.map(u8::try_from) {
+                    Some(Ok(b)) => ('s', Value::str(&latin(&[b]))),
+                    Some(Err(_)) => {
+                        wrong = Some(raise("OverflowError", "%c arg not in range(256)".into()));
+                        break;
+                    }
+                    None => {
+                        wrong = Some(raise(
+                            "TypeError",
+                            "%c requires an integer in range(256) or a single byte".into(),
+                        ));
+                        break;
+                    }
+                }
+            }
+            (b'r', v) => ('a', v.clone()),
+            (conv, v) => (char::from(conv), v.clone()),
+        };
+        text.push(conv);
+        values.push(v);
+    }
+    // What stands before the wrong value comes first.
+    if wrong.is_some() {
+        text.truncate(text.rfind('%').unwrap_or(0));
+    }
+    let used = values.len();
+    match super::value::percent_format(&text, &Value::tuple(values)) {
+        Flow::Value(_) if let Some(wrong) = wrong => wrong,
+        // A container could be asked for names.
+        Flow::Value(_)
+            if used < given.len()
+                && (matches!(args, Value::Tuple(_))
+                    || super::value::byte_view(args).is_some()
+                    || !matches!(args, Value::Dict(_) | Value::List(_))) =>
+        {
+            raise(
+                "TypeError",
+                "not all arguments converted during bytes formatting".into(),
+            )
+        }
+        Flow::Value(Value::Str(s)) => ok(&s.chars().map(|c| c as u8).collect::<Vec<u8>>()),
+        // A byte that cannot be shown is written another way than in text.
+        Flow::Raise { msg, .. }
+            if msg.starts_with(super::value::UNSUPPORTED_CONVERSION)
+                && msg.contains("'?'")
+                && !msg.contains("(0x3f)") =>
+        {
+            unknown("with this conversion")
+        }
+        Flow::Raise { exc, msg } if msg.starts_with("must be real number, not ") => Flow::Raise {
+            exc,
+            msg: msg.replace("must be real number", "float argument required"),
+        },
+        other => other,
+    }
+}
+
 pub fn repeat(a: &[u8], n: i64) -> Flow {
     let n = n.max(0) as usize;
     match a.len().checked_mul(n) {

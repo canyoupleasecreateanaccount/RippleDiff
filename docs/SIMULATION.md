@@ -89,8 +89,9 @@ bytes: literals, `repr`/`str` (CPython's quoting and escapes), indexing
 Latin-1 (and their aliases) with the `strict`, `ignore`, `replace`,
 `backslashreplace` and, for encoding, `xmlcharrefreplace` handlers;
 `UnicodeEncodeError`/`UnicodeDecodeError` carry CPython's message and five
-arguments. Other codecs and handlers, `bytearray`, `memoryview` and `%`
-on bytes are unknown.
+arguments. `%` on bytes and
+bytearray works as in CPython, but for named values and `*`. Other codecs
+and handlers and `memoryview` are unknown.
 
 `re`: `compile`, `match`, `search`, `fullmatch`, `findall`, `finditer`,
 `sub`/`subn`, `split`, `escape`, the flags and inline flags, and the
@@ -267,6 +268,7 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `Counter` (missing keys count 0; `most_common`, `elements`, `total`,
   `update`/`subtract`, `+ - | &` of Counters, `+= -= |= &=` with any
   mapping, in place, Counter equality),
+  `ChainMap` (reads search the maps in order, writes go to the first),
   `OrderedDict` (`move_to_end`, `popitem(last=...)`, order-sensitive
   equality between OrderedDicts) and `deque` (`appendleft`, `popleft`,
   `extendleft`, `rotate`, `maxlen`, no slicing), with CPython's reprs,
@@ -324,6 +326,12 @@ the decorated name is that same function. The attributes of the function
 that was not followed may have set them, and the run notes what it did
 not follow. A decorator that may return something else stops the run as
 before.
+
+A decorator may also be a method: of an object the module or another one
+makes (`@app.command("x")` with `app = App()`), or a class or static method
+(`@Base.register("x")`, `@Base.twice`), also an inherited one, which gets
+the class it is read from. A decorator of the analyzed code that a run
+cannot apply makes calls of the name UNKNOWN; it is never left out.
 
 Framework decorators that register the function and give it back are
 followed the same way: FastAPI and Starlette routes and handlers
@@ -401,7 +409,10 @@ ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` 
 `frozen`, `order`, defaults including tuples of literals and a
 `field(default_factory=f)` with `f` of the analyzed code, a
 standard-library function (`time.time`) or a lambda without parameters
-(run in its module), called once per object, `__post_init__`; a
+(run in its module), called once per object, `__post_init__`,
+`InitVar` parameters, which `__post_init__` gets in their order; a field
+defined again in a subclass keeps its place, and one without a value
+(`field(init=False)`) is an `AttributeError` until it is set; a
 dataclass that defines `__init__` is built by that `__init__`, without
 `__post_init__`, as in CPython), `attrs` classes
 (`@define`, `@frozen`, `@mutable`, `@attr.s` with `attr.ib()` or
@@ -541,13 +552,19 @@ version check in `try: ... except ImportError:` (`if sys.version_info >=
 depends on the Python version. A name assigned in the branches of an `if`
 or a `try` at module level (`if sys.platform == "win32": FOLDER = "C:"` /
 `else: FOLDER = "/"`, `run = _fast`) has the value of the branch that runs
-on Linux, when the conditions can be computed.
+on Linux, when the conditions can be computed. The same holds for
+functions, classes and imports bound in the branches, also read from
+another module (`compat.loads(text)`), and in the class body.
 Building an object of a class of the analyzed code at import time
 (`pool = Pool()`) runs `__new__`, `__init__`, `__post_init__` and the
-methods they use on `self`, so only what those change counts; every method
-counts when a method is called on the object at import time, when the
-object is used then other than through an attribute (`register(pool)`,
-`with pool:`), or when one of those methods passes `self` on. The report
+methods they use on `self`, so only what those change counts. When the
+import calls a method of the object (`app.add("x", f)`, `@app.command`,
+also through its module), the attributes that method and what it calls
+may change are as the import leaves them, and are asked about when they
+cannot be computed; the others keep what the constructor gave them. Every
+attribute counts as changed when the object is used at import in another
+way (`register(pool)`, `with pool:`), or when one of those methods passes
+`self` on. The report
 bundle carries the modules those expressions need.
 
 A class defined inside a function is a class of the analyzed code with
@@ -601,14 +618,19 @@ functions that read it, not of every function that runs.
 
 ## Functions Explore runs
 
-The changed functions come first, then their callers and what reads a
-value the change sets at import, as near as a direct caller: a module
+The changed functions come first, then the others by how many steps they
+are away from the change: callers, and what reads a value the change sets
+at import, which is as near as a direct caller: a module
 constant or class attribute (`conf.LIMIT`, `from conf import LIMIT as L`,
 an import inside the function, `getattr(conf, "LIMIT")`, `self.size` in the
 class, its subclasses and its bases), an object, table or call result made
 at import from one, a decorator, a default value, an attribute a changed
 constructor sets another way. Functions that hold what a call of a changed
-function gave at import come last. All of them belong to the change set of
+function gave at import, and those a changed value reaches only through an
+object or a container, count as two steps farther. What changed functions
+call comes last. On 57 pilot commits, 10% of the changed functions gave
+another result, 8% of those one step away, 4% and 2% at two and three
+steps, and 1% farther away. All of them belong to the change set of
 the symbol that leads to them, so the summary and the pages of the report
 show their results.
 
@@ -636,8 +658,9 @@ Python passes: the object a descriptor is read on (or None) for
 class gives it. The object of an instance method is built with its
 class's constructor, each constructor parameter varied the same way. When the constructor
 turns most of those values away (`raise TypeError("Expected a Database,
-got 0")`), the parameters nothing tells the type of get objects from
-outside instead, and the round runs again. When the constructor still
+got 0")`), or when both versions fail on the kind of these values in most
+cases (`json.loads(1)`), the parameters nothing tells the type of get
+objects from outside instead, and the round runs again. When the constructor still
 fails on every value made up for it (`self.rows = load(path)` that needs a
 real file format), the object is what the rest of the constructor makes:
 a statement that raises or cannot be run is passed over, and an attribute
@@ -694,10 +717,6 @@ the constructor does differently is seen.
 A method that a class with a changed constructor returns (`return
 self._load`) is explored with the object it belongs to.
 
-The functions of the report come first: the changed ones, their callers,
-what they call, the readers of changed values. Functions that a changed
-value reaches only through an object or a container come after all others.
-
 Values the repository itself passes come first: literal arguments of calls
 to the explored function anywhere in the after snapshot (tests and scripts
 included, through imports and re-exports) and the rows of
@@ -726,7 +745,7 @@ values for `os.path.exists`/`isfile`/`isdir`/`islink`/`lexists`,
 `os.getuid`, `os.cpu_count` and `time.time`/`monotonic`/`perf_counter`/
 `process_time` (and their `_ns` forms); one value stands for every call of
 that name in a case. `sys.argv` is a stub too (`["prog"]`, `["prog", "input.txt"]`),
-one list for the run. Plain int and bytes constants of `os`, `io`,
+one list for the run, or it is left a value from outside. Plain int and bytes constants of `os`, `io`,
 `subprocess`, `select` and `codecs` have their Linux values;
 `contextlib.suppress` swallows the exceptions it lists, and
 `threading.local()` is an attribute bag.
@@ -748,8 +767,9 @@ without those stubs (their calls are outside values, or the real call of
 a function of the analyzed code): an error that stays came from the
 inputs. Cases that are UNKNOWN only because both versions turn such a value
 away are left out, with their number in a note, when other cases of the
-function were settled. A slice bound from outside the analyzed
-code (`text[:m.end()]`) makes the result UNKNOWN.
+function were settled, and so are cases with an object that the constructor of
+one version does not make. A slice bound from outside the analyzed
+code (`text[:m.end()]`) gives a value from outside.
 
 A parameter annotated with a class of the analyzed code whose body
 declares its attributes (`email: str`, as in a pydantic model, or the
@@ -759,7 +779,13 @@ members); a declared kind Explore cannot generate (`list[Wallet]`) gets
 no made-up value: the attribute is an outside value. Such an input runs
 the methods of the class it is annotated with (`game.is_complete()` for
 `game: Game`), on the attributes it has; where several classes of the
-analyzed code have that name, only a method they all share. A method
+analyzed code have that name, only a method they all share. That goes for
+the special methods too: `a == b`, `a < b`, `len(a)`, `a[k]`, `x in a`,
+`str(a)` and the like run `__eq__`, `__lt__` and so on of the class.
+`isinstance(a, Game)` is true. Two inputs of one class have different
+names (`<Game>`, `<Game@2>`), so results made of one are not taken for
+results made of the other. `a.__dict__` and `vars(a)` of such an input are
+a dict from outside, with what the code set. A method
 that ends UNKNOWN on it is still a call Explore may stub in a later
 round. A method of the analyzed code that the call graph gives as the
 only target of a call on another value from outside (`cpu.mb.setitem(a,
@@ -1154,9 +1180,21 @@ outside spread into a dict or a call (`{**conf}`, `d.update(conf)`,
 `f(**conf)`) has no pair or one that stands for all of them; `f(**conf)`
 passes every parameter without a default, and a question decides each of
 the others; what no parameter takes goes on in the callee's `**kwargs`,
-next to the keywords given by name. Everything that needs the real value is UNKNOWN: the
-characters of a text, and unpacking it into a display (`[*v]`), whose
-number of items is not known; `zip(*v)` is an external value. An exception the evaluator itself
+next to the keywords given by name. Unpacked into a display or a call (`[*v]`, `f(*v)`),
+added to a list (`xs += v`, `xs.extend(v)`) or made one (`list(v)`), a
+value from outside has no item or one, as in a loop; `zip(*v)` is an
+external value. A loop over a sequence of the analyzed code (a class with
+`__getitem__`, or whose `__iter__` counts up) that takes its items from
+outside ends after no item or one too. Text
+methods, slices and `%` that get a value from outside where a number or
+a text goes give one. What needs the characters of a text is UNKNOWN.
+
+`eval(text)` and `ast.literal_eval(text)` of a known text that is a
+literal are computed, and of a text from outside they give a value from
+outside; it is taken for granted that such code changes nothing in the
+analyzed modules. A module with `exec` or names it computes may bind any
+name; the builtin names (`len`, `print`) are taken to stay what they are
+there. An exception the evaluator itself
 would raise about the placeholder's type (`'...' object is not
 iterable`) is not raised and never reaches an `except`: that use is
 UNKNOWN.
@@ -1227,7 +1265,10 @@ added to the result,
 since the kept round's sample of combinations may not hold them (one that
 shows the same difference on the same inputs as a kept case is not
 repeated). A loop over an
-external value runs with no item or with one. A comparison of an input
+external value runs with no item or with one. Two external values
+compared with each other (`a < b`, `a == b`) are a question about the
+pair; of `a < b`, `a == b` and `a > b` one is true, and `b > a` is the
+same question as `a < b`. A comparison of an input
 Explore made up for a class outside the analyzed code with a plain value
 (`adj > 0`, `adj == [1, 2]` for `adj: np.ndarray`) is a question too;
 `adj is None` is not, the input being an object. `x in (200, 204)` (a tuple,
@@ -1246,7 +1287,10 @@ each key in order, as the dict compares keys once their hashes match (a
 value equal to a text or a number hashes as it does); when no key is
 equal, `d[v]` raises `KeyError`. Storing under such a key (`d[v] = x`,
 `d[v] += 1`, a dict display or comprehension), or a plain key into a dict
-that holds one, finds the slot by the same questions. An item of an
+that holds one, finds the slot by the same questions. So does a key that
+holds such values: a tuple, a dataclass or a named tuple with the
+generated `==`, compared field by field. `min`, `max` and `sorted` with a
+key function that gives them ask about up to 8 items. An item of an
 external value under a key from outside (`data[name]`) is an external
 value named by the key, until the code writes an item into that value.
 `hasattr(v, "x")` asks `?hasattr(v, 'x')`; so does `hasattr()` of an
@@ -1498,7 +1542,16 @@ the bounds of its field).
 When one version gives a value from outside and the other a plain one
 (`return resp.text` and `return None`), whether they are the same is a
 question about the outside value (`?requests.get()#1.text is None`), and
-Explore answers it both ways.
+Explore answers it both ways. The same is asked inside objects and
+containers, and about what a function leaves in its arguments, `self` and
+module names.
+
+When the versions return two outside values made in different ways that
+name no other call or argument (`mod.a` and `mod.b`, a file and
+`f.read()`), the case is `outside_changed`. `x` against `x + 1` or `[x]`
+is a changed output whatever `x` is. Returned modules are the same when they are
+the same module. Two generators that end with an error are the same when
+the types of the errors are, as for a function.
 
 When the names of the two values say in another way that the versions
 made them differently (another call, other arguments, `client.get(url)` and
@@ -1578,8 +1631,9 @@ them with the known or with the unknown cases as your use requires.
 
 The questions still open after the last round are answered once more, by
 the run itself: a last round runs the cases they held up to the end, and
-the others stay as they are. Each case makes up the answers no stub gave,
-both versions the same ones
+the others stay as they are. It has a quarter of the function's steps for
+itself. Each case makes up the answers no stub gave, both versions the
+same ones
 (mostly the answer that leads further: a value is there, has items, is
 none of the literals it is compared with), up to 200 per run. The answers are listed among
 the case's stubs. The round counts when it leaves no larger a share of

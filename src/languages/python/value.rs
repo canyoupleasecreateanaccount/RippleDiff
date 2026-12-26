@@ -837,6 +837,17 @@ pub enum GenEnd {
     Unknown(String),
 }
 
+impl GenEnd {
+    /// Whether two generators end alike. Of an exception only the type
+    /// counts, as for the error a function ends with.
+    pub fn is_like(&self, other: &GenEnd) -> bool {
+        match (self, other) {
+            (GenEnd::Raise(a, _), GenEnd::Raise(b, _)) => a == b,
+            (a, b) => a == b,
+        }
+    }
+}
+
 impl Value {
     pub fn generator(name: &str, items: Vec<Value>, end: GenEnd) -> Value {
         Value::Gen(Rc::new(RefCell::new(GenState {
@@ -1447,6 +1458,18 @@ impl Object {
         let compared = |f: &&String| !self.uncompared.contains(f);
         let fields = self.fields.iter().filter(compared);
         fields.map(|f| self.get(f)).collect()
+    }
+
+    /// The first field that was never given a value (`field(init=False)`)
+    /// among those the generated repr shows, or `==` compares.
+    pub fn unset_field(&self, shown: bool) -> Option<&String> {
+        let left_out = match shown {
+            true => &self.unshown,
+            false => &self.uncompared,
+        };
+        (self.fields.iter())
+            .filter(|f| !left_out.contains(f))
+            .find(|f| self.get(f).is_none() && self.unknown_reason(f).is_none())
     }
 
     /// The fields the generated repr shows, in order.
@@ -2187,7 +2210,7 @@ impl Value {
                     && b.lazy.is_none()
                     && a.owner.is_none()
                     && b.owner.is_none()
-                    && a.end == b.end
+                    && a.end.is_like(&b.end)
                     && seq(
                         &a.items[a.pos.min(a.items.len())..],
                         &b.items[b.pos.min(b.items.len())..],
@@ -3185,8 +3208,24 @@ pub fn synthesized_label(class: &str) -> &str {
     class.strip_prefix(SYNTHESIZED_PREFIX).unwrap_or(class)
 }
 
+/// Between the class a made-up input is named after and its number, when
+/// other inputs are named after the same class (`Foo@2`).
+pub const NUMBERED: char = '@';
+
+/// The class that `label` (or its first part, before an attribute) names:
+/// `Foo@2` stands for a `Foo`.
+pub fn unnumbered(label: &str) -> &str {
+    label.split(NUMBERED).next().unwrap_or(label)
+}
+
 /// An object with exactly these attributes.
 pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
+    stand_in(label, attrs, false)
+}
+
+/// The same; `custom`: the class it is named after compares or hashes its
+/// objects with methods of its own.
+pub fn stand_in(label: &str, attrs: Vec<(String, Value)>, custom: bool) -> Value {
     Value::Object(Rc::new(Object {
         class: format!("{SYNTHESIZED_PREFIX}{label}"),
         kind: ObjectKind::Plain,
@@ -3199,7 +3238,7 @@ pub fn synthesized_object(label: &str, attrs: Vec<(String, Value)>) -> Value {
         attrs: Tracked::new(attrs),
         unresolved: false,
         unknown: Default::default(),
-        custom: false,
+        custom,
     }))
 }
 
@@ -4633,8 +4672,8 @@ pub fn binop(op: BinOp, a: &Value, b: &Value) -> Flow {
         {
             return super::bytes::repeat(x, as_int(n).unwrap_or(0));
         }
-        (Value::Bytes(_), _) | (_, Value::Bytes(_)) if matches!(op, BinOp::Mod) => {
-            return unknown("bytes % formatting is outside the subset");
+        (Value::Bytes(fmt), args) if matches!(op, BinOp::Mod) => {
+            return super::bytes::percent(fmt, args, &|_| false);
         }
         (Value::Str(x), Value::Str(y)) => {
             return match op {
@@ -5235,6 +5274,17 @@ fn translate(s: &str, table: &DictObj) -> Flow {
     Flow::Value(Value::str(&out))
 }
 
+const SLICE_BOUND: &str = "slice indices must be integers or None or have an __index__ method";
+
+/// The TypeError for `v` of a wrong kind, with a text that does not name
+/// its type. A value from outside the analyzed code may be of the right one.
+fn refused(v: &Value, text: &str) -> Flow {
+    match matches!(v, Value::Object(o) if is_placeholder(&o.class)) {
+        true => raise("TypeError", &format!("{text}, not {}", v.type_name())),
+        false => raise("TypeError", text),
+    }
+}
+
 pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
     let ascii = s.is_ascii();
     match (method, args) {
@@ -5257,11 +5307,10 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         ("split", [sep]) => match as_str(sep) {
             Some("") => raise("ValueError", "empty separator"),
             Some(sep) => Flow::Value(Value::list(s.split(sep).map(Value::str).collect())),
-            None if !matches!(sep, Value::Object(_) | Value::Enum(_)) => raise(
+            None => raise(
                 "TypeError",
                 &format!("must be str or None, not {}", sep.type_name()),
             ),
-            None => unknown("split with a non-str separator is outside the subset"),
         },
         ("replace", [a, b] | [a, b, Value::Int(_)])
             if as_str(a) == Some("") && as_str(b).is_some() =>
@@ -5305,7 +5354,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                     Flow::Value(Value::str(&out))
                 }
             }
-            _ => unknown("replace with these arguments is outside the subset"),
+            _ => unknown("str.replace() with these arguments is outside the subset"),
         },
         ("replace", [a, b, Value::Int(n)]) => match (as_str(a), as_str(b)) {
             (Some(a), Some(b)) if !a.is_empty() => {
@@ -5326,7 +5375,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                     Flow::Value(Value::str(&out))
                 }
             }
-            _ => unknown("replace with these arguments is outside the subset"),
+            _ => unknown("str.replace() with these arguments is outside the subset"),
         },
         ("join", [items]) => match iterate(items) {
             Err(Flow::Raise { exc, msg }) if msg.ends_with("' object is not iterable") => {
@@ -5348,7 +5397,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                     _ => s.trim_end_matches(set),
                 }))
             }
-            None => raise("TypeError", &format!("{method} arg must be None or str")),
+            None => refused(&args[0], &format!("{method} arg must be None or str")),
         },
         ("find" | "rfind" | "index" | "rindex" | "count", [sub, rest @ ..])
             if rest.len() <= 2 && !rest.is_empty() =>
@@ -5363,10 +5412,8 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 }
             };
             let (Some(start), Some(end)) = (bound(rest.first(), 0), bound(rest.get(1), n)) else {
-                return raise(
-                    "TypeError",
-                    "slice indices must be integers or None or have an __index__ method",
-                );
+                let wrong = rest.iter().find(|x| slice_int(x).is_none());
+                return refused(wrong.unwrap_or(sub), SLICE_BOUND);
             };
             let Some(sub_s) = as_str(sub) else {
                 return raise(
@@ -5551,11 +5598,11 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         )),
         ("removeprefix", [x]) => match as_str(x) {
             Some(x) => Flow::Value(Value::str(s.strip_prefix(x).unwrap_or(s))),
-            None => raise("TypeError", "removeprefix() argument must be str"),
+            None => refused(x, "removeprefix() argument must be str"),
         },
         ("removesuffix", [x]) => match as_str(x) {
             Some(x) => Flow::Value(Value::str(s.strip_suffix(x).unwrap_or(s))),
-            None => raise("TypeError", "removesuffix() argument must be str"),
+            None => refused(x, "removesuffix() argument must be str"),
         },
         ("zfill" | "ljust" | "rjust" | "center", [Value::Int(w), rest @ ..]) if rest.len() <= 1 => {
             let fill = match rest {
@@ -5563,10 +5610,7 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 [f] => match as_str(f) {
                     Some(f) if f.chars().count() == 1 => f.chars().next().unwrap_or(' '),
                     _ => {
-                        return raise(
-                            "TypeError",
-                            "The fill character must be exactly one character long",
-                        );
+                        return refused(f, "The fill character must be exactly one character long");
                     }
                 },
                 _ => unreachable!(),
@@ -5690,10 +5734,8 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                 }
             };
             let (Some(start), Some(end)) = (bound(rest.first(), 0), bound(rest.get(1), n)) else {
-                return raise(
-                    "TypeError",
-                    "slice indices must be integers or None or have an __index__ method",
-                );
+                let wrong = rest.iter().find(|x| slice_int(x).is_none());
+                return refused(wrong.unwrap_or(p), SLICE_BOUND);
             };
             if start > n || start > end.min(n) {
                 // Still validates the prefix argument.
@@ -6880,6 +6922,29 @@ pub fn set_find(items: &[Value], x: &Value) -> Result<Option<usize>, Flow> {
     Ok(None)
 }
 
+/// Whether nothing can change `v` in place: a number, a text, a date, a
+/// compiled pattern, a tuple of such.
+pub fn unchanging(v: &Value) -> bool {
+    match v {
+        Value::None
+        | Value::Bool(_)
+        | Value::Int(_)
+        | Value::BigInt(_)
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Bytes(_)
+        | Value::Decimal(_)
+        | Value::Date(_)
+        | Value::DateTime(_)
+        | Value::TimeDelta(_)
+        | Value::Range(..)
+        | Value::Pattern(_) => true,
+        Value::Tuple(items) => items.iter().all(unchanging),
+        Value::Set(items, true) => items.borrow().iter().all(unchanging),
+        _ => false,
+    }
+}
+
 /// Whether `v` is a value from outside the analyzed code, or a container
 /// with such an item.
 pub fn holds_outside(v: &Value) -> bool {
@@ -6893,32 +6958,52 @@ pub fn holds_outside(v: &Value) -> bool {
 /// or calls a method of it: `v` or an item in it is such a value.
 pub fn needs_code(v: &Value) -> bool {
     holds(v, &|v| match v {
-        Value::Object(o) => is_external(&o.class) || (o.custom && !is_placeholder(&o.class)),
+        Value::Object(o) => is_external(&o.class) || o.custom,
         Value::Enum(m) => m.custom,
         _ => false,
     })
 }
 
+/// What the generated `==` of an object compares: the fields of a dataclass
+/// or a named tuple. `None` for other values, and when a field has no value
+/// or an unknown one.
+pub fn compared_fields(v: &Value) -> Option<Vec<Value>> {
+    match v {
+        Value::Object(o) if o.custom || is_placeholder(&o.class) => None,
+        Value::Object(o)
+            if o.kind == ObjectKind::NamedTuple
+                || o.kind == ObjectKind::Dataclass && (o.eq || o.order) =>
+        {
+            o.field_values()
+        }
+        _ => None,
+    }
+}
+
 fn holds(v: &Value, wanted: &dyn Fn(&Value) -> bool) -> bool {
-    if !matches!(
-        v,
-        Value::Object(_) | Value::Enum(_) | Value::List(_) | Value::Tuple(_) | Value::Dict(_)
-    ) {
+    let container = |x: &Value| {
+        matches!(
+            x,
+            Value::Object(_)
+                | Value::Enum(_)
+                | Value::List(_)
+                | Value::Tuple(_)
+                | Value::Dict(_)
+                | Value::Set(..)
+        )
+    };
+    if !container(v) {
         return false;
     }
     // Each container is searched once, however often it is held
     // (`[[0] * 9999] * 9999`).
     let mut seen: HashSet<usize> = HashSet::default();
     let mut stack: Vec<Value> = vec![v.clone()];
-    let container = |x: &Value| {
-        matches!(
-            x,
-            Value::Object(_) | Value::Enum(_) | Value::List(_) | Value::Tuple(_) | Value::Dict(_)
-        )
-    };
     while let Some(v) = stack.pop() {
         let key = match &v {
             Value::Object(_) | Value::Enum(_) if wanted(&v) => return true,
+            Value::Object(o) => address(o),
+            Value::Set(items, _) => address(items),
             Value::List(l) => address(l),
             Value::Tuple(items) => address(items),
             Value::Dict(d) => address(d),
@@ -6935,6 +7020,17 @@ fn holds(v: &Value, wanted: &dyn Fn(&Value) -> bool) -> bool {
                 .cloned()
                 .collect(),
             Value::Tuple(items) => items.iter().filter(|x| container(x)).cloned().collect(),
+            Value::Set(items, _) => items
+                .borrow()
+                .iter()
+                .filter(|x| container(x))
+                .cloned()
+                .collect(),
+            Value::Object(_) => {
+                let mut fields = compared_fields(&v).unwrap_or_default();
+                fields.retain(&container);
+                fields
+            }
             Value::Dict(d) => d
                 .borrow()
                 .iter()
@@ -7518,12 +7614,9 @@ pub fn slice(v: &Value, lo: &Value, hi: &Value, step: &Value) -> Flow {
     let bound = |b: &Value| -> Result<Option<i64>, Flow> {
         match b {
             Value::None => Ok(None),
-            other => slice_int(other).map(Some).ok_or_else(|| {
-                raise(
-                    "TypeError",
-                    "slice indices must be integers or None or have an __index__ method",
-                )
-            }),
+            other => slice_int(other)
+                .map(Some)
+                .ok_or_else(|| refused(other, SLICE_BOUND)),
         }
     };
     let (lo, hi, step) = match (bound(lo), bound(hi), bound(step)) {
@@ -7865,6 +7958,27 @@ fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
                 (Some(fx), Some(fy)) => {
                     compare_containers(op, &Value::tuple(fx), &Value::tuple(fy), depth + 1)
                 }
+                // Python compares field by field, up to a difference.
+                _ if matches!(op, CmpOp::Eq | CmpOp::NotEq) => {
+                    for f in x.fields.iter().filter(|f| !x.uncompared.contains(f)) {
+                        let (a, b) = match (x.get(f), y.get(f)) {
+                            (Some(a), Some(b)) => (a, b),
+                            (a, _) => {
+                                let of = if a.is_none() { x } else { y };
+                                return match of.unknown_reason(f) {
+                                    Some(why) => unknown(why),
+                                    None => raise("AttributeError", &no_attribute(of, f)),
+                                };
+                            }
+                        };
+                        match equals_at(&a, &b, depth + 1) {
+                            Ok(true) => {}
+                            Ok(false) => return result(false),
+                            Err(e) => return e,
+                        }
+                    }
+                    result(true)
+                }
                 _ => unknown("an instance has unset fields"),
             }
         }
@@ -7872,6 +7986,11 @@ fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
         _ if ordering => compare_objects_unsupported(op, a, b),
         _ => result(false),
     }
+}
+
+/// The text of the error for an attribute an object does not have.
+pub fn no_attribute(o: &Object, name: &str) -> String {
+    format!("'{}' object has no attribute '{name}'", o.class_name())
 }
 
 fn compare_objects_unsupported(op: CmpOp, a: &Value, b: &Value) -> Flow {
@@ -8104,9 +8223,23 @@ fn special_compare(op: CmpOp, a: &Value, b: &Value) -> Option<Flow> {
     })
 }
 
+pub const UNSUPPORTED_CONVERSION: &str = "unsupported format character '";
+
 /// `fmt % args` (printf-style) for the conversions d i u s r f F x X o %,
 /// with flags `-+ 0#`, width and precision.
 pub fn percent_format(fmt: &str, args: &Value) -> Flow {
+    fn in_ascii(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        for c in s.chars() {
+            match u32::from(c) {
+                n @ 0..0x80 => out.push(n as u8 as char),
+                n @ 0x80..0x100 => out.push_str(&format!("\\x{n:02x}")),
+                n @ 0x100..0x10000 => out.push_str(&format!("\\u{n:04x}")),
+                n => out.push_str(&format!("\\U{n:08x}")),
+            }
+        }
+        out
+    }
     if fmt.contains("%(") {
         // `"%(name)s" % mapping`: look the keys up, then format positionally.
         let Value::Dict(d) = args else {
@@ -8144,7 +8277,12 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
                 }
             }
         }
-        return percent_format(&plain, &Value::tuple(values));
+        return match percent_format(&plain, &Value::tuple(values)) {
+            Flow::Raise { msg, .. } if msg.starts_with(UNSUPPORTED_CONVERSION) => {
+                unknown("an unsupported conversion of a named value is outside the subset")
+            }
+            other => other,
+        };
     }
     let items: Vec<Value> = match args {
         Value::Tuple(items) => items.to_vec(),
@@ -8372,10 +8510,10 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
                     },
                     _ => {
                         let r = arg.to_string();
-                        if conv == 'a' && !r.is_ascii() {
-                            return unknown("%a of non-ASCII text is outside the subset");
+                        match conv {
+                            'a' => in_ascii(&r),
+                            _ => r,
                         }
-                        r
                     }
                 };
                 if let Some(p) = precision {
@@ -8439,9 +8577,18 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
                 (String::new(), s)
             }
             other => {
-                return unknown(format!(
-                    "%{other} in %-formatting is outside the simulation subset"
-                ));
+                let shown = match other {
+                    ' '..='~' => other,
+                    _ => '?',
+                };
+                let at = fmt.chars().count() - chars.clone().count() - 1;
+                return raise(
+                    "ValueError",
+                    &format!(
+                        "{UNSUPPORTED_CONVERSION}{shown}' ({:#x}) at index {at}",
+                        u32::from(other)
+                    ),
+                );
             }
         };
         let len = sign.chars().count() + body.chars().count();
@@ -8630,6 +8777,31 @@ pub fn is_str_method(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generators_end_alike_whatever_the_message() {
+        let raise = |ty: &str, msg: &str| GenEnd::Raise(ty.into(), msg.into());
+        assert!(raise("ValueError", "a").is_like(&raise("ValueError", "b")));
+        assert!(!raise("ValueError", "a").is_like(&raise("KeyError", "a")));
+        assert!(!raise("ValueError", "a").is_like(&GenEnd::Done));
+        assert!(GenEnd::Done.is_like(&GenEnd::Done));
+        assert!(!GenEnd::Unknown("a".into()).is_like(&GenEnd::Unknown("b".into())));
+    }
+
+    #[test]
+    fn only_values_without_places_to_write_to_are_unchanging() {
+        let one = Value::Int(1);
+        assert!(unchanging(&Value::tuple(vec![
+            one.clone(),
+            Value::str("a")
+        ])));
+        assert!(!unchanging(&Value::list(vec![one.clone()])));
+        assert!(!unchanging(&Value::tuple(vec![
+            one,
+            Value::list(Vec::new())
+        ])));
+        assert!(!unchanging(&external_named("load()#1", "load()#1")));
+    }
 
     #[test]
     fn cyclic_values_compare_structurally() {

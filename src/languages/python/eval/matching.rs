@@ -139,8 +139,7 @@ impl<'s> Interp<'s> {
                     .unwrap_or_else(|| "custom comparison result is unknown".into()))),
             };
         }
-        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
-        if outside(v) || outside(want) {
+        if value::needs_code(v) || value::needs_code(want) {
             let equal = self.equal_items(want, v)?;
             let why = || self.reason.clone().unwrap_or_default();
             return Ok(equal.ok_or_else(why));

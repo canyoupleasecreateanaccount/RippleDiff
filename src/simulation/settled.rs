@@ -6,7 +6,10 @@
 
 use std::collections::BTreeMap;
 
+use std::rc::Rc;
+
 use crate::languages::python::value::{self, Value};
+use crate::languages::python::watch::Tracked;
 
 /// How many questions one pair of results asks.
 const MOST_ASKED: usize = 4;
@@ -40,6 +43,7 @@ pub fn settle(x: &Value, y: &Value, answers: &Answers) -> Option<Settled> {
         differ: false,
         used: Vec::new(),
         open: Vec::new(),
+        seen: Vec::new(),
     };
     let (before, after) = found.walk(x, y, 0);
     if found.places == 0 || found.open.len() > MOST_ASKED {
@@ -56,12 +60,48 @@ pub fn settle(x: &Value, y: &Value, answers: &Answers) -> Option<Settled> {
     })
 }
 
+/// Whether two objects of the analyzed code are of one class and have the
+/// same attributes, all known.
+fn alike(a: &value::Object, b: &value::Object) -> bool {
+    a.class == b.class
+        && !value::is_placeholder(&a.class)
+        && !a.unresolved
+        && !b.unresolved
+        && a.attrs.quiet().len() == b.attrs.quiet().len()
+        && a.unknown.borrow().is_empty()
+        && b.unknown.borrow().is_empty()
+}
+
+/// A copy of `o` with other values in its attributes.
+fn with_attrs(o: &value::Object, attrs: Vec<(String, Value)>) -> Value {
+    Value::Object(Rc::new(value::Object {
+        class: o.class.clone(),
+        kind: o.kind,
+        frozen: o.frozen,
+        eq: o.eq,
+        order: o.order,
+        fields: o.fields.clone(),
+        unshown: o.unshown.clone(),
+        uncompared: o.uncompared.clone(),
+        attrs: Tracked::new(attrs),
+        unresolved: o.unresolved,
+        unknown: Default::default(),
+        custom: o.custom,
+    }))
+}
+
+/// Two objects, one of each version, and what they became.
+type Pair = ([*const value::Object; 2], Option<(Value, Value)>);
+
 struct Found<'a> {
     answers: &'a Answers,
     places: usize,
     differ: bool,
     used: Vec<String>,
     open: Vec<String>,
+    /// The pairs of objects looked into so far, with what became of them
+    /// (`None` while they are looked into).
+    seen: Vec<Pair>,
 }
 
 impl Found<'_> {
@@ -79,6 +119,33 @@ impl Found<'_> {
             (Some(o), None) => return self.place(&o, value::is_external_text(x), y, kept()),
             (None, Some(o)) => return self.place(&o, value::is_external_text(y), x, kept()),
             (None, None) => {}
+        }
+        // Objects of the analyzed code, attribute by attribute; one held in
+        // several places is the same one in all of them.
+        if let (Value::Object(a), Value::Object(b)) = (x, y) {
+            let ids = [Rc::as_ptr(a), Rc::as_ptr(b)];
+            let met = |(pair, _): &&([_; 2], _)| ids.iter().any(|p| pair.contains(p));
+            match self.seen.iter().find(met) {
+                Some((pair, Some(made))) if *pair == ids => return made.clone(),
+                Some(_) => return kept(),
+                None if !alike(a, b) => return kept(),
+                None => {}
+            }
+            let at = self.seen.len();
+            self.seen.push((ids, None));
+            let (p, q) = (a.attrs.quiet().clone(), b.attrs.quiet().clone());
+            let (mut xs, mut ys) = (Vec::new(), Vec::new());
+            for (name, v) in p {
+                let Some((_, w)) = q.iter().find(|(n, _)| *n == name) else {
+                    return kept();
+                };
+                let (v, w) = self.walk(&v, w, depth + 1);
+                xs.push((name.clone(), v));
+                ys.push((name, w));
+            }
+            let made = (with_attrs(a, xs), with_attrs(b, ys));
+            self.seen[at].1 = Some(made.clone());
+            return made;
         }
         let mut each = |xs: &[Value], ys: &[Value]| -> (Vec<Value>, Vec<Value>) {
             xs.iter()

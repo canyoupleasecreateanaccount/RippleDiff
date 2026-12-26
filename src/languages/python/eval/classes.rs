@@ -724,10 +724,23 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// The method `name` that Python runs for objects of `class`. An input
+    /// made up for a parameter (`bag: Bag`) has the methods of the class it
+    /// is named after, unless they only say that a derived class has them.
+    pub(super) fn special_method(&self, class: &str, name: &str) -> Option<String> {
+        if value::is_synthesized(class) {
+            return self
+                .synthesized_method(value::synthesized_label(class), name)
+                .filter(|m| !self.placeholder_function(m));
+        }
+        let (symbol, _) = self.snap.enums().find_method(class, name)?;
+        Some(symbol)
+    }
+
     pub(super) fn class_has(&self, class: &str, name: &str) -> bool {
         self.set_on_class(class, name)
             .is_some_and(|v| !matches!(v, Some(Value::None)))
-            || self.snap.enums().find_method(class, name).is_some()
+            || self.special_method(class, name).is_some()
             || super::iobuf::is_buffer(class) && matches!(name, "__iter__" | "__next__")
     }
 

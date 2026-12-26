@@ -8558,9 +8558,10 @@ fn methods_of_synthesized_inputs_run_on_declared_field_kinds() {
     );
 }
 
-/// Unpacking a value from outside into call arguments or a display makes
-/// a number of items not known: `zip(*np.where(m))` is another value from
-/// outside, other calls are unknown instead of getting one argument.
+/// Unpacking a value from outside into call arguments makes a number of
+/// arguments not known: `zip(*np.where(m))` is another value from outside,
+/// other calls are unknown instead of getting one argument. A display takes
+/// no item or one, as `list(...)` does.
 #[test]
 fn values_from_outside_unpacked_into_arguments_have_no_made_up_length() {
     let before = "import numpy as np\n\n\ndef edges(adj, k):\n    out = []\n    for a, b in zip(*np.where(adj)):\n        out.append((a, b))\n    return [k * 2, len(out)]\n\n\ndef spread(adj, k):\n    return [k * 2, max(*np.where(adj))]\n\n\ndef listed(adj, k):\n    return [k * 2, [*np.where(adj)]]\n";
@@ -8572,15 +8573,27 @@ fn values_from_outside_unpacked_into_arguments_have_no_made_up_length() {
         edges["counts"]["output_changed"].as_u64().unwrap() > 0,
         "{edges}"
     );
-    for name in ["m.spread", "m.listed"] {
-        let entry = explored(out.path(), name);
-        assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
-        let reason = entry["cases"][0]["before"]["reason"].to_string();
-        assert!(
-            reason.contains("unpacked from a value from outside"),
-            "{entry}"
-        );
-    }
+    let spread = explored(out.path(), "m.spread");
+    assert_eq!(spread["counts"]["output_changed"], 0, "{spread}");
+    let reason = spread["cases"][0]["before"]["reason"].to_string();
+    assert!(
+        reason.contains("unpacked from a value from outside"),
+        "{spread}"
+    );
+    let listed = explored(out.path(), "m.listed");
+    assert_eq!(listed["counts"]["unknown"], 0, "{listed}");
+    assert!(
+        listed["counts"]["output_changed"].as_u64().unwrap() > 0,
+        "{listed}"
+    );
+    assert!(
+        listed["dimensions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["name"] == "?numpy.where()#1 has items"),
+        "{listed}"
+    );
 }
 
 /// A wrong-kind error is put down to a stub only when a used stub's value
@@ -10420,11 +10433,11 @@ fn methods_passed_outside_call_outside_through_their_object() {
 }
 
 /// An unchanged helper of the analyzed code that stops on an outside
-/// value it was given (`eval(seg)` of a version string read from a reply)
+/// value it was given (`globals()[seg]` of a version string read from a reply)
 /// is a place a stub fills, even when it may have changed what it got.
 #[test]
 fn helpers_stopped_by_outside_values_are_stubbed() {
-    let before = "import json\nimport urllib.request\n\n\ndef _parse(v: str) -> tuple:\n    parts = []\n    for seg in v.strip().split('.'):\n        try:\n            parts.append(eval(seg))\n        except ValueError:\n            parts.append(0)\n    return tuple(parts)\n\n\ndef latest():\n    with urllib.request.urlopen('https://example.org/x.json') as r:\n        return json.loads(r.read())['version']\n\n\ndef check(quiet: bool):\n    new = latest()\n    ok = _parse('0.1.0') >= _parse(new)\n    if not quiet:\n        print(f'up to date: {ok}')\n    return ok\n";
+    let before = "import json\nimport urllib.request\n\n\ndef _parse(v: str) -> tuple:\n    parts = []\n    for seg in v.strip().split('.'):\n        try:\n            parts.append(globals()[seg])\n        except ValueError:\n            parts.append(0)\n    return tuple(parts)\n\n\ndef latest():\n    with urllib.request.urlopen('https://example.org/x.json') as r:\n        return json.loads(r.read())['version']\n\n\ndef check(quiet: bool):\n    new = latest()\n    ok = _parse('0.1.0') >= _parse(new)\n    if not quiet:\n        print(f'up to date: {ok}')\n    return ok\n";
     let after = before.replace("print(f'up to date: {ok}')", "print('up to date:', ok)");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.check");
@@ -10901,8 +10914,8 @@ fn answers_about_one_outside_value_fit_together() {
 #[test]
 fn stubs_of_analyzed_functions_have_the_kinds_they_return() {
     // `_page_count` returns `int(...)` only: never a float or None. It
-    // stops in the loop over the lines of the output, at `eval`.
-    let before = "from subprocess import PIPE, Popen\n\n\ndef _page_count(path):\n    proc = Popen(['pdfinfo', path], stdout=PIPE)\n    out, err = proc.communicate()\n    for line in out.decode().splitlines():\n        if eval(line):\n            return int(line.split()[1])\n    return int(err)\n\n\ndef pages(path, first, last):\n    count = _page_count(path)\n    threads = min(4, count - first + 1)\n    return list(range(threads))\n";
+    // stops in the loop over the lines of the output, at `globals()`.
+    let before = "from subprocess import PIPE, Popen\n\n\ndef _page_count(path):\n    proc = Popen(['pdfinfo', path], stdout=PIPE)\n    out, err = proc.communicate()\n    for line in out.decode().splitlines():\n        if globals()[line]:\n            return int(line.split()[1])\n    return int(err)\n\n\ndef pages(path, first, last):\n    count = _page_count(path)\n    threads = min(4, count - first + 1)\n    return list(range(threads))\n";
     let after = before.replace(
         "    count = _page_count(path)",
         "    if first > last:\n        return []\n    count = _page_count(path)",
@@ -12516,7 +12529,7 @@ fn changed_tests_say_which_checks_changed() {
 /// fails on an unpacking or `len()` of a made-up value.
 #[test]
 fn stubs_of_unpacked_and_measured_results_have_their_shape() {
-    let before = "def load_pair(name):\n    left = eval(name)\n    return left, len(name)\n\n\ndef read_lines(path):\n    return eval(path).splitlines()\n\n\ndef use(name, k: int):\n    a, b = load_pair(name)\n    if k > 1:\n        return b + k\n    return k\n\n\ndef count(path, k: int):\n    lines = read_lines(path)\n    return len(lines) + k\n";
+    let before = "def load_pair(name):\n    left = globals()[name]\n    return left, len(name)\n\n\ndef read_lines(path):\n    return globals()[path].splitlines()\n\n\ndef use(name, k: int):\n    a, b = load_pair(name)\n    if k > 1:\n        return b + k\n    return k\n\n\ndef count(path, k: int):\n    lines = read_lines(path)\n    return len(lines) + k\n";
     let after = before
         .replace("    return k\n", "    return k * 2\n")
         .replace("len(lines) + k", "len(lines) + k * 2");

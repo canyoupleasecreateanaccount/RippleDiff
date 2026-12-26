@@ -1,0 +1,264 @@
+min, max, sorting and lookups over a few outside values.
+=== base m.py
+from dataclasses import dataclass, field
+
+
+def limit():
+    return 1
+
+
+@dataclass
+class Gen:
+    options: str
+    tick: int = field(init=False)
+
+
+@dataclass
+class Post:
+    a: int
+    b: int = field(init=False)
+    c: int = field(init=False)
+
+    def __post_init__(self):
+        self.b = self.a + 1
+
+
+@dataclass(slots=True)
+class Slot:
+    a: int
+    b: int = field(init=False)
+
+
+def k01():
+    g = Gen("x")
+    try:
+        return g.tick
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def k02():
+    g = Gen("x")
+    try:
+        return repr(g)
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def k03():
+    g = Gen("x")
+    return hasattr(g, "tick"), getattr(g, "tick", 5), vars(g), limit()
+
+
+def k04():
+    p = Post(1)
+    try:
+        return p.b, p.c
+    except AttributeError as e:
+        return p.b, str(e), limit()
+
+
+def k05():
+    s = Slot(1)
+    try:
+        return s.b
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def k06():
+    a, b = Gen("x"), Gen("x")
+    try:
+        return a == b
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def k07():
+    a, b = Post(1), Post(1)
+    a.c = b.c = 4
+    return a == b, repr(a), limit()
+
+
+def k08():
+    import dataclasses
+    a = Gen("x")
+    a.tick = 5
+    b = dataclasses.replace(a, options="y")
+    return b.options, hasattr(b, "tick"), dataclasses.asdict(a), limit()
+
+
+def k09():
+    a = Gen("x")
+    a.tick = 5
+    del a.tick
+    return hasattr(a, "tick"), limit()
+
+
+def k10():
+    import copy
+    a = Gen("x")
+    b = copy.copy(a)
+    return hasattr(b, "tick"), b.options, limit()
+
+
+CASES = [("k%02d" % i, []) for i in range(1, 11)]
+
+
+@dataclass
+class Made:
+    options: str
+    tick: int = field(init=False)
+    names: list[str] = field(init=False)
+    gen: Gen = field(init=False)
+
+    def begin(self, n):
+        self.tick = n
+        self.names = []
+
+    def go(self, x):
+        if x > self.tick:
+            return self.names, limit()
+        return self.gen.options, self.options, limit()
+
+
+def use(m: Made):
+    return m.go(3), limit()
+=== head m.py
+from dataclasses import dataclass, field
+
+
+def limit():
+    return 2
+
+
+@dataclass
+class Gen:
+    options: str
+    tick: int = field(init=False)
+
+
+@dataclass
+class Post:
+    a: int
+    b: int = field(init=False)
+    c: int = field(init=False)
+
+    def __post_init__(self):
+        self.b = self.a + 1
+
+
+@dataclass(slots=True)
+class Slot:
+    a: int
+    b: int = field(init=False)
+
+
+def k01():
+    g = Gen("x")
+    try:
+        return g.tick
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def k02():
+    g = Gen("x")
+    try:
+        return repr(g)
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def k03():
+    g = Gen("x")
+    return hasattr(g, "tick"), getattr(g, "tick", 5), vars(g), limit()
+
+
+def k04():
+    p = Post(1)
+    try:
+        return p.b, p.c
+    except AttributeError as e:
+        return p.b, str(e), limit()
+
+
+def k05():
+    s = Slot(1)
+    try:
+        return s.b
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def k06():
+    a, b = Gen("x"), Gen("x")
+    try:
+        return a == b
+    except AttributeError as e:
+        return str(e), limit()
+
+
+def k07():
+    a, b = Post(1), Post(1)
+    a.c = b.c = 4
+    return a == b, repr(a), limit()
+
+
+def k08():
+    import dataclasses
+    a = Gen("x")
+    a.tick = 5
+    b = dataclasses.replace(a, options="y")
+    return b.options, hasattr(b, "tick"), dataclasses.asdict(a), limit()
+
+
+def k09():
+    a = Gen("x")
+    a.tick = 5
+    del a.tick
+    return hasattr(a, "tick"), limit()
+
+
+def k10():
+    import copy
+    a = Gen("x")
+    b = copy.copy(a)
+    return hasattr(b, "tick"), b.options, limit()
+
+
+CASES = [("k%02d" % i, []) for i in range(1, 11)]
+
+
+@dataclass
+class Made:
+    options: str
+    tick: int = field(init=False)
+    names: list[str] = field(init=False)
+    gen: Gen = field(init=False)
+
+    def begin(self, n):
+        self.tick = n
+        self.names = []
+
+    def go(self, x):
+        if x > self.tick:
+            return self.names, limit()
+        return self.gen.options, self.options, limit()
+
+
+def use(m: Made):
+    return m.go(3), limit()
+=== expect
+m.k01: output_changed
+m.k02: output_changed
+m.k03: output_changed
+m.k04: output_changed
+m.k05: output_changed
+m.k06: output_changed
+m.k07: output_changed
+m.k08: output_changed
+m.k09: output_changed
+m.k10: output_changed
+m.Made.go: output_changed
+m.use: output_changed

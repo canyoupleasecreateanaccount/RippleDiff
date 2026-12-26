@@ -567,9 +567,10 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 .iter()
                 .map(|(k, x)| Ok((k.clone(), resolve(env, x)?)))
                 .collect::<Result<_, String>>()?;
-            Ok(crate::languages::python::value::synthesized_object(
-                crate::languages::python::value::synthesized_label(&o.class),
-                attrs,
+            let label = crate::languages::python::value::synthesized_label(&o.class);
+            let custom = env.enums().named_compares(label);
+            Ok(crate::languages::python::value::stand_in(
+                label, attrs, custom,
             ))
         }
         Value::Object(o) if o.unresolved => {
@@ -601,6 +602,14 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                         Some((_, x)) => x.clone(),
                         None => match &f.default {
                             FieldDefault::Literal(l) => Value::from_json_lit(l),
+                            // Code that runs later sets it.
+                            FieldDefault::Required if f.no_init => {
+                                let class = o.class.rsplit('.').next().unwrap_or(&o.class);
+                                crate::languages::python::value::external_object(&format!(
+                                    "{class}.{}",
+                                    f.name
+                                ))
+                            }
                             _ => {
                                 return Err(format!(
                                     "field '{}' of {} has no value",
@@ -2290,12 +2299,16 @@ fn paired(
     // Whether two results are the same, with the answers of the case about
     // values from outside that stand against plain ones.
     let (mut answered, mut open) = (Vec::new(), Vec::new());
-    let mut same = |x: &Value, y: &Value| -> Result<bool, funcs::Unproven> {
+    let same = |x: &Value,
+                y: &Value,
+                answered: &mut Vec<String>,
+                open: &mut Vec<String>|
+     -> Result<bool, funcs::Unproven> {
         let compared = |x: &Value, y: &Value| funcs::same_behavior(x, y, before, after, states);
         match settled::settle(x, y, &spec.stubs) {
             None => compared(x, y),
             Some(settled::Settled::Different(by)) => {
-                answered = by;
+                answered.extend(by);
                 Ok(false)
             }
             Some(settled::Settled::Rest {
@@ -2305,9 +2318,9 @@ fn paired(
                 open: left,
             }) => {
                 let r = compared(&x, &y);
-                answered = by;
+                answered.extend(by);
                 if !left.is_empty() && matches!(r, Ok(true)) {
-                    open = left;
+                    open.extend(left);
                     return Err(funcs::Unproven::default());
                 }
                 r
@@ -2320,7 +2333,7 @@ fn paired(
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
         && (holds_function(x) || holds_function(y))
     {
-        match same(x, y) {
+        match same(x, y, &mut answered, &mut open) {
             Ok(true) => rc = Comparison3::Same,
             Ok(false) => rc = Comparison3::Different,
             Err(why) => (cause, outside_change) = (why.cause, why.outside),
@@ -2331,7 +2344,7 @@ fn paired(
     else if rc == Comparison3::NotComparable
         && let (Some(Ok(Some(x))), Some(Ok(Some(y)))) = (&b.result, &a.result)
     {
-        match same(x, y) {
+        match same(x, y, &mut answered, &mut open) {
             Ok(false) => rc = Comparison3::Different,
             // Only where answers of the case say so.
             Ok(true) if !answered.is_empty() => rc = Comparison3::Same,
@@ -2384,6 +2397,15 @@ fn paired(
             Some(cause) => format!("{why} ({cause})"),
             None => why.to_owned(),
         });
+        // Values from outside that are other ones, after other calls.
+        if outside_change.is_none() && funcs::other_outside_values(x, y) {
+            outside_change = funcs::other_deeds(
+                (b.outside_log(), &b.stubbed, &b.stopped),
+                (a.outside_log(), &a.stubbed, &a.stopped),
+                (before, after),
+                states,
+            );
+        }
     }
 
     let mut assumptions = Vec::new();
@@ -2591,7 +2613,7 @@ fn paired(
     }
     if rc == Comparison3::Same && !alone {
         for (place, x, y) in &left {
-            match funcs::same_behavior(x, y, before, after, states) {
+            match same(x, y, &mut answered, &mut open) {
                 Ok(true) => {}
                 Ok(false) => {
                     rc = Comparison3::Different;

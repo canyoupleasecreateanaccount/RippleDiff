@@ -1,0 +1,308 @@
+Lookups of outside values in containers with outside keys.
+=== base m.py
+import dataclasses
+import enum
+import foreign
+
+
+@dataclasses.dataclass(frozen=True)
+class P:
+    a: object
+    b: int = 0
+
+
+class R:
+    def __init__(self, a):
+        self.a = a
+
+    def __eq__(self, other):
+        return isinstance(other, R) and self.a == other.a
+
+    def __hash__(self):
+        return hash(self.a)
+
+
+def b01():
+    d = {("a", 1): 2, ("b", 2): 3}
+    return (foreign.load(), 1) in d, limit()
+
+
+def b02():
+    d = {("a", foreign.load(1)): 2}
+    return ("a", 1) in d, limit()
+
+
+def b03():
+    d = {P(foreign.load(1)): 2}
+    return P("x") in d, limit()
+
+
+def b04():
+    d = {P(foreign.load(1)): 2}
+    return d.get(P("x"), 4), limit()
+
+
+def b05():
+    s = {P(foreign.load(1)), P("x")}
+    return len(s), limit()
+
+
+def b06():
+    s = {R(foreign.load(1)): 1}
+    s[R("x")] = 2
+    return len(s), limit()
+
+
+def b07():
+    t = (1, foreign.load(1), 3)
+    return t.index(3), t.count("a"), limit()
+
+
+def b08():
+    xs = [foreign.load(i) for i in range(6)]
+    return min(xs), limit()
+
+
+def b09():
+    xs = [(foreign.load(i), i) for i in range(6)]
+    return max(xs), limit()
+
+
+def b10():
+    xs = [(foreign.load(i), i) for i in range(3)]
+    return sorted(xs), limit()
+
+
+def b11():
+    xs = [foreign.load(i) for i in range(5)]
+    return min(xs, key=lambda x: x.cost), limit()
+
+
+def b12():
+    xs = [P(foreign.load(1)), P(2)]
+    return P(3) in xs, xs.index(P(2)), xs.count(P(2)), limit()
+
+
+def b13():
+    t = (P(foreign.load(1)), P(2))
+    return P(3) in t, t.index(P(2)), t.count(P(2)), limit()
+
+
+def b14():
+    s = {(foreign.load(1), 1)}
+    return s - {("a", 1)}, s | {("a", 1)}, s & {("a", 1)}, limit()
+
+
+def b15():
+    d = {P(foreign.load(1)): 1}
+    d.pop(P("a"), None)
+    d.setdefault(P("b"), 3)
+    return len(d), limit()
+
+
+def b16():
+    x = foreign.load(1)
+    return P(x) == P("a"), P(x) != P(x), limit()
+
+
+def b17():
+    a = frozenset([foreign.load(1)])
+    d = {a: 1}
+    return frozenset(["a"]) in d, limit()
+
+
+def b18():
+    d = {foreign.load(1): 1}
+    return ("a", 1) in d, 5 in d, None in d, limit()
+
+
+def b19():
+    d = {"a": 1, "b": 2}
+    for k in foreign.load(1).split():
+        if k in d:
+            del d[k]
+    return d, limit()
+
+
+def b20():
+    xs = [foreign.load(i).when for i in range(3)]
+    return max(xs) - min(xs), limit()
+
+
+def b21():
+    t = ("a", "b")
+    return t.index(foreign.load(1)), limit()
+
+
+def b22():
+    d = {foreign.load(i): i for i in range(5)}
+    return len(d), limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import dataclasses
+import enum
+import foreign
+
+
+@dataclasses.dataclass(frozen=True)
+class P:
+    a: object
+    b: int = 0
+
+
+class R:
+    def __init__(self, a):
+        self.a = a
+
+    def __eq__(self, other):
+        return isinstance(other, R) and self.a == other.a
+
+    def __hash__(self):
+        return hash(self.a)
+
+
+def b01():
+    d = {("a", 1): 2, ("b", 2): 3}
+    return (foreign.load(), 1) in d, limit()
+
+
+def b02():
+    d = {("a", foreign.load(1)): 2}
+    return ("a", 1) in d, limit()
+
+
+def b03():
+    d = {P(foreign.load(1)): 2}
+    return P("x") in d, limit()
+
+
+def b04():
+    d = {P(foreign.load(1)): 2}
+    return d.get(P("x"), 4), limit()
+
+
+def b05():
+    s = {P(foreign.load(1)), P("x")}
+    return len(s), limit()
+
+
+def b06():
+    s = {R(foreign.load(1)): 1}
+    s[R("x")] = 2
+    return len(s), limit()
+
+
+def b07():
+    t = (1, foreign.load(1), 3)
+    return t.index(3), t.count("a"), limit()
+
+
+def b08():
+    xs = [foreign.load(i) for i in range(6)]
+    return min(xs), limit()
+
+
+def b09():
+    xs = [(foreign.load(i), i) for i in range(6)]
+    return max(xs), limit()
+
+
+def b10():
+    xs = [(foreign.load(i), i) for i in range(3)]
+    return sorted(xs), limit()
+
+
+def b11():
+    xs = [foreign.load(i) for i in range(5)]
+    return min(xs, key=lambda x: x.cost), limit()
+
+
+def b12():
+    xs = [P(foreign.load(1)), P(2)]
+    return P(3) in xs, xs.index(P(2)), xs.count(P(2)), limit()
+
+
+def b13():
+    t = (P(foreign.load(1)), P(2))
+    return P(3) in t, t.index(P(2)), t.count(P(2)), limit()
+
+
+def b14():
+    s = {(foreign.load(1), 1)}
+    return s - {("a", 1)}, s | {("a", 1)}, s & {("a", 1)}, limit()
+
+
+def b15():
+    d = {P(foreign.load(1)): 1}
+    d.pop(P("a"), None)
+    d.setdefault(P("b"), 3)
+    return len(d), limit()
+
+
+def b16():
+    x = foreign.load(1)
+    return P(x) == P("a"), P(x) != P(x), limit()
+
+
+def b17():
+    a = frozenset([foreign.load(1)])
+    d = {a: 1}
+    return frozenset(["a"]) in d, limit()
+
+
+def b18():
+    d = {foreign.load(1): 1}
+    return ("a", 1) in d, 5 in d, None in d, limit()
+
+
+def b19():
+    d = {"a": 1, "b": 2}
+    for k in foreign.load(1).split():
+        if k in d:
+            del d[k]
+    return d, limit()
+
+
+def b20():
+    xs = [foreign.load(i).when for i in range(3)]
+    return max(xs) - min(xs), limit()
+
+
+def b21():
+    t = ("a", "b")
+    return t.index(foreign.load(1)), limit()
+
+
+def b22():
+    d = {foreign.load(i): i for i in range(5)}
+    return len(d), limit()
+
+
+def limit():
+    return 2
+=== expect
+m.b01: output_changed
+m.b02: output_changed
+m.b03: output_changed
+m.b04: output_changed
+m.b05: output_changed
+m.b06: output_changed
+m.b07: output_changed
+m.b08: output_changed
+m.b09: output_changed
+m.b10: output_changed
+m.b11: output_changed
+m.b12: output_changed
+m.b13: output_changed
+m.b14: output_changed
+m.b15: output_changed
+m.b16: output_changed
+m.b17: output_changed
+m.b18: output_changed
+m.b19: output_changed
+m.b20: output_changed
+m.b21: same_error output_changed
+m.b22: output_changed

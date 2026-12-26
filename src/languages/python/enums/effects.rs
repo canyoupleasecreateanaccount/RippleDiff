@@ -5,6 +5,8 @@
 //! another module. A run does not import modules, so it must not read such
 //! a registry as it is written (empty).
 
+pub(super) mod objects;
+
 use crate::fast::{HashMap, HashSet};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -79,6 +81,8 @@ pub(super) struct Effects {
     /// The names of attributes stored on something the walk cannot tell,
     /// which may be a function; `*`: a computed name.
     pub loose: BTreeSet<String>,
+    /// What calling the methods of the module-level objects changes on them.
+    pub objects: BTreeMap<String, Rc<objects::Kept>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1014,12 +1018,7 @@ impl Runner<'_, '_> {
             Some(Item::Class(_, rest)) => rest.is_empty(),
             Some(Item::Name(full, rest)) if rest.is_empty() => match self.program.held.get(&full) {
                 Some(Held::Container) => true,
-                Some(Held::Made(callee)) => {
-                    let module = full.rsplit_once('.').map_or("", |(m, _)| m);
-                    let mut path = vec![module.to_owned()];
-                    path.extend(callee.iter().cloned());
-                    matches!(self.item(&path), Some(Item::Class(_, rest)) if rest.is_empty())
-                }
+                Some(Held::Made(_)) => self.class_of_held(&full).is_some(),
                 None => false,
             },
             _ => false,
@@ -1665,6 +1664,18 @@ impl Runner<'_, '_> {
         }
         for c in &code.calls {
             let at = if top { c.at } else { run.at };
+            // `register(f)`, `@mod.register` with `register = Registry()`.
+            if let Some(full) = self.called_object(run, &c.parts) {
+                let new = !out.names.contains_key(&full);
+                let entry = out.names.entry(full).or_default();
+                if new {
+                    entry.methods = Some(BTreeSet::new());
+                }
+                if let Some(methods) = &mut entry.methods {
+                    methods.insert("__call__".to_owned());
+                }
+                entry.add(importer, self.program.names[code.module], at);
+            }
             let keeps = match &c.parts[..] {
                 [f] => KEEPS_ARGUMENTS.contains(&f.as_str()),
                 [.., f] => matches!(f.as_str(), "getmembers" | "signature" | "wraps"),
@@ -1695,6 +1706,31 @@ impl Runner<'_, '_> {
                     }
                 }
             }
+        }
+    }
+
+    /// The module-level object of a class of the analyzed code that `callee`
+    /// names itself.
+    fn called_object(&self, run: &Run, callee: &[String]) -> Option<String> {
+        let (path, _) = self.path(run, callee)?;
+        let Some(Item::Name(full, rest)) = self.item(&path) else {
+            return None;
+        };
+        (rest.is_empty() && self.class_of_held(&full).is_some()).then_some(full)
+    }
+
+    /// The class of the analyzed code the module-level object `full` is made
+    /// of.
+    fn class_of_held(&self, full: &str) -> Option<String> {
+        let Held::Made(callee) = self.program.held.get(full)? else {
+            return None;
+        };
+        let module = full.rsplit_once('.').map_or("", |(m, _)| m);
+        let mut path = vec![module.to_owned()];
+        path.extend(callee.iter().cloned());
+        match self.item(&path)? {
+            Item::Class(class, rest) if rest.is_empty() => Some(class),
+            _ => None,
         }
     }
 
@@ -1936,6 +1972,7 @@ pub(super) fn effects<'a>(
         let given = own.given_out.into_iter();
         out.given_out.extend(given.filter(|(full, _)| of_it(full)));
     }
+    out.objects = runner.objects(&out.class_attrs);
     for class in program.decorated.keys() {
         if let Some(what) = runner.decorated(class, &out.open) {
             out.decorated.insert(class.clone(), what);

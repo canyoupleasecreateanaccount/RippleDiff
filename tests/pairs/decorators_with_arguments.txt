@@ -1,0 +1,104 @@
+Decorators of the code that take arguments.
+=== base m.py
+import functools
+
+
+class Reg:
+    def __init__(self, name):
+        self.name = name
+
+    def label(self, s):
+        return f"{self.name}:{s}"
+
+    def tag(self, s):
+        def deco(f):
+            @functools.wraps(f)
+            def inner(*a):
+                return self.label(s), f(*a)
+            return inner
+        return deco
+
+    def tug(self, s):
+        def deco(f):
+            def inner(*a):
+                return self.label(s), f(*a)
+            return inner
+        return deco
+
+
+r = Reg("r")
+
+
+@r.tag("t")
+def f1(x):
+    return x
+
+
+@r.tug("t")
+def f2(x):
+    return x
+
+
+def e1():
+    return f1(2), limit()
+
+
+def e2():
+    return f2(2), limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import functools
+
+
+class Reg:
+    def __init__(self, name):
+        self.name = name
+
+    def label(self, s):
+        return f"{self.name}:{s}"
+
+    def tag(self, s):
+        def deco(f):
+            @functools.wraps(f)
+            def inner(*a):
+                return self.label(s), f(*a)
+            return inner
+        return deco
+
+    def tug(self, s):
+        def deco(f):
+            def inner(*a):
+                return self.label(s), f(*a)
+            return inner
+        return deco
+
+
+r = Reg("r")
+
+
+@r.tag("t")
+def f1(x):
+    return x
+
+
+@r.tug("t")
+def f2(x):
+    return x
+
+
+def e1():
+    return f1(2), limit()
+
+
+def e2():
+    return f2(2), limit()
+
+
+def limit():
+    return 2
+=== expect
+m.e1: output_changed
+m.e2: output_changed

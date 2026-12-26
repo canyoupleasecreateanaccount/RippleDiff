@@ -1,0 +1,354 @@
+Inputs of a class of the code run the special methods of that class.
+=== base m.py
+def limit():
+    return 1
+
+
+class Bag:
+    def __init__(self, items, size):
+        if size < 0:
+            raise ValueError("size")
+        self.items = items
+        self.size = size
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    def __setitem__(self, i, v):
+        self.items[i] = v
+
+    def __delitem__(self, i):
+        self.size = 0
+
+    def __contains__(self, x):
+        return x == self.size
+
+    def __eq__(self, other):
+        return self.size == other
+
+    def __hash__(self):
+        return 5
+
+    def __lt__(self, other):
+        return self.size < other.size
+
+    def __add__(self, other):
+        return self.size + other
+
+    def __radd__(self, other):
+        return other - self.size
+
+    def __neg__(self):
+        return -self.size
+
+    def __call__(self, x):
+        return x, self.size
+
+    def __enter__(self):
+        return self.size
+
+    def __exit__(self, *a):
+        return False
+
+    def __str__(self):
+        return "bag"
+
+    def __int__(self):
+        return 7
+
+    def __index__(self):
+        return 1
+
+
+class Flag:
+    def __init__(self, on):
+        self.on = on
+
+    def __bool__(self):
+        return self.on == 3
+
+
+def d01(m: Bag):
+    return [x for x in m], limit()
+
+
+def d02(m: Bag):
+    return len(m), limit()
+
+
+def d03(m: Bag):
+    return m[0], limit()
+
+
+def d04(m: Bag):
+    m[0] = 5
+    return m.size, limit()
+
+
+def d05(m: Bag):
+    del m[0]
+    return m.size, limit()
+
+
+def d06(m: Bag):
+    return 5 in m, limit()
+
+
+def d07(m: Bag):
+    return m == 5, limit()
+
+
+def d08(m: Bag):
+    return {m: 1}, limit()
+
+
+def d09(m: Bag, k: Bag):
+    return m < k, limit()
+
+
+def d10(m: Bag):
+    return m + 1, limit()
+
+
+def d11(m: Bag):
+    return 1 + m, limit()
+
+
+def d12(m: Bag):
+    return -m, limit()
+
+
+def d13(m: Bag):
+    return m(1), limit()
+
+
+def d14(m: Bag):
+    with m as n:
+        return n, limit()
+
+
+def d15(m: Bag):
+    return str(m), f"{m}", limit()
+
+
+def d16(m: Bag):
+    return int(m), limit()
+
+
+def d17(m: Bag):
+    return [1, 2][m], limit()
+
+
+def d18(m: Bag):
+    return 1 if m else 2, limit()
+
+
+def d19(m: Flag):
+    return 1 if m else 2, limit()
+
+
+def d20(m: Bag):
+    return list(m), tuple(m), sorted(m), limit()
+
+
+def d21(m: Bag):
+    a, b = m
+    return a, b, limit()
+
+
+def d22(m: Bag):
+    return m[1:2], limit()
+=== head m.py
+def limit():
+    return 2
+
+
+class Bag:
+    def __init__(self, items, size):
+        if size < 0:
+            raise ValueError("size")
+        self.items = items
+        self.size = size
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    def __setitem__(self, i, v):
+        self.items[i] = v
+
+    def __delitem__(self, i):
+        self.size = 0
+
+    def __contains__(self, x):
+        return x == self.size
+
+    def __eq__(self, other):
+        return self.size == other
+
+    def __hash__(self):
+        return 5
+
+    def __lt__(self, other):
+        return self.size < other.size
+
+    def __add__(self, other):
+        return self.size + other
+
+    def __radd__(self, other):
+        return other - self.size
+
+    def __neg__(self):
+        return -self.size
+
+    def __call__(self, x):
+        return x, self.size
+
+    def __enter__(self):
+        return self.size
+
+    def __exit__(self, *a):
+        return False
+
+    def __str__(self):
+        return "bag"
+
+    def __int__(self):
+        return 7
+
+    def __index__(self):
+        return 1
+
+
+class Flag:
+    def __init__(self, on):
+        self.on = on
+
+    def __bool__(self):
+        return self.on == 3
+
+
+def d01(m: Bag):
+    return [x for x in m], limit()
+
+
+def d02(m: Bag):
+    return len(m), limit()
+
+
+def d03(m: Bag):
+    return m[0], limit()
+
+
+def d04(m: Bag):
+    m[0] = 5
+    return m.size, limit()
+
+
+def d05(m: Bag):
+    del m[0]
+    return m.size, limit()
+
+
+def d06(m: Bag):
+    return 5 in m, limit()
+
+
+def d07(m: Bag):
+    return m == 5, limit()
+
+
+def d08(m: Bag):
+    return {m: 1}, limit()
+
+
+def d09(m: Bag, k: Bag):
+    return m < k, limit()
+
+
+def d10(m: Bag):
+    return m + 1, limit()
+
+
+def d11(m: Bag):
+    return 1 + m, limit()
+
+
+def d12(m: Bag):
+    return -m, limit()
+
+
+def d13(m: Bag):
+    return m(1), limit()
+
+
+def d14(m: Bag):
+    with m as n:
+        return n, limit()
+
+
+def d15(m: Bag):
+    return str(m), f"{m}", limit()
+
+
+def d16(m: Bag):
+    return int(m), limit()
+
+
+def d17(m: Bag):
+    return [1, 2][m], limit()
+
+
+def d18(m: Bag):
+    return 1 if m else 2, limit()
+
+
+def d19(m: Flag):
+    return 1 if m else 2, limit()
+
+
+def d20(m: Bag):
+    return list(m), tuple(m), sorted(m), limit()
+
+
+def d21(m: Bag):
+    a, b = m
+    return a, b, limit()
+
+
+def d22(m: Bag):
+    return m[1:2], limit()
+=== expect
+m.d01: output_changed
+m.d02: output_changed
+m.d03: output_changed
+m.d04: output_changed
+m.d05: output_changed
+m.d06: output_changed
+m.d07: output_changed
+m.d08: output_changed
+m.d09: output_changed
+m.d10: output_changed
+m.d11: output_changed
+m.d12: output_changed
+m.d13: output_changed
+m.d14: output_changed
+m.d15: output_changed
+m.d16: output_changed
+m.d17: output_changed
+m.d18: output_changed
+m.d19: output_changed
+m.d20: output_changed
+m.d21: same_error
+m.d22: output_changed

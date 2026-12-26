@@ -733,6 +733,9 @@ pub enum Fact {
     Truthy,
     /// `x < lit` and the like, with a number or a text.
     Order(Order, Lit),
+    /// `x < y` and the like, `None` for `x == y`, of two values from
+    /// outside; the fact is about the pair.
+    Than(Option<Order>),
 }
 
 /// An answered question with its meaning and answer.
@@ -751,6 +754,17 @@ pub struct QuestionFact {
 /// not certain. A value that was ordered against numbers is taken to be a
 /// number, one ordered against texts a text; NaN is left out.
 pub fn facts_fit(facts: &[&QuestionFact]) -> Option<bool> {
+    if facts.iter().any(|f| matches!(f.fact, Fact::Than(_))) {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        // Two values that can be ordered are less, equal or greater.
+        return Some([Less, Equal, Greater].into_iter().any(|of| {
+            facts.iter().all(|f| match f.fact {
+                Fact::Than(Some(op)) => op.holds(of) == f.answer,
+                Fact::Than(None) => of.is_eq() == f.answer,
+                _ => true,
+            })
+        }));
+    }
     let equal = facts.iter().find_map(|f| match &f.fact {
         Fact::Eq(lit) if f.answer => Some(lit),
         _ => None,
@@ -803,7 +817,7 @@ fn answers_hold(v: &Lit, facts: &[&QuestionFact]) -> Option<bool> {
         let holds = match &f.fact {
             Fact::Eq(lit) => v.equals(lit)?,
             Fact::Truthy => v.truthy()?,
-            Fact::Order(_, Lit::Enum(_)) => return None,
+            Fact::Order(_, Lit::Enum(_)) | Fact::Than(_) => return None,
             Fact::Order(op, lit) => match (v, v.order(lit)) {
                 (Lit::Enum(_), _) => return None,
                 (_, Some(of)) => op.holds(of),
@@ -841,6 +855,7 @@ fn within_bounds(facts: &[&QuestionFact], whole: bool, text: bool) -> Option<boo
                 out.push(&zero);
                 continue;
             }
+            Fact::Than(_) => return None,
         };
         if matches!(lit, Lit::Str(_)) != text || lit.order(lit).is_none() {
             return None;
@@ -1379,6 +1394,25 @@ mod fact_tests {
         );
         // Compared with a number and a text.
         assert_eq!(fit(&[text(Lt, "a", true), is(Gt, 1, true)]), None);
+    }
+
+    #[test]
+    fn two_values_are_less_equal_or_greater() {
+        let than = |op: Option<Order>, a: bool| fact(Fact::Than(op), a);
+        let fit = |facts: &[QuestionFact]| facts_fit(&facts.iter().collect::<Vec<_>>());
+        let (lt, gt, le) = (Some(Order::Lt), Some(Order::Gt), Some(Order::Le));
+        assert_eq!(fit(&[than(lt, true), than(gt, true)]), Some(false));
+        assert_eq!(fit(&[than(lt, true), than(None, true)]), Some(false));
+        assert_eq!(fit(&[than(lt, false), than(gt, false)]), Some(true));
+        assert_eq!(
+            fit(&[than(lt, false), than(gt, false), than(None, false)]),
+            Some(false)
+        );
+        assert_eq!(fit(&[than(le, true), than(None, false)]), Some(true));
+        assert_eq!(
+            fit(&[than(le, true), than(None, false), than(lt, false)]),
+            Some(false)
+        );
     }
 
     #[test]

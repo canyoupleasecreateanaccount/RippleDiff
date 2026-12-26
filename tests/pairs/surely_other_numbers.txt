@@ -1,0 +1,51 @@
+Values from outside that are surely other numbers.
+=== base m.py
+import foreign
+
+
+def a(u):
+    return foreign.load(u)
+
+
+def b(u):
+    return len(foreign.load(u)) + 1
+
+
+def c(u):
+    return foreign.load(u)
+
+
+def d(u):
+    return "a" + foreign.load(u)
+
+
+def e(u):
+    return foreign.load(u)
+=== head m.py
+import foreign
+
+
+def a(u):
+    return foreign.load(u) + 1
+
+
+def b(u):
+    return len(foreign.load(u))
+
+
+def c(u):
+    return 2 * foreign.load(u)
+
+
+def d(u):
+    return foreign.load(u)
+
+
+def e(u):
+    return foreign.load(u) + 0
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.d: output_changed
+m.e: outside_changed

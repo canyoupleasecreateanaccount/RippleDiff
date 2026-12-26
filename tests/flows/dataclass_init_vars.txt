@@ -1,0 +1,138 @@
+Values given to `InitVar` parameters of dataclasses.
+(See `ways_to_write.txt` for the format.)
+
+=== init-vars: make third fourth total via
+from dataclasses import InitVar, dataclass, field
+
+
+@dataclass
+class Sync:
+    late: int = field(init=False)
+    ori: InitVar[int]
+    x: int = 0
+
+    def __post_init__(self, ori):
+        self.late = ori
+
+
+def make():
+    return Sync(predict(1), 3).late
+
+
+def total():
+    s = Sync(ori=predict(2))
+    return s.late
+
+
+def third():
+    s = Sync(1, predict(3))
+    return s.x
+
+
+def fourth():
+    s = Sync(1, x=predict(3))
+    return s.x
+
+
+def via():
+    s = Sync(*[predict(3)])
+    return s.late
+
+
+def other():
+    s = Sync(1, 2)
+    return s.ori
+=== init-vars-with-late-fields: a b
+import dataclasses
+
+
+@dataclasses.dataclass
+class Item:
+    n: int
+    tax: dataclasses.InitVar[int] = 3
+    total: int = dataclasses.field(init=False, default=0)
+
+    def __post_init__(self, tax):
+        self.total = self.n * tax
+
+
+def a():
+    i = Item(2, predict(1))
+    return i.total
+
+
+def b():
+    i = Item(predict(2))
+    return i.total
+
+
+def c():
+    i = Item(3)
+    return i.tax
+=== init-vars-of-kept-objects: handler read
+import outside
+from dataclasses import InitVar, dataclass, field
+
+REG = []
+
+
+@dataclass
+class Sync:
+    ori: InitVar[int]
+    late: int = field(init=False)
+    x: int = 0
+
+    def __post_init__(self, ori):
+        self.late = ori
+
+
+def make():
+    REG.append(Sync(predict(1)))
+
+
+def read():
+    return REG[0].late
+
+
+def push():
+    outside.run(Sync(ori=predict(1)))
+
+
+def handler(s: Sync):
+    return s.late
+
+
+def plain(s: Sync):
+    return s.x
+=== init-vars-inherited: handler2
+import outside
+from dataclasses import InitVar, dataclass, field
+
+
+@dataclass
+class Base:
+    ori: InitVar[int]
+    k: InitVar[int] = 0
+    late: int = field(init=False)
+    x: int = 0
+
+    def __post_init__(self, first, second):
+        self.late = second
+        self.other = first
+
+
+@dataclass
+class Sync(Base):
+    y: int = 0
+
+
+def push():
+    outside.run(Sync(1, predict(1)))
+
+
+def handler(s: Sync):
+    return s.other
+
+
+def handler2(s: Sync):
+    return s.late

@@ -22,6 +22,11 @@ use crate::languages::python::ParsedModule;
 /// Functions one module's import is followed into, at most.
 const MAX_RUNS: usize = 4000;
 
+/// Attributes a path has below the deepest module, at most. A function that
+/// calls itself with `error.__cause__` gets a longer path each time; what
+/// follows this many changes nothing in what the path starts at.
+const MAX_ATTRIBUTES: usize = 8;
+
 /// Something changed at import time.
 #[derive(Default, Debug, Clone)]
 pub(super) struct Change {
@@ -985,6 +990,8 @@ struct Runner<'a, 'p> {
     program: &'p Program<'a>,
     aliases: &'p BTreeMap<&'a String, BTreeMap<String, String>>,
     modules: &'p BTreeSet<String>,
+    /// Parts of the longest module name.
+    deepest: usize,
 }
 
 impl Runner<'_, '_> {
@@ -1036,7 +1043,7 @@ impl Runner<'_, '_> {
             .flat_map(|p| p.split('.').map(str::to_owned))
             .collect();
         for _ in 0..8 {
-            let at = (1..parts.len())
+            let at = (1..parts.len().min(self.deepest + 1))
                 .rev()
                 .find(|n| self.modules.contains(&parts[..*n].join(".")))?;
             let module = parts[..at].join(".");
@@ -1120,6 +1127,12 @@ impl Runner<'_, '_> {
     /// The full path of what `parts` names in the code of `run`; the flag:
     /// it starts at an object of that class.
     fn path(&self, run: &Run, parts: &[String]) -> Option<(Vec<String>, bool)> {
+        let (mut path, instance) = self.whole_path(run, parts)?;
+        path.truncate(self.deepest + MAX_ATTRIBUTES);
+        Some((path, instance))
+    }
+
+    fn whole_path(&self, run: &Run, parts: &[String]) -> Option<(Vec<String>, bool)> {
         let mut parts = parts.to_vec();
         let mut at = Some(run.code);
         for _ in 0..16 {
@@ -1947,6 +1960,11 @@ pub(super) fn effects<'a>(
         program: &program,
         aliases,
         modules: names,
+        deepest: names
+            .iter()
+            .map(|m| m.split('.').count())
+            .max()
+            .unwrap_or(0),
     };
     let mut out = Effects::default();
     for t in program.codes.iter().flat_map(|c| &c.touches) {

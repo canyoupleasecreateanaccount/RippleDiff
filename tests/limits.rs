@@ -597,3 +597,27 @@ fn counts_at_the_end_of_the_int_range() {
         assert_eq!(after(run), *expected, "{body}");
     }
 }
+
+/// What the static search keeps must not grow with every step of the code it
+/// reads.
+#[test]
+fn the_static_search_does_not_grow_without_end() {
+    // Each call of `walk` hands a longer path on.
+    let shown: String = (0..12)
+        .map(|i| format!("    outside.show(error.part{i})\n"))
+        .collect();
+    let calls_itself = format!(
+        "import outside\n\nERROR = outside.make()\n\n\ndef walk(error, depth):\n{shown}    walk(error.cause, depth + 1)\n\n\nwalk(ERROR, 0)\n"
+    );
+    // Each statement gives a name what another one holds, one deeper.
+    let steps: String = (0..4000)
+        .map(|i| format!("        n{} = n{}.a{}\n", i % 30, (i * 7 + 3) % 30, i % 40))
+        .collect();
+    let names = format!(
+        "class C:\n    def __init__(self):\n        self.rows = {{}}\n\n    def add(self, k, v):\n        self.rows[k] = v\n\n    def work(self):\n        n3 = self.rows\n{steps}"
+    );
+    for module in [&calls_itself, &names] {
+        let run = runs(module, &["    return x + 1"]);
+        assert_eq!(after(&run[0]), "VALUE 2");
+    }
+}

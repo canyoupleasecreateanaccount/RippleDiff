@@ -69,7 +69,7 @@ use serde::{Deserialize, Serialize};
 
 use self::implicit::{IMPLICIT, Implicit, Part};
 use crate::analysis::value::{
-    FlowGraph, FlowLink, FlowNodeInfo, GivenBack, LinkList, Object, Walker, WriteGap,
+    FlowGraph, FlowLink, FlowNodeInfo, GivenBack, LinkList, Object, SharedLinks, Walker, WriteGap,
 };
 use crate::model::{
     Callsite, Counts, Diagnostic, Edge, EdgeKind, Node, NodeKind, Resolution, Severity,
@@ -3293,6 +3293,7 @@ fn add_calls(graph: &mut SnapshotGraph, added: Vec<Edge>) {
 #[derive(Default)]
 struct Writes {
     known: HashMap<(String, bool), Result<LinkList, ()>>,
+    shared: SharedLinks,
     /// Those that need a long search, which waits until the others have an
     /// answer (see `settle`).
     later: Vec<(String, bool)>,
@@ -3320,6 +3321,9 @@ impl Writes {
         parts: Parts<'a>,
         aliases: &mut Option<alias::Aliases<'a>>,
     ) -> Option<LinkList> {
+        if let Some(links) = self.shared.of(node) {
+            return Some(links.clone());
+        }
         self.ask(flow, node, parts, aliases)?.clone().ok()
     }
 
@@ -3355,20 +3359,37 @@ impl Writes {
             if later {
                 self.later.push((node.to_owned(), added));
             }
-            let found = Self::answer(found, added);
+            let found = Self::answer(found, added, &mut self.shared);
             self.gave_up = self.all && !later && found.is_err();
             found
         });
         Some(found)
     }
 
-    fn answer(found: Result<Vec<FlowLink>, alias::Stop>, added: bool) -> Result<LinkList, ()> {
+    fn answer(
+        found: Result<Vec<FlowLink>, alias::Stop>,
+        added: bool,
+        shared: &mut SharedLinks,
+    ) -> Result<LinkList, ()> {
         match found {
-            Ok(links) => Ok(LinkList::new(links)),
+            Ok(links) => Ok(shared.share(links)),
             // A method of an object from other code: a call of it.
             Err(alias::Stop::Unknown) if added => Ok(LinkList::default()),
             Err(_) => Err(()),
         }
+    }
+
+    /// The hubs the lists lead to, with their links.
+    fn hubs<'l>(&self, lists: impl Iterator<Item = &'l LinkList>) -> BTreeMap<String, LinkList> {
+        let mut hubs = BTreeMap::new();
+        for l in lists.flat_map(|l| l.iter()) {
+            if let Some(links) = self.shared.of(&l.to)
+                && !hubs.contains_key(&l.to)
+            {
+                hubs.insert(l.to.clone(), links.clone());
+            }
+        }
+        hubs
     }
 
     /// Makes the searches that wait; true: a write has links now, so that
@@ -3385,7 +3406,7 @@ impl Writes {
                 break;
             }
             let found = parts.aliases(aliases).follow(flow, &node, added, true);
-            let found = Self::answer(found, added);
+            let found = Self::answer(found, added, &mut self.shared);
             self.failed = match found {
                 Ok(_) => 0,
                 Err(()) => self.failed + 1,
@@ -3512,6 +3533,8 @@ struct Traced {
 /// Where values go (see `PythonSnapshot::follow_values`).
 struct Followed {
     links: Vec<(String, LinkList)>,
+    /// The hubs these links lead to.
+    hubs: BTreeMap<String, LinkList>,
     lost: Vec<String>,
     /// How many of the writes they reach can't be followed.
     stuck: usize,
@@ -3556,6 +3579,7 @@ fn followed_writes<'a>(
             seeds,
             max_nodes,
             &mut |node| match writes.ask(flow, node, parts, aliases) {
+                None => writes.shared.of(node).cloned(),
                 Some(Ok(links)) => {
                     followed.insert(node.to_owned(), links.clone());
                     Some(links.clone())
@@ -3564,7 +3588,6 @@ fn followed_writes<'a>(
                     stuck.insert(node.to_owned());
                     None
                 }
-                None => None,
             },
         );
         if !writes.settle(flow, parts, aliases) {
@@ -3598,6 +3621,9 @@ fn followed_writes<'a>(
         })
         .collect();
     let mut by_number: HashMap<u32, &str> = HashMap::default();
+    for (hub, links) in writes.hubs(followed.values()) {
+        walker.add_list(&hub, &links);
+    }
     for (node, links) in &followed {
         walker.add_list(node, links);
         by_number.insert(walker.number(node), node);
@@ -3810,6 +3836,7 @@ impl PythonSnapshot {
             return None;
         }
         Some(Followed {
+            hubs: writes.hubs(links.iter().map(|(_, l)| l)),
             links,
             lost,
             stuck,
@@ -3821,6 +3848,7 @@ impl PythonSnapshot {
     fn take_followed(&mut self, followed: Followed) {
         let Followed {
             links,
+            hubs,
             lost,
             graph,
             calls_missing,
@@ -3846,6 +3874,10 @@ impl PythonSnapshot {
             if !given(&self.flow, &node) {
                 self.flow.by_reference.insert(node);
             }
+        }
+        for (hub, links) in hubs {
+            added.extend(LinkList::unwrap_or_clone(links));
+            self.flow.hubs.insert(hub);
         }
         for node in lost {
             let kind = match given(&self.flow, &node) {

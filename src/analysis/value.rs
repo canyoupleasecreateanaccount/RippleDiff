@@ -506,6 +506,75 @@ impl Names {
 /// Links that several nodes may share.
 pub type LinkList = Rc<Vec<FlowLink>>;
 
+/// What the nodes that stand for a part of long lists are called, after the
+/// prefix of the side.
+const SHARED_READS: &str = ":hub:shared-reads:";
+
+/// What is written into an object nothing is known of is read at thousands
+/// of places, mostly the same ones for every such write: hundreds of writes
+/// with links to each of them are millions of links. The parts that long
+/// lists have in common are kept once, each behind a hub (see
+/// `FlowGraph::hubs`).
+#[derive(Default)]
+pub struct SharedLinks {
+    parts: Parts<(String, Option<String>)>,
+    /// By the numbers of the parts.
+    lists: Vec<(String, LinkList)>,
+}
+
+impl SharedLinks {
+    /// The links of a node, the parts of a long list through hubs.
+    pub fn share(&mut self, links: Vec<FlowLink>) -> LinkList {
+        let Some(from) = links.first().map(|l| l.from.clone()) else {
+            return LinkList::default();
+        };
+        let of_any = |l: &FlowLink| {
+            l.from == from && l.kind == EdgeKind::DefUse && l.resolution == Resolution::Possible
+        };
+        if !is_long(links.iter().filter(|l| of_any(l)).count()) {
+            return Rc::new(links);
+        }
+        let side = from.split(':').next().unwrap_or_default();
+        let (reads, mut out): (Vec<_>, Vec<_>) = links.into_iter().partition(of_any);
+        let places: Vec<_> = reads.into_iter().map(|l| (l.to, l.slot)).collect();
+        let link = |from: &str, to: &str, slot: &Option<String>| FlowLink {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            kind: EdgeKind::DefUse,
+            slot: slot.clone(),
+            resolution: Resolution::Possible,
+        };
+        for (part, number) in self.parts.divide(&places, |_| true).of(&places) {
+            let Some(number) = number.map(|n| n as usize) else {
+                out.extend(part.iter().map(|(to, slot)| link(&from, to, slot)));
+                continue;
+            };
+            if number == self.lists.len() {
+                let hub = format!("{side}{SHARED_READS}{number}");
+                let of_hub = part.iter().map(|(to, slot)| link(&hub, to, slot));
+                let of_hub = Rc::new(of_hub.collect());
+                self.lists.push((hub, of_hub));
+            }
+            out.push(link(&from, &self.lists[number].0, &None));
+        }
+        out.sort();
+        Rc::new(out)
+    }
+
+    /// The links of a hub made here.
+    pub fn of(&self, id: &str) -> Option<&LinkList> {
+        let (_, number) = id.split_once(SHARED_READS)?;
+        let (hub, links) = self.lists.get(number.parse::<usize>().ok()?)?;
+        (hub == id).then_some(links)
+    }
+}
+
+/// Whether a node is a hub of `SharedLinks`.
+fn is_shared(id: &str) -> bool {
+    let at = id.find(':').unwrap_or_default();
+    id[at..].starts_with(SHARED_READS)
+}
+
 /// The links that leave a node.
 #[derive(Default)]
 struct Links {
@@ -726,7 +795,7 @@ impl<'g> Walker<'g> {
         let id = &*self.names.list[at];
         let kind = self.g.nodes.get(id).map(|n| n.kind);
         let info = Info {
-            hub: self.g.hubs.contains(id),
+            hub: self.g.hubs.contains(id) || is_shared(id),
             object: id
                 .strip_prefix(PUT)
                 .map(|p| self.names.ids.get(p).copied().unwrap_or(NOWHERE)),
@@ -862,7 +931,15 @@ impl<'g> Walker<'g> {
                 inner: (0, Resolution::Resolved),
             };
             if info.hub {
-                for l in out {
+                let own = self.more.get(&at).cloned();
+                let own = match own {
+                    None if out.is_empty() => {
+                        more(&self.names.list[at as usize]).map(|l| self.numbered(&l))
+                    }
+                    own => own,
+                };
+                let out = self.out.get(at as usize).map_or(&[][..], |l| &l.list);
+                for l in out.iter().chain(own.iter().flat_map(|l| &l.list)) {
                     if l.kind == EdgeKind::DefUse {
                         let known = res.max(l.resolution).max(Resolution::Possible);
                         push(&mut queue, dist, any(l.to, l.slot, known));
@@ -1078,5 +1155,91 @@ impl<'g> Walker<'g> {
             to_callers,
             truncated,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn link(from: &str, to: &str, slot: Option<&str>, kind: EdgeKind) -> FlowLink {
+        FlowLink {
+            from: from.to_owned(),
+            to: to.to_owned(),
+            kind,
+            slot: slot.map(str::to_owned),
+            resolution: Resolution::Possible,
+        }
+    }
+
+    /// Three writes read at the same places but for a few, one of which is
+    /// written on.
+    fn lists() -> Vec<Vec<FlowLink>> {
+        let reads = |write: usize| {
+            let from = format!("h:expr:m.w{write}");
+            let own = (0..600).filter(move |i| i % 200 != write);
+            let mut all: Vec<FlowLink> = own
+                .map(|i| {
+                    let slot = (i % 3 == 0).then_some("args[0]");
+                    link(&from, &format!("h:call:m.r{i:03}"), slot, EdgeKind::DefUse)
+                })
+                .collect();
+            all.push(link(&from, "h:call:m.back", None, EdgeKind::ReturnToCall));
+            all.sort();
+            all
+        };
+        (0..3).map(reads).collect()
+    }
+
+    #[test]
+    fn shared_links_lead_to_the_same_places() {
+        let lists = lists();
+        let mut shared = SharedLinks::default();
+        let through: Vec<LinkList> = lists.iter().map(|l| shared.share(l.clone())).collect();
+        let kept = through.iter().chain(shared.lists.iter().map(|l| &l.1));
+        let kept: usize = kept.map(|l| l.len()).sum();
+        assert!(kept < 1_000, "{kept} links instead of 1800");
+        let mut graph = FlowGraph::default();
+        let on = link("h:call:m.r100", "h:expr:m.w1", None, EdgeKind::DefUse);
+        graph.add_links([on]);
+        let seeds = ["h:expr:m.w0".to_owned()];
+        let of = |lists: &[LinkList], node: &str| {
+            let n = node.strip_prefix("h:expr:m.w")?.parse::<usize>().ok()?;
+            Some(lists[n].clone())
+        };
+        let direct: Vec<LinkList> = lists.into_iter().map(Rc::new).collect();
+        let expected = Walker::new(&graph).walk(&seeds, 10_000, &mut |n| of(&direct, n));
+        let found = Walker::new(&graph).walk(&seeds, 10_000, &mut |n| {
+            shared.of(n).cloned().or_else(|| of(&through, n))
+        });
+        // The write, what both writes reach, and the second write.
+        assert_eq!(expected.reached.len(), 603);
+        assert_eq!(
+            format!("{:?}", found.reached),
+            format!("{:?}", expected.reached)
+        );
+
+        // The same as links of the graph.
+        for l in through.iter().chain(shared.lists.iter().map(|l| &l.1)) {
+            graph.add_links(l.iter().cloned());
+        }
+        graph.hubs.extend(shared.lists.iter().map(|l| l.0.clone()));
+        let in_graph = value_walk(&graph, &seeds);
+        assert_eq!(
+            format!("{:?}", in_graph.reached),
+            format!("{:?}", expected.reached)
+        );
+    }
+
+    fn value_walk(graph: &FlowGraph, seeds: &[String]) -> Traversal {
+        Walker::new(graph).walk(seeds, 10_000, &mut |_| None)
+    }
+
+    #[test]
+    fn short_lists_have_no_hubs() {
+        let mut shared = SharedLinks::default();
+        let few: Vec<FlowLink> = lists().remove(0).into_iter().take(100).collect();
+        assert_eq!(*shared.share(few.clone()), few);
+        assert!(shared.lists.is_empty());
     }
 }

@@ -112,6 +112,32 @@ enum Root {
     Name(String),
 }
 
+/// How deep in one root the objects of a name are: whether they are the
+/// root itself, and the least depth below it. A mark or a reference at some
+/// depth holds for all below, so `node = node.parent` need not keep them all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Depths {
+    itself: bool,
+    below: Option<usize>,
+}
+
+impl Depths {
+    /// Adds a depth; whether that says something new.
+    fn add(&mut self, depth: usize) -> bool {
+        let old = *self;
+        if depth == 0 {
+            self.itself = true;
+        } else {
+            self.below = Some(self.below.map_or(depth, |d| d.min(depth)));
+        }
+        *self != old
+    }
+
+    fn all(self) -> impl Iterator<Item = usize> {
+        self.itself.then_some(0).into_iter().chain(self.below)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Module,
@@ -550,7 +576,7 @@ struct Scan {
     target: usize,
     /// (scope id, name) -> what the name may hold an object of, and how
     /// deep in it (`row = self.rows[k]`: `rows`, 1).
-    aliases: HashMap<(u32, String), Vec<(Root, usize)>>,
+    aliases: HashMap<(u32, String), HashMap<Root, Depths>>,
     /// Aliases were added in this pass.
     grew: bool,
     /// Record depths (the last pass); earlier passes only find aliases.
@@ -655,7 +681,9 @@ impl Scan {
                     out.push((r, depth));
                 }
                 if let Some(rs) = self.aliases.get(&self.alias_key(n.id.as_str())) {
-                    out.extend(rs.iter().map(|(r, d)| (r.clone(), d + depth)));
+                    for (r, depths) in rs {
+                        out.extend(depths.all().map(|d| (r.clone(), d + depth)));
+                    }
                 }
             }
             // The value itself may be what the expression gives.
@@ -750,11 +778,8 @@ impl Scan {
         }
         let key = self.alias_key(name);
         let entry = self.aliases.entry(key).or_default();
-        for r in rs {
-            if !entry.contains(&r) {
-                entry.push(r);
-                self.grew = true;
-            }
+        for (r, d) in rs {
+            self.grew |= entry.entry(r).or_default().add(d);
         }
     }
 

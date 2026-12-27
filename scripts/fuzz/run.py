@@ -41,7 +41,14 @@ for entry, args in ns["CASES"]:
             r = ns[entry](*args)
             if inspect.iscoroutine(r):
                 r = asyncio.run(r)
-            text = repr(r)
+            # Python prints no int of over 4300 digits. That is an error of
+            # this `repr`, not of the function: such a result is skipped.
+            try:
+                text = repr(r)
+            except ValueError as e:
+                if "integer string conversion" not in str(e):
+                    raise
+                text = " at 0x"
             # Addresses (functions, generators) are not reproducible.
             res = ["VALUE", text] if len(text) <= 4000 and " at 0x" not in text else ["SKIP", ""]
         except Exception as e:

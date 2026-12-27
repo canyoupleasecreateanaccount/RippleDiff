@@ -1617,6 +1617,32 @@ before it. On 16 commits with enough time for both builds, the two give
 the same results in all but two functions, whose number of cases also
 varies between runs of one build.
 
+### 200 commits no run had used
+
+The rules were tuned on the commits above, so 200 other ones were run
+once with the release build: one commit each of 200 repositories drawn at
+random from those in [`research/pilot-base`](../research/pilot-base/README.md)
+that no run or sample had used (four runs side by side, 600 s). They are compared
+with the 330 commits of the same search in the run above, because those
+projects are smaller than the ones of the first pilots.
+
+| | 330 used before | 200 new |
+|---|---:|---:|
+| Finished | 330 | 198 |
+| Complete reports | 87.3% | 83.3% |
+| UNKNOWN cases | 5.5% | 3.9% |
+| Functions run | 7,676 | 5,370 |
+| ... with findings | 176 (2.3%) | 162 (3.0%) |
+| Runs with findings | 75 (23%) | 56 (28%) |
+| Median time | 3.3 s | 5.1 s |
+| 90% within | 52 s | 67 s |
+
+The new commits do not do worse beyond what 200 commits can tell apart.
+The findings were not checked by hand. Two runs were killed for memory
+beside the others; alone, both finish: TensorRT-Model-Connect (54 MB of
+Python) in 376 s with 10.8 GB, mixle (32 MB) in 241 s with
+8.3 GB.
+
 ## Precision of findings: 120 findings checked by hand
 
 How many of the cases whose output or error changed are real changes of

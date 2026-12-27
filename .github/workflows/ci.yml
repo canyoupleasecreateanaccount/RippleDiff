@@ -118,7 +118,7 @@ jobs:
         # that failed.
         shell: bash
         run: |
-          # The floor is below the current figure (85% in 0.9.0): it catches
+          # The floor is below the current figure (88% in 0.9.0): it catches
           # a large untested addition, not every small move. Measured on a
           # release build: a debug build with coverage counters is too slow
           # for the tests with a time limit.

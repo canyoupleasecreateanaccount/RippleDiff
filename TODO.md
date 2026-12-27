@@ -10,10 +10,14 @@ what is needed for that. Problems with numbers and examples are in
 ## 1. A corpus of 10,000 new pull requests, chosen by field
 
 Why a new one. Rules were written and tuned on the 3,821 commits the
-releases were measured on, so their numbers flatter the tool. And the base
-in [`research/pilot-base`](research/pilot-base/README.md) (10,548 commits
-of 5,491 repositories) came from a search by stars, so it follows what is
-popular now. The dependencies of 400 of its repositories, picked at random:
+releases were measured on. A check on 200 commits of repositories no run
+had seen shows no sign that this flatters the numbers of the same kind of
+project (83% complete and 3.9% UNKNOWN, against 87% and 5.5% on the 330
+commits of the same search that were used), but it says nothing about
+other kinds. The base in [`research/pilot-base`](research/pilot-base/README.md)
+(10,548 commits of 5,491 repositories) came from a search by stars, so it
+follows what is popular now. The dependencies of 400 of its repositories,
+picked at random:
 
 | Field | Share of the base | New pull requests |
 |---|---|---|

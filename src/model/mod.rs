@@ -629,6 +629,12 @@ pub struct SideRun {
     /// `changed_code::ChangedCode`.
     #[serde(skip)]
     pub changed_ran: std::collections::BTreeSet<u32>,
+    /// Outside calls made where a changed `except` clause catches what they
+    /// raise, as the questions that make them raise it
+    /// (`?requests.get()#1 raises requests.Timeout`), in the order of the
+    /// calls.
+    #[serde(skip)]
+    pub may_raise: Vec<String>,
 }
 
 /// A plain value looked up in a container (`HANDLERS[kind]`, `kind in
@@ -1138,6 +1144,9 @@ pub struct ExploreCase {
     /// [`SideRun::changed_ran`]).
     #[serde(skip)]
     pub changed_ran: [std::collections::BTreeSet<u32>; 2],
+    /// [`SideRun::may_raise`] of both versions.
+    #[serde(skip)]
+    pub may_raise: Vec<String>,
     /// How far a changed output or error can be trusted, for cases that
     /// have one (docs/SIMULATION.md, "Confidence of a finding").
     #[serde(skip_serializing_if = "Option::is_none")]

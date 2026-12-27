@@ -56,6 +56,7 @@ mod lookups;
 mod objects;
 mod places;
 pub mod ran;
+mod reach;
 mod receiver;
 pub mod samples;
 mod tables;
@@ -3866,6 +3867,7 @@ fn explore_unguarded(
         answer_rest: None,
         trial: false,
         untyped_as_objects: false,
+        any_inputs: false,
         unfinished: false,
         receiver: None,
         keys: None,
@@ -3903,6 +3905,7 @@ fn explore_unguarded(
             explore_rounds(before, after, entry, &options)?
         }
     };
+    reach::the_change(before, after, &mut best, &options)?;
     call_returned_functions(before, after, &mut best, &options)?;
     name_outside_changes(&mut best);
     note_hidden(&mut best);
@@ -4071,6 +4074,7 @@ fn call_returned_functions(
                 answer_rest: None,
                 trial: false,
                 untyped_as_objects: false,
+                any_inputs: false,
                 unfinished: false,
                 receiver: None,
                 keys: None,
@@ -5740,6 +5744,9 @@ struct ExploreOptions<'a> {
     /// the constructor of `self`, and attributes of the inputs get objects
     /// from outside the analyzed code (see `turned_away`).
     untyped_as_objects: bool,
+    /// Whether inputs are values from outside the analyzed code, which stand
+    /// for any value (see `reach`).
+    any_inputs: bool,
     /// Whether the constructor of `self` goes on after what fails in it (see
     /// `never_built`).
     unfinished: bool,
@@ -5902,6 +5909,7 @@ fn explore_round(
         changed,
         answer_rest,
         untyped_as_objects,
+        any_inputs,
         unfinished,
         trial,
         receiver,
@@ -6260,7 +6268,7 @@ fn explore_round(
                         {
                             continue;
                         }
-                        let generated = if object {
+                        let generated = if object || any_inputs && !reach::finite(ty.as_deref()) {
                             Some(vec![external_input(&pname)])
                         } else {
                             candidates(ty.as_deref(), &lits, 4, &[after, before]).or_else(|| {
@@ -6373,6 +6381,12 @@ fn explore_round(
                 own.extend(values);
                 values = own;
             }
+            dims.push((name.clone(), "input", values));
+            continue;
+        }
+        if any_inputs && !reach::finite(ty.as_deref()) {
+            let mut values = vec![external_input(name)];
+            values.extend(default.clone());
             dims.push((name.clone(), "input", values));
             continue;
         }
@@ -7049,6 +7063,11 @@ fn explore_round(
         let values = places::values(place, &lits, &[after, before]);
         if !values.is_empty() && !fixed_stubs.contains_key(place) {
             dims.push((place.clone(), "stub", values));
+        }
+    }
+    for (question, answer) in fixed_stubs {
+        if reach::makes_raise(question) {
+            dims.push((question.clone(), "stub", vec![answer.clone()]));
         }
     }
     // A returned function: which case of the function that returns it
@@ -8010,6 +8029,13 @@ fn explore_round(
                 run.before.changed_ran.clone(),
                 run.after.changed_ran.clone(),
             ],
+            may_raise: {
+                let mut both = run.before.may_raise.clone();
+                let new =
+                    (run.after.may_raise.iter()).filter(|q| !run.before.may_raise.contains(q));
+                both.extend(new.cloned());
+                both
+            },
             confidence: None,
             confidence_reason: None,
         };
@@ -8246,6 +8272,13 @@ fn confidence(
         (
             Confidence::Medium,
             "the versions differ in one order of a set and agree in another; the order changes from one run of Python to the next",
+        )
+    } else if (case.stubs.iter()).any(|(k, v)| {
+        reach::makes_raise(k) && *v == crate::model::TypedValue::of(&Value::Bool(true))
+    }) {
+        (
+            Confidence::Medium,
+            "the versions differ where a call outside the repository raises an exception; whether that call can raise it is not known",
         )
     } else if case.error_changed && !case.output_changed && case.external {
         (
@@ -8970,6 +9003,7 @@ mod tests {
         let mut side = crate::model::SideRun {
             none_place: None,
             changed_ran: Default::default(),
+            may_raise: Default::default(),
             status: RunStatus::Unknown,
             result: None,
             reason: None,
@@ -9011,6 +9045,7 @@ mod tests {
         let side = |end: GenEnd| crate::model::SideRun {
             none_place: None,
             changed_ran: Default::default(),
+            may_raise: Default::default(),
             status: RunStatus::Value,
             result: Some(crate::model::TypedValue::of(&Value::generator(
                 "tracks",
@@ -9127,6 +9162,7 @@ mod tests {
             other_deeds: None,
             hidden: Vec::new(),
             changed_ran: Default::default(),
+            may_raise: Default::default(),
             difference: None,
             confidence: None,
             confidence_reason: None,
@@ -9287,6 +9323,7 @@ mod tests {
             other_deeds: None,
             hidden: Vec::new(),
             changed_ran: Default::default(),
+            may_raise: Default::default(),
             difference: None,
             confidence: None,
             confidence_reason: None,

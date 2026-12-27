@@ -1323,7 +1323,11 @@ A decision about an external value is a *question*: its truth
 `isinstance()`, and whether a loop over it has items. In a scenario a stub
 named after the question answers it (`"?bool(requests.get()#1.ok)": true`;
 the question names the value without its arguments); unanswered, the
-branch is UNKNOWN and the reason names the question. Explore answers each
+branch is UNKNOWN and the reason names the question. A comparison (`==`,
+`<`, ...) whose result the function goes on to use as an object
+(`mask = scores > 0.5`, then `mask.any()` or `mask[0]`, also through `&`,
+`|` and `~`) is no question but a further external value, `(scores > 0.5)`,
+as arrays give one. Explore answers each
 question both ways (a stub dimension with two values), for up to six
 rounds, since an answer often leads to the next question. Each round takes
 up to four questions and calls, those that held up the most cases first.
@@ -1723,6 +1727,27 @@ none of the literals it is compared with), up to 200 per run. The answers are li
 the case's stubs. The round counts when it leaves no larger a share of
 the cases UNKNOWN.
 
+### Exceptions of outside calls
+
+A call outside the analyzed code gives a value; what it raises is not
+known, so the `except` clauses around it are not reached on their own. A
+stub makes it raise: `"?requests.get()#1 raises requests.Timeout": true`,
+with the call named as in the questions above and the exception by its
+full name (`FileNotFoundError` for a builtin one). The same goes for an
+item or an attribute of an outside value (`"?os.environ['X'] raises
+KeyError"`). What the exception holds comes from outside: `str(e)`,
+`e.args`, `e.errno` are values from outside, and so is an exception of a
+third-party class as a whole.
+
+Explore gives such stubs itself when no case comes to a changed line in an
+`except` clause. It takes its cases that ran the `try`, lets one of the
+calls in it raise what the changed clause catches (one call for each
+exception first, at most 4 in all; those known to raise it, such as
+`reply.json()` for `ValueError` or `open()` for `OSError`, before others),
+and adds up to 2 cases for each line this brings it to. Both versions get
+the same exception, so an exception only one of them catches shows as a
+changed error.
+
 ## Confidence of a finding
 
 Explore makes up what the code does not give it: inputs, results of calls
@@ -1734,6 +1759,7 @@ occur. Every such case that is not unknown carries `confidence` (`high`,
 | Confidence | Rule |
 |---|---|
 | low | Either version raises an error of a value of the wrong kind (`'int' object has no attribute 'x'`, `string indices must be integers`), which a made-up input or stub value can cause. |
+| medium | A call outside the repository raises an exception in this case (below, "Exceptions of outside calls"); whether it can is not known. |
 | low | Only the error changed (not the output), and the case relies on code outside the repository (`external`). |
 | high | The function takes no input, so nothing is made up. |
 | high | The returned value changed and the case does not rely on code outside the repository: no question about an outside value decided it and the result holds none. Results of calls outside the repository may be made up (a stub), but the code asks nothing about them. |
@@ -1779,7 +1805,24 @@ many of them at least one case ran (`ran`), and the lines of the others
   functions; `summary.md`, the verification prompt and the HTML report
   show the note, and the lines when only some of them ran.
 
-Exploration in the browser does not compute `changed_lines`.
+When no case with a known outcome comes to one of the changed statements,
+Explore runs the function once more on inputs that stand for any value.
+Made-up inputs mostly stop short of the change because of their shape: a
+dict without a key the code reads, a number where it reads an attribute. A
+value from outside the analyzed code has whatever is read from it, and
+where the code depends on what it is, the question is answered both ways,
+as for the result of an outside call. Parameters that are bools, enums or
+objects of the analyzed code keep their values. Of the cases that came to a
+statement no other case ran, at most 24 are added (6 for each statement,
+those that show a difference first), and the function has a note: `no
+made-up input came to a changed line; 6 case(s) with inputs that stand for
+any value did`. The confidence of their findings is at most medium, as they
+rest on values the run does not have. A function that did not change itself
+gets this round only when its cases ran none of the changed statements of
+what it calls, which is explored on its own.
+
+Exploration in the browser does not compute `changed_lines` and does not
+make this extra round.
 
 ## When state becomes unknown
 

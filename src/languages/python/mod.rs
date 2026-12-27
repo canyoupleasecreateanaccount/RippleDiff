@@ -15,6 +15,7 @@ pub mod bytes;
 #[cfg(feature = "cli")]
 mod cache;
 pub mod changed_code;
+mod comparisons;
 pub mod dates;
 pub mod decimal;
 #[cfg(feature = "cli")]
@@ -167,6 +168,7 @@ pub struct ParsedModule {
     pub(crate) getattr_known: bool,
     /// Imports read by another module name than the text has.
     pub(crate) rewritten: Vec<Rewrite>,
+    compared: std::sync::OnceLock<crate::fast::HashSet<usize>>,
 }
 
 /// An import that names a module of the analyzed code by the path of its
@@ -243,9 +245,17 @@ impl ParsedModule {
             own_end: TextSize::of(&*text),
             getattr_known: false,
             rewritten: Vec::new(),
+            compared: std::sync::OnceLock::new(),
             text,
             ast: parsed.into_syntax(),
         }
+    }
+
+    /// Whether the code uses the result of the comparison `e` as an object.
+    pub(crate) fn compares_as_object(&self, e: &ruff_python_ast::Expr) -> bool {
+        self.compared
+            .get_or_init(|| comparisons::used_as_objects(&self.ast.body))
+            .contains(&(std::ptr::from_ref(e) as usize))
     }
 
     /// The statements of the file itself.

@@ -178,7 +178,7 @@ def p10(k: int):
 === expect
 m.p1: same output_changed
 m.p2: same output_changed
-m.p3: same
+m.p3: same output_changed
 m.p6: output_changed
 m.p7: same outside_changed
 m.p8: same output_changed

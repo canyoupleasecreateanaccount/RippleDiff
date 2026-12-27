@@ -100,8 +100,9 @@ From the final rerun for 0.9.0 (docs/BACKLOG.md has the details):
 
 - [x] Say when no case ran the changed line (`changed_lines`,
       docs/SIMULATION.md). In a first look at 60 commits that is a third
-      of the functions whose known cases are all "same" or "same error":
-      find inputs that come to the line.
+      of the functions whose known cases are all "same" or "same error".
+      Those get a further round with inputs that stand for any value;
+      what still does not reach the line is to be looked at in the corpus.
 - [ ] The 14 real changes 0.8.0 found and 0.9.0 does not reach.
 - [ ] Functions beyond Explore's budget in 1,158 of 3,767 runs: prove more
       of them to run the same code, or give large changes more time.

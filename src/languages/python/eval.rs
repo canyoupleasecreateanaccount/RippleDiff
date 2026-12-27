@@ -48,6 +48,7 @@ mod numbers;
 mod object_dicts;
 mod pathlib;
 mod places;
+pub mod raising;
 mod re_calls;
 mod rebinding;
 mod signature;
@@ -585,6 +586,8 @@ pub struct RunResult {
     /// The changed statements the run came to (see
     /// [`super::changed_code::ChangedCode`]).
     pub changed_ran: std::collections::BTreeSet<u32>,
+    /// See [`crate::model::SideRun::may_raise`].
+    pub may_raise: Vec<String>,
     /// What those questions mean, where it is plain (see
     /// [`crate::model::QuestionFact`]).
     pub facts: Vec<crate::model::QuestionFact>,
@@ -828,6 +831,8 @@ pub struct Interp<'s> {
     snap: &'s dyn SimEnv,
     changed_code: Option<&'s super::changed_code::ChangedCode>,
     changed_ran: std::collections::BTreeSet<u32>,
+    /// What outside calls raise, and what they could.
+    raising: raising::Raising,
     /// Inputs to call what the entry returns with, one call after another
     /// (see [`Interp::then_call`]).
     then_calls: Vec<Vec<(String, Value)>>,
@@ -3904,6 +3909,7 @@ impl<'s> Interp<'s> {
             given_unknown: BTreeMap::new(),
             changed_code: snap.changed_code().filter(|c| !c.is_empty()),
             changed_ran: Default::default(),
+            raising: raising::Raising::new(stubs),
             body_ran: false,
             stop_around: Vec::new(),
             unlogged_calls: false,
@@ -4243,6 +4249,7 @@ impl<'s> Interp<'s> {
             lookups: std::mem::take(&mut self.lookups),
             none_place,
             changed_ran: self.changed_ran,
+            may_raise: self.raising.found,
             made_answers: self
                 .made_answers
                 .into_iter()
@@ -4756,38 +4763,52 @@ impl<'s> Interp<'s> {
                 None => Ok(None),
             };
         }
-        if let Some((name, of_key, args)) = self.outside_exception(v) {
-            return self.outside_exception_text(&name, of_key, args, repr);
+        if let Some((name, base, args)) = self.outside_exception(v) {
+            return self.outside_exception_text(&name, &base, args, repr);
         }
         Ok(self.str_of(v, repr)?.map(|s| Value::str(&s)))
     }
 
     /// An exception whose arguments hold values from outside the analyzed
-    /// code (`RuntimeError(f"no {reply}")`): the name of its class, whether
-    /// it shows its argument as `KeyError` does, and the arguments.
-    fn outside_exception(&self, v: &Value) -> Option<(String, bool, Vec<Value>)> {
+    /// code (`RuntimeError(f"no {reply}")`): the name of its class, that of
+    /// the builtin class it derives from, and the arguments.
+    fn outside_exception(&self, v: &Value) -> Option<(String, String, Vec<Value>)> {
         let Value::Object(o) = v else { return None };
         let base = self.exception_base(o)?;
         let Some(Value::Tuple(args)) = o.get("args") else {
             return None;
         };
-        // `OSError(2, reason)` has a text of its own.
-        if !args.iter().any(|a| self.outside_text(a, true)) || args.len() > 1 && is_os_error(&base)
+        // `OSError(2, reason, path)` has a text of its own.
+        if !args.iter().any(|a| self.outside_text(a, true)) || args.len() > 2 && is_os_error(&base)
         {
             return None;
         }
         let name = o.class_name().to_owned();
-        Some((name, base == "KeyError", args.to_vec()))
+        Some((name, base, args.to_vec()))
     }
 
     /// The text of such an exception, whose class has no method for it.
     fn outside_exception_text(
         &mut self,
         name: &str,
-        of_key: bool,
+        base: &str,
         args: Vec<Value>,
         repr: bool,
     ) -> R<Val> {
+        let of_key = base == "KeyError";
+        if !repr
+            && is_os_error(base)
+            && let [errno, strerror] = &args[..]
+        {
+            let (Some(errno), Some(strerror)) = (
+                self.text_value(errno, false)?,
+                self.text_value(strerror, false)?,
+            ) else {
+                return Ok(None);
+            };
+            let text = [Value::str("[Errno "), errno, Value::str("] "), strerror];
+            return Ok(self.text_of(text.to_vec()));
+        }
         let mut pieces = Vec::new();
         if repr {
             pieces.push(Value::str(&format!("{name}(")));
@@ -12244,7 +12265,11 @@ impl<'s> Interp<'s> {
                     if let Some(n) = self.guards.last_mut() {
                         *n += 1;
                     }
+                    let catches = self.enter_try(f, s);
                     let body = self.block(f, &s.body, depth);
+                    if catches {
+                        self.leave_try();
+                    }
                     if let Some(n) = self.guards.last_mut() {
                         *n -= 1;
                     }
@@ -12941,6 +12966,10 @@ impl<'s> Interp<'s> {
                 Ok(None)
             }
             Ok(Some(v @ Value::Enum(_))) => Ok(Some(self.settled_member(&v).unwrap_or(v))),
+            Ok(Some(v)) if !self.raising.is_idle() => match self.raises_outside(expr, &v) {
+                Some(raised) => Err(raised),
+                None => Ok(Some(v)),
+            },
             other => other,
         }
     }
@@ -13466,6 +13495,19 @@ impl<'s> Interp<'s> {
                             }
                             _ => None,
                         };
+                        // `mask = scores > 0.5` with `mask.sum()` after it.
+                        if let (Some(l), Some(r)) = (&left, &right)
+                            && custom.is_none()
+                            && c.ops.len() == 1
+                            && let Some(sym) = elementwise_symbol(*op)
+                            && [l, r].iter().any(|v| {
+                                matches!(v, Value::Object(o) if value::is_external(&o.class))
+                                    && !value::is_external_text(v)
+                            })
+                            && f.module.compares_as_object(expr)
+                        {
+                            return Ok(self.external_operator(sym, l.clone(), r.clone()));
+                        }
                         // The negation follows for all of them at once.
                         let asked = match op {
                             ast::CmpOp::IsNot => ast::CmpOp::Is,
@@ -17441,8 +17483,10 @@ impl<'s> Interp<'s> {
         }
     }
 
-    fn handler_matches(&self, f: &Frame<'s>, raised: &str, handler: &str) -> Option<bool> {
-        let resolved = super::nesting::parse_expression(handler)
+    /// The full name of the class written as `handler` in an `except`
+    /// clause of `f`.
+    fn handler_class(&self, f: &Frame<'s>, handler: &str) -> Option<String> {
+        super::nesting::parse_expression(handler)
             .and_then(|e| {
                 dotted(e.expr()).map(|p| p.iter().map(|s| s.to_string()).collect::<Vec<_>>())
             })
@@ -17456,7 +17500,11 @@ impl<'s> Interp<'s> {
                     },
                     _ => self.resolve_in(f, &parts),
                 }
-            });
+            })
+    }
+
+    fn handler_matches(&self, f: &Frame<'s>, raised: &str, handler: &str) -> Option<bool> {
+        let resolved = self.handler_class(f, handler);
         let handler = resolved.as_deref().unwrap_or(handler);
         let handler_full = resolved
             .as_ref()
@@ -32676,6 +32724,19 @@ fn plain_operand(v: &Value) -> bool {
         Value::Set(items, _) => items.borrow().iter().all(plain_operand),
         _ => false,
     }
+}
+
+/// A comparison an array makes item by item.
+fn elementwise_symbol(op: ast::CmpOp) -> Option<&'static str> {
+    Some(match op {
+        ast::CmpOp::Eq => "==",
+        ast::CmpOp::NotEq => "!=",
+        ast::CmpOp::Lt => "<",
+        ast::CmpOp::LtE => "<=",
+        ast::CmpOp::Gt => ">",
+        ast::CmpOp::GtE => ">=",
+        ast::CmpOp::Is | ast::CmpOp::IsNot | ast::CmpOp::In | ast::CmpOp::NotIn => return None,
+    })
 }
 
 fn operator_symbol(op: Operator) -> Option<&'static str> {

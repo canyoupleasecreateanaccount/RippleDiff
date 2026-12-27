@@ -22,4 +22,10 @@ Out of scope: the documented fact that reports contain source code and values fr
 
 ## Supported versions
 
-Before 1.0, fixes go into the next release: only the latest version on PyPI and the latest commit on the default branch are supported. Release files carry a build provenance attestation (`gh attestation verify FILE --repo canyoupleasecreateanaccount/RippleDiff`), from 0.7.0 on.
+| Version | Security fixes |
+|---|---|
+| 1.x, the latest release on PyPI | yes |
+| earlier 1.x releases | in the next 1.x release: it reads the same options and files ([what stays the same](docs/INTERFACE.md)), so upgrading is the fix |
+| before 1.0 | no |
+
+A fix is released as a patch version as soon as it is ready, with a security advisory on GitHub that names the affected versions. Release files carry a build provenance attestation (`gh attestation verify FILE --repo canyoupleasecreateanaccount/RippleDiff`), from 0.7.0 on.

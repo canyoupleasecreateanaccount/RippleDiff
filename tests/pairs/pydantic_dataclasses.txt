@@ -212,6 +212,6 @@ k.build: same output_changed
 k.wrong: same_error
 p.Handler.on_start: output_changed
 p.Handler.on_stop: output_changed
-p.Handler.dispatch: same_error
+p.Handler.dispatch: same_error output_changed
 p.Handler.dispatch2: same output_changed
 p.build: same_error output_changed

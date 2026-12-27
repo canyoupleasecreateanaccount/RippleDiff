@@ -8298,9 +8298,14 @@ fn pilot_false_changes_are_gone() {
         assert_eq!(e["counts"]["output_changed"], 0, "{e}");
         assert_eq!(e["counts"]["error_changed"], 0, "{e}");
     }
-    // `1 .split(".")` raises in both versions.
+    // `1 .split(".")` raises in both versions; only an input that stands for
+    // any value comes to the changed `return`.
     let unused = entry("m.unused");
-    assert_eq!(unused["counts"]["output_changed"], 0, "{unused}");
+    for case in unused["cases"].as_array().unwrap() {
+        let of_the_type = case["inputs"]["d"]["type"] == "int";
+        assert_eq!(case["output_changed"], !of_the_type, "{case}");
+        assert!(of_the_type || case["confidence"] == "medium", "{case}");
+    }
     assert!(
         unused["counts"]["same_error"].as_u64().unwrap() > 0,
         "{unused}"
@@ -13093,7 +13098,7 @@ fn outside_calls_after_the_returned_value_do_not_make_it_unknown() {
 /// the same.
 #[test]
 fn explore_stops_early_when_every_case_is_unknown_for_one_reason() {
-    let before = "def label(n: int, flag: bool, upper: bool, short: bool) -> str:\n    return f\"{n!a}\" + (\"x\" if flag else \"y\")\n";
+    let before = "def label(n: int, flag: bool, upper: bool, short: bool) -> str:\n    return f\"{upper!a}\" + (\"x\" if flag else \"y\")\n";
     let after = before.replace("else \"y\"", "else \"z\"");
     let data = explore_files(&[("m.py", before, &after)]);
     let e = exploration(&data, "m.label");
@@ -16047,4 +16052,212 @@ fn values_are_those_of_cpython() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `mask = data > limit` with `mask.any()` after it: an array, whose
+/// comparison is no yes/no question; one only branched on stays one.
+#[test]
+fn comparisons_used_as_objects_are_no_questions() {
+    let before = "import numpy as np
+
+
+def keep(scores: list, limit: int):
+    data = np.asarray(scores)
+    mask = (data > limit) & (data != 0)
+    if mask.any():
+        return data[mask].sum()
+    return 0
+
+
+def count(scores: list):
+    return (~(np.asarray(scores) == 0)).sum() + 1
+
+
+def size(scores: list):
+    big = np.asarray(scores).max() > 3
+    return 'big' if big else 'small'
+";
+    let after = before
+        .replace("data > limit", "data >= limit")
+        .replace("+ 1", "+ 2")
+        .replace("'small'", "'tiny'");
+    let data = explore_files(&[("m.py", before, &after)]);
+    for entry in ["m.keep", "m.count", "m.size"] {
+        let e = exploration(&data, entry);
+        let counts = &e["counts"];
+        assert_eq!(counts["unknown"], 0, "{entry}: {counts}");
+        assert_eq!(counts["same_error"], 0, "{entry}: {counts}");
+        let differs = |k: &str| counts[k].as_u64().unwrap_or_default();
+        assert!(
+            differs("output_changed") + differs("outside_changed") > 0,
+            "{entry}: {counts}"
+        );
+        // Only what is branched on is asked.
+        for d in e["dimensions"].as_array().unwrap() {
+            let name = d["name"].as_str().unwrap();
+            assert!(
+                !name.starts_with('?') || entry == "m.size" || name.contains(".any()"),
+                "{entry}: {name}"
+            );
+        }
+    }
+}
+
+/// Every made-up `spec` stops at a key it does not have; one that stands for
+/// any value comes to the change.
+#[test]
+fn inputs_that_stand_for_any_value_reach_the_change() {
+    let before = "def run(spec, tools):
+    first, second = spec['pair']
+    tool = tools[second]
+    label = tool.label.strip()
+    return tool.start(first, label, 1)
+";
+    let after = before.replace("label, 1", "label, 2");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.run");
+    assert!(e["changed_lines"]["ran"].as_u64() > Some(0), "{e}");
+    assert!(e["counts"]["outside_changed"].as_u64() > Some(0), "{e}");
+    let notes = e["notes"].to_string();
+    assert!(
+        notes.contains("with inputs that stand for any value did"),
+        "{notes}"
+    );
+}
+
+/// A changed line some cases came to does not stop the search for another.
+#[test]
+fn changed_lines_only_some_cases_missed_are_reached_too() {
+    let before = "def run(spec, level: int):
+    level = level + 1
+    if level > 3:
+        first, second = spec['pair']
+        return second.start(first, level, 1)
+    return level
+";
+    let after = before
+        .replace("level + 1", "level + 2")
+        .replace("level, 1", "level, 2");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.run");
+    let lines = &e["changed_lines"];
+    assert_eq!(lines["ran"], lines["statements"], "{lines}");
+    let notes = e["notes"].to_string();
+    assert!(
+        notes.contains("no made-up input came to some of the changed lines"),
+        "{notes}"
+    );
+}
+
+/// The cases of `e` whose stub `question` makes an outside call raise, as
+/// "status or result" of both versions.
+fn raised_cases(e: &Value, question: &str) -> Vec<[String; 2]> {
+    let side = |r: &Value| match r["status"].as_str() {
+        Some("VALUE") => r["result"]["repr"].as_str().unwrap_or_default().to_owned(),
+        _ => r["reason"].as_str().unwrap_or_default().to_owned(),
+    };
+    (e["cases"].as_array().unwrap().iter())
+        .filter(|c| c["stubs"][question]["repr"] == "True")
+        .map(|c| [side(&c["before"]), side(&c["after"])])
+        .collect()
+}
+
+#[test]
+fn an_exception_only_one_version_catches_is_raised_by_the_outside_call() {
+    let before = "import requests
+
+def fetch(url: str):
+    try:
+        return requests.get(url).text
+    except requests.ConnectionError:
+        return None
+";
+    let after = before.replace(
+        "except requests.ConnectionError",
+        "except (requests.ConnectionError, requests.Timeout)",
+    );
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.fetch");
+    let lines = &e["changed_lines"];
+    assert_eq!(lines["ran"], lines["statements"], "{e}");
+    let cases = raised_cases(&e, "?requests.get()#1 raises requests.Timeout");
+    assert!(!cases.is_empty(), "{e}");
+    for [before, after] in cases {
+        assert!(before.starts_with("requests.Timeout"), "{before}");
+        assert!(after.contains("None"), "{after}");
+    }
+    // Both catch the other one.
+    for [before, after] in raised_cases(&e, "?requests.get()#1 raises requests.ConnectionError") {
+        assert_eq!(before, after);
+    }
+    let changed = (e["cases"].as_array().unwrap().iter()).find(|c| c["output_changed"] == true);
+    if let Some(case) = changed {
+        assert_eq!(case["confidence"], "medium", "{case}");
+    }
+}
+
+#[test]
+fn what_a_changed_except_clause_does_with_the_exception_is_compared() {
+    let before = "def load(path: str, reply):
+    try:
+        data = reply.json()
+        with open(path) as f:
+            return f.read(), data
+    except ValueError as e:
+        return f'bad reply: {e}'
+    except OSError as e:
+        return f'cannot read {path}: {e.strerror}'
+";
+    let after = before
+        .replace("bad reply", "no JSON")
+        .replace("{e.strerror}", "{e}");
+    let data = explore_files(&[("m.py", before, &after)]);
+    let e = exploration(&data, "m.load");
+    let lines = &e["changed_lines"];
+    assert_eq!(lines["ran"], lines["statements"], "{e}");
+    let of = |question: &str| {
+        let cases = raised_cases(&e, question);
+        assert!(!cases.is_empty(), "{question}: {e}");
+        cases
+    };
+    for [before, after] in of("?reply.json()#1 raises ValueError") {
+        assert!(before.contains("bad reply: "), "{before}");
+        assert!(after.contains("no JSON: "), "{after}");
+    }
+    for [before, after] in of("?open()#1 raises OSError") {
+        assert!(!before.contains("[Errno "), "{before}");
+        assert!(after.contains("[Errno "), "{after}");
+    }
+    let notes = e["notes"].to_string();
+    assert!(notes.contains("`except` clause was not reached"), "{notes}");
+}
+
+/// A scenario file can make an outside call raise, and names version 1.0
+/// of the format (or 0.1, which is the same).
+#[test]
+fn a_scenario_makes_an_outside_call_raise() {
+    let before = "import os\n\ndef size(path):\n    try:\n        return os.stat(path)['st_size']\n    except FileNotFoundError as e:\n        return e.filename\n";
+    let after = before.replace("return e.filename", "return -1");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let write = |id: &str, version: &str, question: &str| {
+        write_scenario(
+            out.path(),
+            &format!("{id}.json"),
+            &serde_json::json!({"scenario_version": version, "id": id, "entry": "m.size", "inputs": {"path": "x"}, "stubs": {question: true}}),
+        )
+    };
+    let files = [
+        write("gone", "1.0", "?os.stat()#1 raises FileNotFoundError"),
+        write("denied", "0.1", "?os.stat()#1 raises PermissionError"),
+    ];
+    let (_, r) = run_scenarios(&repo, &out.path().join("report"), &files);
+    let runs = r["scenario_runs"].as_array().unwrap();
+    let of = |id: &str| runs.iter().find(|r| r["scenario_id"] == id).unwrap();
+    assert_eq!(of("gone")["after"]["result"]["repr"], "-1", "{r}");
+    for side in ["before", "after"] {
+        assert_eq!(of("denied")[side]["status"], "ERROR", "{r}");
+        let reason = of("denied")[side]["reason"].as_str().unwrap();
+        assert!(reason.starts_with("PermissionError"), "{reason}");
+    }
 }

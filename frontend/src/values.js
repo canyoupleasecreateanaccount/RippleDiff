@@ -167,7 +167,7 @@ export function specToJson(spec, limits) {
     }
   }
   const then = thenCall.length ? `,\n  "then_call": [${thenCall.map((m) => `{"inputs": ${mapText(m)}}`).join(', ')}]` : '';
-  return `{\n  "scenario_version": "0.1",\n  "id": ${JSON.stringify(spec.id)},\n  "entry": ${JSON.stringify(spec.entry)},\n  "inputs": ${mapText(spec.inputs)},\n  "stubs": ${mapText(spec.stubs)}${then}${limits ? `,\n  "limits": ${JSON.stringify(limits)}` : ''}\n}\n`;
+  return `{\n  "scenario_version": "1.0",\n  "id": ${JSON.stringify(spec.id)},\n  "entry": ${JSON.stringify(spec.entry)},\n  "inputs": ${mapText(spec.inputs)},\n  "stubs": ${mapText(spec.stubs)}${then}${limits ? `,\n  "limits": ${JSON.stringify(limits)}` : ''}\n}\n`;
 }
 
 /** Parse a scenario file, keeping int/float distinctions where the browser
@@ -182,7 +182,8 @@ export function parseSpec(text) {
   } catch (e) {
     throw new Error(`invalid JSON: ${e.message}`);
   }
-  if (!obj || obj.scenario_version !== '0.1') throw new Error('scenario_version must be "0.1"');
+  // Files written before 1.0 say 0.1; the format is the same.
+  if (!['1.0', '0.1'].includes(obj?.scenario_version)) throw new Error('scenario_version must be "1.0"');
   for (const extra of ['inputs_before', 'inputs_after', 'stubs_before', 'stubs_after']) {
     if (obj[extra] && Object.keys(obj[extra]).length) throw new Error(`${extra} is not supported in the report editor; run it with --scenario`);
   }

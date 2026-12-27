@@ -8,9 +8,19 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 - Explore says how many of the changed statements its cases ran and which lines none of them came to (`changed_lines` of an exploration, the column "Changed statements run" in the report). A function in which no case ran a changed line and nothing differed used to read as checked; now the CLI, `summary.md`, the verification prompt and the report say that its cases do not show what the change does.
 
+- When no made-up input comes to one of the changed lines, Explore runs the function again on inputs that stand for any value, and adds the cases that come there.
+
+- A changed `except` clause is run: when no case comes to it, Explore lets a call in the `try` raise what the clause catches, in both versions. An exception that only the new version catches now shows as a changed error, and a clause that does something else with it as a changed result. A scenario can do the same with `"?requests.get()#1 raises requests.Timeout": true`.
+
+- [`docs/INTERFACE.md`](docs/INTERFACE.md): what stays the same through every 1.x version (options, exit codes, fields, diagnostic codes, scenario files) and what may change. Every field of the schema has a description.
+
 ### Changed
 
-- The schema of `analysis.json` is 1.0.
+- The schema of `analysis.json` is 1.0, and so is the version of scenario files (`"scenario_version": "1.0"`); files that say `0.1` are read as before.
+
+### Fixed
+
+- A comparison of a value from outside the analyzed code whose result is used as an object (`mask = scores > 0.5`, then `mask.sum()` or `mask[0]`, as arrays, tensors and data frames give) stays such a value. It was taken as a yes/no question, and the function failed on `True.sum()` in both versions.
 
 ## 0.9.0
 

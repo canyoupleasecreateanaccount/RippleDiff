@@ -46,7 +46,9 @@ use crate::model::{
 /// (function, kind, label, before id, after id) of an aligned node pair.
 type NodePair = (String, NodeKind, String, Option<String>, Option<String>);
 
-pub const SCENARIO_VERSION: &str = "0.1";
+pub const SCENARIO_VERSION: &str = "1.0";
+/// The version files had before 1.0; the format is the same.
+const FIRST_SCENARIO_VERSION: &str = "0.1";
 /// Interface version between report.html and the simulator wasm module.
 pub const SIM_ABI: u32 = 1;
 const DEFAULT_MAX_STEPS: u64 = 100_000;
@@ -674,7 +676,7 @@ pub fn load(path: &Path) -> Result<ScenarioSpec> {
 pub fn parse(text: &str, origin: &str) -> Result<ScenarioSpec> {
     let spec: ScenarioSpec = serde_json::from_str(text)
         .map_err(|e| InputError(format!("invalid scenario {origin}: {e}")))?;
-    if spec.scenario_version != SCENARIO_VERSION {
+    if ![SCENARIO_VERSION, FIRST_SCENARIO_VERSION].contains(&spec.scenario_version.as_str()) {
         return Err(InputError(format!(
             "scenario {origin}: unsupported scenario_version {:?} (expected {SCENARIO_VERSION:?})",
             spec.scenario_version
@@ -861,6 +863,7 @@ impl SideOutcome {
                 lookups: Vec::new(),
                 none_place: None,
                 changed_ran: Default::default(),
+                may_raise: Default::default(),
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 built_conditions: 0,
@@ -996,6 +999,7 @@ fn run_side_unguarded(
                 lookups: Vec::new(),
                 none_place: None,
                 changed_ran: Default::default(),
+                may_raise: Default::default(),
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 built_conditions: 0,
@@ -1447,6 +1451,7 @@ fn run_side_unguarded(
             lookups: out.lookups.clone(),
             none_place: out.none_place.clone(),
             changed_ran: std::mem::take(&mut out.changed_ran),
+            may_raise: std::mem::take(&mut out.may_raise),
             facts: out.facts.clone(),
             known_conditions,
             built_conditions,

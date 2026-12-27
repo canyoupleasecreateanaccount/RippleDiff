@@ -12,7 +12,8 @@
   ],
   "properties": {
     "scenario_version": {
-      "const": "0.1"
+      "enum": ["1.0", "0.1"],
+      "description": "Files written before RippleDiff 1.0 say 0.1; the format is the same."
     },
     "id": {
       "type": "string",

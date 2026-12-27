@@ -7,7 +7,7 @@ use ruff_text_size::TextRange;
 
 use crate::languages::python::changed_code::ChangedCode;
 use crate::languages::python::eval::SimEnv;
-use crate::model::{ChangedLines, Exploration, LinesNotRun};
+use crate::model::{ChangedLines, Exploration, ExploreCase, LinesNotRun};
 use crate::simulation::funcs::ChangedMembers;
 
 /// Starts the note of an entry no case of which ran a changed line.
@@ -15,6 +15,71 @@ pub const NOT_RUN: &str = "no case ran a changed line";
 
 /// Places [`ChangedLines::not_run`] lists.
 const LISTED: usize = 20;
+
+/// The changed statements the cases of an entry are about: its own or, when
+/// it has none, those of the functions it calls.
+pub(super) struct Statements<'a> {
+    own: bool,
+    functions: BTreeSet<&'a str>,
+    /// Their numbers, of the old version and of the new one.
+    numbers: [BTreeSet<u32>; 2],
+}
+
+impl<'a> Statements<'a> {
+    pub(super) fn of(
+        entry: &'a str,
+        before: &'a dyn SimEnv,
+        after: &'a dyn SimEnv,
+        changed: Option<&'a ChangedMembers>,
+    ) -> Option<Statements<'a>> {
+        let (old, new) = (before.changed_code()?, after.changed_code()?);
+        let is_changed = |f: &str| old.of.contains_key(f) || new.of.contains_key(f);
+        let own = is_changed(entry);
+        let functions: BTreeSet<&str> = if own {
+            BTreeSet::from([entry])
+        } else {
+            (changed?.called_by(entry).into_iter())
+                .filter(|f| is_changed(f))
+                .collect()
+        };
+        let of = |code: &'a ChangedCode, f: &str| code.of.get(f).into_iter().flatten().copied();
+        // Another default or decorator is no line a case comes to.
+        let elsewhere = |f: &&str| of(old, f).chain(of(new, f)).next().is_none();
+        if functions.is_empty() || functions.iter().any(elsewhere) {
+            return None;
+        }
+        let numbers = [old, new].map(|code| functions.iter().flat_map(|f| of(code, f)).collect());
+        Some(Statements {
+            own,
+            functions,
+            numbers,
+        })
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.numbers.iter().map(BTreeSet::len).sum()
+    }
+
+    /// Those no case of `cases` with a known outcome came to. Of an entry
+    /// that did not change itself, all or none: what it calls is explored
+    /// on its own.
+    pub(super) fn left_by(&self, cases: &[ExploreCase]) -> [BTreeSet<u32>; 2] {
+        let mut left = self.numbers.clone();
+        for case in cases.iter().filter(|c| is_known(c)) {
+            for (left, ran) in left.iter_mut().zip(&case.changed_ran) {
+                left.retain(|n| !ran.contains(n));
+            }
+        }
+        if !self.own && left != self.numbers {
+            return Default::default();
+        }
+        left
+    }
+}
+
+pub(super) fn is_known(case: &ExploreCase) -> bool {
+    !case.unknown || case.outside_changed
+}
 
 /// Fills in [`Exploration::changed_lines`], and says so when no case with a
 /// known outcome ran any of them.
@@ -32,21 +97,11 @@ pub(super) fn note(
     if e.skipped.is_some() {
         return;
     }
-    let is_changed = |f: &str| old.of.contains_key(f) || new.of.contains_key(f);
-    let own = is_changed(&e.entry);
-    let functions: BTreeSet<&str> = if own {
-        BTreeSet::from([e.entry.as_str()])
-    } else {
-        (changed.called_by(&e.entry).into_iter())
-            .filter(|f| is_changed(f))
-            .collect()
-    };
-    let of = |code: &'_ ChangedCode, f: &str| code.of.get(f).cloned().unwrap_or_default();
-    // Another default or decorator is no line a case comes to.
-    let elsewhere = |f: &&str| of(old, f).is_empty() && of(new, f).is_empty();
-    if functions.is_empty() || functions.iter().any(elsewhere) {
+    let Some(of_change) = Statements::of(&e.entry, before, after, Some(changed)) else {
         return;
-    }
+    };
+    let (own, functions) = (of_change.own, &of_change.functions);
+    let of = |code: &'_ ChangedCode, f: &str| code.of.get(f).cloned().unwrap_or_default();
     let mut ran = [BTreeSet::new(), BTreeSet::new()];
     let known = e.cases.iter().filter(|c| !c.unknown);
     for case in known.clone() {
@@ -59,7 +114,7 @@ pub(super) fn note(
     for (version, code, env) in [("after", new, after), ("before", old, before)] {
         let ran = &ran[usize::from(version == "after")];
         let mut counted = BTreeSet::new();
-        for f in &functions {
+        for f in functions {
             let mut left = Vec::new();
             for n in of(code, f) {
                 if !counted.insert(n) {

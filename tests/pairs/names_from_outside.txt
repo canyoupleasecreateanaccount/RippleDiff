@@ -82,6 +82,6 @@ def dup(t: tool.T, n: int):
 m.Cached.__get__: same same_error output_changed
 m.Tri.copy: output_changed
 m.ask: output_changed
-m.dup: same_error
+m.dup: same_error output_changed
 m.in_dict: output_changed
 m.query: output_changed

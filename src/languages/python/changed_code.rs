@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 
 use ruff_python_ast::comparable::{ComparableExpr, ComparablePattern, ComparableStmt};
+use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_stmt};
 use ruff_python_ast::{ExceptHandler, Expr, Stmt, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::eval::SimEnv;
-use crate::fast::HashMap;
+use crate::fast::{HashMap, HashSet};
 
 /// Statements compared with each other in one pair of blocks; longer ones
 /// count as changed as a whole but for their equal ends.
@@ -33,6 +34,11 @@ pub struct ChangedCode {
     /// Those of each changed function, those of functions defined in it
     /// among them.
     pub of: BTreeMap<String, Vec<u32>>,
+    /// The `except` clauses that changed or hold changed statements, by
+    /// their address.
+    handlers: HashSet<usize>,
+    /// The changed statements in them, themselves among them.
+    pub handled: BTreeSet<u32>,
 }
 
 fn address<T>(node: &T) -> usize {
@@ -47,6 +53,50 @@ impl ChangedCode {
 
     pub fn is_empty(&self) -> bool {
         self.at.is_empty()
+    }
+
+    /// Whether `handler` changed or holds changed statements.
+    pub fn in_handler(&self, handler: &ExceptHandler) -> bool {
+        self.handlers.contains(&address(handler))
+    }
+
+    /// Finds the changed `except` clauses of `def`.
+    fn find_handlers(&mut self, def: &StmtFunctionDef) {
+        struct Find<'c> {
+            code: &'c mut ChangedCode,
+            /// The clauses around the node visited.
+            around: Vec<usize>,
+        }
+        impl Find<'_> {
+            fn at<T>(&mut self, node: &T) {
+                if let Some(n) = self.code.number(node)
+                    && !self.around.is_empty()
+                {
+                    self.code.handled.insert(n);
+                    self.code.handlers.extend(&self.around);
+                }
+            }
+        }
+        impl<'a> Visitor<'a> for Find<'_> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                self.at(stmt);
+                walk_stmt(self, stmt);
+            }
+            fn visit_except_handler(&mut self, h: &'a ExceptHandler) {
+                self.around.push(address(h));
+                self.at(h);
+                walk_except_handler(self, h);
+                self.around.pop();
+            }
+            fn visit_expr(&mut self, _: &'a Expr) {}
+        }
+        let mut find = Find {
+            code: self,
+            around: Vec::new(),
+        };
+        for stmt in &def.body {
+            find.visit_stmt(stmt);
+        }
     }
 
     fn add(&mut self, symbol: &str, found: Vec<(usize, TextRange)>) {
@@ -74,11 +124,11 @@ impl ChangedCode {
             let old = before.function(symbol).map(|(def, ..)| def);
             let new = after.function(symbol).map(|(def, ..)| def);
             let [b, a] = changed_statements(old, new);
-            if old.is_some() {
-                out[0].add(symbol, b);
-            }
-            if new.is_some() {
-                out[1].add(symbol, a);
+            for ((code, def), found) in out.iter_mut().zip([old, new]).zip([b, a]) {
+                if let Some(def) = def {
+                    code.add(symbol, found);
+                    code.find_handlers(def);
+                }
             }
         }
         out

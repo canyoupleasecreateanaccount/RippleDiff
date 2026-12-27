@@ -472,10 +472,13 @@ fn explore_is_bounded() {
     assert!(
         formatted
             .iter()
-            .all(|r| r == STR || r.starts_with("ERROR TypeError")),
+            .all(|r| r == STR || r.starts_with("ERROR TypeError") || r == "VALUE "),
         "{formatted:?}"
     );
     assert!(formatted.iter().any(|r| r == STR), "{formatted:?}");
+    // The text of an input that stands for any value is not made.
+    let made = formatted.iter().filter(|r| *r == "VALUE ").count();
+    assert!(made <= 1, "{formatted:?}");
 }
 
 /// A list of 9999 references to one long list is two objects; comparing it

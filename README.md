@@ -91,7 +91,7 @@ Then ask, for example, "check this branch against main with RippleDiff". For oth
 
 ```json
 {
-  "scenario_version": "0.1",
+  "scenario_version": "1.0",
   "id": "checkout-30",
   "entry": "shop.api.checkout",
   "inputs": {"price": 100.0, "discount": 0.30},

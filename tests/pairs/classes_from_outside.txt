@@ -510,7 +510,7 @@ k.i: output_changed
 k.j: output_changed
 k.k: output_changed
 k.l: output_changed
-k.m: same_error
+k.m: same_error output_changed
 k.n: outside_changed
 p.a: output_changed
 p.b: output_changed

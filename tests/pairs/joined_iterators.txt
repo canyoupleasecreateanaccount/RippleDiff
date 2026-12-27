@@ -1,0 +1,96 @@
+Texts joined from iterators and dict views over values from outside, given to a changed function.
+=== base m.py
+import os
+from itertools import chain
+
+import requests
+
+
+def tail(text):
+    return text + "x"
+
+
+def mapped(line):
+    return tail(" ".join(map(str, requests.get(line).rows)))
+
+
+def chained(line):
+    rows = requests.get(line).rows
+    return tail(" ".join(chain([r.name() for r in rows], ["b"])))
+
+
+def backwards(line):
+    out = []
+    for row in requests.get(line).rows:
+        out.append(row.strip())
+    return tail(" ".join(reversed(out)))
+
+
+def values(line):
+    table = {row.key: row.text for row in requests.get(line).rows}
+    return tail(" ".join(table.values()))
+
+
+def keys(line):
+    table = {row.key: row.text for row in requests.get(line).rows}
+    return tail(" ".join(table))
+
+
+def listed(line):
+    return tail(".".join(str(name) for name in os.listdir(line)))
+
+
+def numbers():
+    return tail(" ".join(map(int, ["1"])))
+=== head m.py
+import os
+from itertools import chain
+
+import requests
+
+
+def tail(text):
+    return text + "y"
+
+
+def mapped(line):
+    return tail(" ".join(map(str, requests.get(line).rows)))
+
+
+def chained(line):
+    rows = requests.get(line).rows
+    return tail(" ".join(chain([r.name() for r in rows], ["b"])))
+
+
+def backwards(line):
+    out = []
+    for row in requests.get(line).rows:
+        out.append(row.strip())
+    return tail(" ".join(reversed(out)))
+
+
+def values(line):
+    table = {row.key: row.text for row in requests.get(line).rows}
+    return tail(" ".join(table.values()))
+
+
+def keys(line):
+    table = {row.key: row.text for row in requests.get(line).rows}
+    return tail(" ".join(table))
+
+
+def listed(line):
+    return tail(".".join(str(name) for name in os.listdir(line)))
+
+
+def numbers():
+    return tail(" ".join(map(int, ["1"])))
+=== expect
+m.tail: output_changed
+m.mapped: output_changed
+m.chained: output_changed
+m.backwards: output_changed
+m.values: output_changed
+m.keys: output_changed
+m.listed: output_changed
+m.numbers: same_error

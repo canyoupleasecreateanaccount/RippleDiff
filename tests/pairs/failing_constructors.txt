@@ -1,0 +1,205 @@
+Constructors that fail on every made-up value.
+=== base m.py
+DATA = {"uk": {"text": "a", "limit": 3}}
+
+
+def load(path):
+    raise RuntimeError(path)
+
+
+class Report:
+    kind = "plain"
+    size = 1
+
+    def __init__(self, lang: str, name: str):
+        self.name = name
+        self.text = DATA[lang]["text"]
+        self.limit = DATA[lang]["limit"]
+        self.count = 0
+        self.size = DATA[lang]["limit"]
+
+    def title(self):
+        return self.name, self.count, 1
+
+    def same(self):
+        return self.text, self.count + 1
+
+    def cut(self, text: str):
+        if len(text) > self.limit:
+            return text[:2]
+        return text
+
+    def bump(self):
+        self.count += 1
+
+    def sized(self):
+        return self.size, self.kind, 1
+
+    def missing(self):
+        return self.nothing
+
+
+class Loaded:
+    def __init__(self, path: str):
+        self.path = path
+        self._setup()
+        self.late = 4
+
+    def _setup(self):
+        self.data = load(self.path)
+        self.mode = 1
+
+    def get(self, key: str):
+        return self.data.get(key), self.late, 1
+
+
+class Fine:
+    def __init__(self, a: int):
+        self.a = a
+
+    def get(self):
+        return self.a, 1
+
+
+class Needs:
+    def __init__(self, url: str = ""):
+        if not url.startswith("https://very-special"):
+            raise ValueError("url is required")
+        self.url = url
+
+    def get(self):
+        return self.url, 1
+
+
+class Grown:
+    def __init__(self, lang: str):
+        self.first = 1
+        self.text = DATA[lang]["text"]
+
+    def get(self):
+        return self.first, self.text
+
+
+class Moved:
+    def __init__(self, lang: str):
+        self.first = 1
+        self.text = DATA[lang]["text"]
+
+    def get(self):
+        return self.first + 1, self.text
+
+
+class Raises:
+    def __init__(self):
+        raise RuntimeError("never made")
+
+    def get(self):
+        return 1
+=== head m.py
+DATA = {"uk": {"text": "a", "limit": 3}}
+
+
+def load(path):
+    raise RuntimeError(path)
+
+
+class Report:
+    kind = "plain"
+    size = 1
+
+    def __init__(self, lang: str, name: str):
+        self.name = name
+        self.text = DATA[lang]["text"]
+        self.limit = DATA[lang]["limit"]
+        self.count = 0
+        self.size = DATA[lang]["limit"]
+
+    def title(self):
+        return self.name, self.count, 2
+
+    def same(self):
+        return self.text, self.count + 1
+
+    def cut(self, text: str):
+        if len(text) > self.limit:
+            return text[:3]
+        return text
+
+    def bump(self):
+        self.count += 2
+
+    def sized(self):
+        return self.size, self.kind, 2
+
+    def missing(self):
+        return self.nothing
+
+
+class Loaded:
+    def __init__(self, path: str):
+        self.path = path
+        self._setup()
+        self.late = 4
+
+    def _setup(self):
+        self.data = load(self.path)
+        self.mode = 1
+
+    def get(self, key: str):
+        return self.data.get(key), self.late, 2
+
+
+class Fine:
+    def __init__(self, a: int):
+        self.a = a
+
+    def get(self):
+        return self.a, 2
+
+
+class Needs:
+    def __init__(self, url: str = ""):
+        if not url.startswith("https://very-special"):
+            raise ValueError("url is required")
+        self.url = url
+
+    def get(self):
+        return self.url, 2
+
+
+class Grown:
+    def __init__(self, lang: str, extra: int):
+        self.first = 1
+        self.extra = extra
+        self.text = DATA[lang]["text"]
+
+    def get(self):
+        return self.first + 1, self.text
+
+
+class Moved:
+    def __init__(self, lang: str):
+        self.first = DATA[lang]["limit"]
+        self.text = DATA[lang]["text"]
+
+    def get(self):
+        return self.first + 2, self.text
+
+
+class Raises:
+    def __init__(self):
+        raise RuntimeError("never made")
+
+    def get(self):
+        return 2
+=== expect
+m.Report.title: output_changed
+m.Report.cut: same output_changed
+m.Report.bump: output_changed
+m.Report.sized: output_changed
+m.Loaded.get: output_changed
+m.Fine.get: output_changed
+m.Needs.get: same_error output_changed
+m.Grown.get: output_changed
+m.Moved.get: same_error
+m.Raises.get: same_error

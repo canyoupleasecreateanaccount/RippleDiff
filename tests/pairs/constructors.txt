@@ -1,0 +1,86 @@
+`__init__` runs on an object without attributes, as a call of the class
+gives it, also when it cannot run twice.
+=== base m.py
+class Once:
+    def __init__(self, start: int):
+        if hasattr(self, "start"):
+            raise RuntimeError("made twice")
+        self.start = start + 1
+
+
+class Camera:
+    def __init__(self, mode: str, size: int):
+        if mode not in ("look", "look_at"):
+            raise ValueError(mode)
+        self.mode = mode
+        self.size = size * 2
+
+
+class Shared:
+    _made = None
+
+    def __new__(cls, *args):
+        self = super().__new__(cls)
+        self.calls = 1
+        return self
+
+    def __init__(self, n: int):
+        self.calls += n * 2
+
+
+class Base:
+    def __init__(self, n: int):
+        self.n = n * 2
+
+
+class Child(Base):
+    pass
+
+
+def child(n: int):
+    return Child(n).n
+=== head m.py
+class Once:
+    def __init__(self, start: int):
+        if hasattr(self, "start"):
+            raise RuntimeError("made twice")
+        self.start = start + 2
+
+
+class Camera:
+    def __init__(self, mode: str, size: int):
+        if mode not in ("look", "look_at"):
+            raise ValueError(mode)
+        self.mode = mode
+        self.size = size * 3
+
+
+class Shared:
+    _made = None
+
+    def __new__(cls, *args):
+        self = super().__new__(cls)
+        self.calls = 1
+        return self
+
+    def __init__(self, n: int):
+        self.calls += n * 3
+
+
+class Base:
+    def __init__(self, n: int):
+        self.n = n * 3
+
+
+class Child(Base):
+    pass
+
+
+def child(n: int):
+    return Child(n).n
+=== expect
+m.Base.__init__: same output_changed
+m.Camera.__init__: same same_error output_changed
+m.Once.__init__: output_changed
+m.Shared.__init__: same output_changed
+m.child: same output_changed

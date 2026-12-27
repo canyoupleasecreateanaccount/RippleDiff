@@ -1,0 +1,118 @@
+`type()`, `isinstance()` and equality questions about outside values.
+=== base pkg/__init__.py
+=== base pkg/m.py
+import requests
+from typing import Any
+
+def name(x: Any):
+    r = requests.get("u")
+    return type(r).__name__
+
+def is_int(x: Any):
+    r = requests.get("u")
+    if type(r) is int:
+        return 1
+    return 2
+
+def same(x: Any):
+    r = requests.get("u")
+    return type(r) == type(x)
+
+def mod(x: Any):
+    r = requests.get("u")
+    return type(r).__module__ + "." + type(r).__name__
+
+def in_types(x: Any):
+    r = requests.get("u")
+    if type(r) in (int, str):
+        return 1
+    return 2
+
+def make(x: Any):
+    r = requests.get("u")
+    return type(r)(1, 2)
+
+def cls_attr(x: Any):
+    r = requests.get("u")
+    return r.__class__.__name__
+
+class Error(Exception):
+    pass
+
+def exc(x: Any):
+    try:
+        requests.get("u")
+    except Exception as e:
+        return type(e).__name__
+    return None
+
+class Node:
+    def __eq__(self, other):
+        return type(self) is type(other)
+
+def node(x: Any):
+    r = requests.get("u")
+    return Node() == r
+=== head pkg/m.py
+import requests
+from typing import Any
+
+def name(x: Any):
+    r = requests.get("u")
+    return type(r).__name__ + ""
+
+def is_int(x: Any):
+    r = requests.get("u")
+    if type(r) is int:
+        return 1
+    return 3
+
+def same(x: Any):
+    r = requests.get("u")
+    return type(r) == type(x) or False
+
+def mod(x: Any):
+    r = requests.get("u")
+    return f"{type(r).__module__}.{type(r).__name__}"
+
+def in_types(x: Any):
+    r = requests.get("u")
+    if type(r) in (int, str):
+        return 1
+    return 3
+
+def make(x: Any):
+    r = requests.get("u")
+    return type(r)(1, 3)
+
+def cls_attr(x: Any):
+    r = requests.get("u")
+    return type(r).__name__
+
+class Error(Exception):
+    pass
+
+def exc(x: Any):
+    try:
+        requests.get("u")
+    except Exception as e:
+        return e.__class__.__name__
+    return None
+
+class Node:
+    def __eq__(self, other):
+        return type(self) is type(other) and True
+
+def node(x: Any):
+    r = requests.get("u")
+    return (Node() == r) and True
+=== expect
+pkg.m.Node.__eq__: same
+pkg.m.cls_attr: same
+pkg.m.exc: same
+pkg.m.in_types: same output_changed
+pkg.m.is_int: same output_changed
+pkg.m.mod: same
+pkg.m.name: same
+pkg.m.node: same
+pkg.m.same: same

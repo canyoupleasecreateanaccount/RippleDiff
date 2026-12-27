@@ -1,0 +1,110 @@
+Questions about pairs of outside values do not contradict each other.
+=== base m.py
+class Key:
+    def __init__(self, k):
+        self.k = k
+
+    def __eq__(self, other):
+        return isinstance(other, Key) and self.k == other.k
+
+    def __hash__(self):
+        return hash(self.k)
+
+
+def limit():
+    return 1
+
+
+def h1(k: Key):
+    d = {}
+    d[k] = 1
+    return k in d, limit()
+
+
+def h2(k: Key):
+    return k == k, limit()
+
+
+def h3(k: Key):
+    return k.k.x == k.k.x, limit()
+
+
+def h4(k: Key):
+    return k in {k}, limit()
+
+
+def h5(k: Key):
+    d = {}
+    d[k] = 1
+    return list(d.values()), limit()
+
+
+def h6(a: Key, b: Key):
+    return a == b, a != b, limit()
+
+
+def h7(a: Key, b: Key):
+    return {a: 1, b: 2}, limit()
+
+
+def h8(a: Key, b: Key):
+    return a in [b], [a] == [b], limit()
+=== head m.py
+class Key:
+    def __init__(self, k):
+        self.k = k
+
+    def __eq__(self, other):
+        return isinstance(other, Key) and self.k == other.k
+
+    def __hash__(self):
+        return hash(self.k)
+
+
+def limit():
+    return 2
+
+
+def h1(k: Key):
+    d = {}
+    d[k] = 1
+    return k in d, limit()
+
+
+def h2(k: Key):
+    return k == k, limit()
+
+
+def h3(k: Key):
+    return k.k.x == k.k.x, limit()
+
+
+def h4(k: Key):
+    return k in {k}, limit()
+
+
+def h5(k: Key):
+    d = {}
+    d[k] = 1
+    return list(d.values()), limit()
+
+
+def h6(a: Key, b: Key):
+    return a == b, a != b, limit()
+
+
+def h7(a: Key, b: Key):
+    return {a: 1, b: 2}, limit()
+
+
+def h8(a: Key, b: Key):
+    return a in [b], [a] == [b], limit()
+=== expect
+m.h1: output_changed
+m.h2: output_changed
+m.h3: output_changed
+m.h4: output_changed
+m.h5: output_changed
+m.h6: output_changed
+m.h7: output_changed
+m.h8: output_changed

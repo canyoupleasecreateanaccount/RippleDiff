@@ -1,0 +1,217 @@
+Names a function and the functions inside it import.
+=== base m.py
+def limit():
+    return 1
+
+
+def a(x: int):
+    def inner():
+        import json
+        return json.dumps(x)
+    import json
+    return inner() + json.dumps(limit())
+
+
+def b(x: int):
+    import json
+
+    def inner():
+        return json.dumps(x)
+    return inner() + json.dumps(limit())
+
+
+def c(x: int):
+    def inner():
+        return json.dumps(x)
+    import json
+    return inner() + json.dumps(limit())
+
+
+def d(x: int):
+    json = 5
+
+    def inner():
+        import json
+        return json.dumps(x)
+    return inner() + str(json + limit())
+
+
+def e(x: int):
+    import json
+
+    def inner():
+        json = 5
+        return json + x
+    return str(inner()) + json.dumps(limit())
+
+
+def f(x: int):
+    if x > 100:
+        import json
+
+    def inner():
+        return json.dumps(x)
+    return inner() + str(limit())
+
+
+def g(x: int):
+    if x > 0:
+        json = None
+    else:
+        import json
+
+    def inner():
+        return json is None
+    return [inner(), limit()]
+
+
+def h(x: int):
+    try:
+        import json
+    except ImportError:
+        json = None
+
+    def inner():
+        return json is None or json.dumps(x)
+    return [inner(), limit(), json is None]
+
+
+def i(x: int):
+    for json in [1, 2]:
+        pass
+    y = json
+    import json
+    return [y, json.dumps(x), limit()]
+
+
+def j(x: int):
+    import json
+    z = json.dumps(x)
+    json = 5
+    return [z, json, limit()]
+
+
+def k(x: int):
+    from json import dumps, loads
+
+    def inner(y):
+        return loads(dumps(y))
+
+    def other():
+        from json import dumps as loads
+        return loads(x)
+    return [inner(x), other(), limit()]
+=== head m.py
+def limit():
+    return 2
+
+
+def a(x: int):
+    def inner():
+        import json
+        return json.dumps(x)
+    import json
+    return inner() + json.dumps(limit())
+
+
+def b(x: int):
+    import json
+
+    def inner():
+        return json.dumps(x)
+    return inner() + json.dumps(limit())
+
+
+def c(x: int):
+    def inner():
+        return json.dumps(x)
+    import json
+    return inner() + json.dumps(limit())
+
+
+def d(x: int):
+    json = 5
+
+    def inner():
+        import json
+        return json.dumps(x)
+    return inner() + str(json + limit())
+
+
+def e(x: int):
+    import json
+
+    def inner():
+        json = 5
+        return json + x
+    return str(inner()) + json.dumps(limit())
+
+
+def f(x: int):
+    if x > 100:
+        import json
+
+    def inner():
+        return json.dumps(x)
+    return inner() + str(limit())
+
+
+def g(x: int):
+    if x > 0:
+        json = None
+    else:
+        import json
+
+    def inner():
+        return json is None
+    return [inner(), limit()]
+
+
+def h(x: int):
+    try:
+        import json
+    except ImportError:
+        json = None
+
+    def inner():
+        return json is None or json.dumps(x)
+    return [inner(), limit(), json is None]
+
+
+def i(x: int):
+    for json in [1, 2]:
+        pass
+    y = json
+    import json
+    return [y, json.dumps(x), limit()]
+
+
+def j(x: int):
+    import json
+    z = json.dumps(x)
+    json = 5
+    return [z, json, limit()]
+
+
+def k(x: int):
+    from json import dumps, loads
+
+    def inner(y):
+        return loads(dumps(y))
+
+    def other():
+        from json import dumps as loads
+        return loads(x)
+    return [inner(x), other(), limit()]
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.d: output_changed
+m.e: output_changed
+m.f: same_error output_changed
+m.g: output_changed
+m.h: output_changed
+m.i: output_changed
+m.j: output_changed
+m.k: output_changed

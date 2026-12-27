@@ -1,0 +1,95 @@
+`cached_property` objects read from the class and from objects.
+=== base m.py
+from functools import cached_property
+
+
+class Box:
+    @cached_property
+    def area(self):
+        return 2
+
+    @property
+    def size(self):
+        return 3
+
+
+def a1():
+    return Box().area
+
+
+def a2():
+    b = Box()
+    return b.area
+
+
+def a3():
+    return Box.area.attrname, Box().area
+
+
+def a4():
+    return Box.size, Box().size
+
+
+def a5():
+    return Box().size
+
+
+def a6(b: Box):
+    return b.area
+
+
+def a7():
+    return [Box().area for _ in range(2)]
+
+=== head m.py
+from functools import cached_property
+
+
+class Box:
+    @cached_property
+    def area(self):
+        return 4
+
+    @property
+    def size(self):
+        return 5
+
+
+def a1():
+    return Box().area
+
+
+def a2():
+    b = Box()
+    return b.area
+
+
+def a3():
+    return Box.area.attrname, Box().area
+
+
+def a4():
+    return Box.size, Box().size
+
+
+def a5():
+    return Box().size
+
+
+def a6(b: Box):
+    return b.area
+
+
+def a7():
+    return [Box().area for _ in range(2)]
+
+=== expect
+m.Box.area: output_changed
+m.Box.size: output_changed
+m.a1: output_changed
+m.a2: output_changed
+m.a3: output_changed
+m.a4: output_changed
+m.a5: output_changed
+m.a6: output_changed
+m.a7: output_changed

@@ -1,0 +1,203 @@
+Names of a module that its functions set, at import and later.
+=== base m.py
+import tools
+from tools import echo, level
+
+
+def limit():
+    return 1
+
+
+class Small:
+    size = 1
+
+
+class Big:
+    size = 9
+
+
+kind = Small
+
+
+def grow():
+    global kind
+    kind = Big
+
+
+def by_import(text: str):
+    return echo(text) * limit()
+
+
+def by_module(text: str):
+    return tools.echo(text) * limit(), level
+
+
+def after_a_call():
+    tools.loud()
+    return tools.echo("a"), echo("a"), tools.level, limit()
+
+
+def only_functions_bind(text: str):
+    return tools.chosen(text) * limit()
+
+
+def class_set_later():
+    return kind().size * limit()
+
+
+def class_set_now():
+    grow()
+    return kind().size * limit()
+
+
+def asked_before():
+    if kind is Big:
+        return 0
+    return kind().size * limit()
+=== base tools.py
+import os
+
+
+def _quiet(text):
+    return "q" + text
+
+
+def _loud(text):
+    return "l" + text
+
+
+echo = None
+level = 0
+
+
+def loud():
+    global echo, level
+    echo = _loud
+    level = 5
+
+
+def quiet():
+    global echo, level
+    echo = _quiet
+    level += 1
+
+
+if os.environ.get("SHOP_LOUD"):
+    loud()
+else:
+    quiet()
+
+
+def choose():
+    global chosen
+    chosen = _loud
+
+
+def choose_other():
+    global chosen
+    chosen = _quiet
+=== head m.py
+import tools
+from tools import echo, level
+
+
+def limit():
+    return 2
+
+
+class Small:
+    size = 1
+
+
+class Big:
+    size = 9
+
+
+kind = Small
+
+
+def grow():
+    global kind
+    kind = Big
+
+
+def by_import(text: str):
+    return echo(text) * limit()
+
+
+def by_module(text: str):
+    return tools.echo(text) * limit(), level
+
+
+def after_a_call():
+    tools.loud()
+    return tools.echo("a"), echo("a"), tools.level, limit()
+
+
+def only_functions_bind(text: str):
+    return tools.chosen(text) * limit()
+
+
+def class_set_later():
+    return kind().size * limit()
+
+
+def class_set_now():
+    grow()
+    return kind().size * limit()
+
+
+def asked_before():
+    if kind is Big:
+        return 0
+    return kind().size * limit()
+=== head tools.py
+import os
+
+
+def _quiet(text):
+    return "q" + text
+
+
+def _loud(text):
+    return "l" + text
+
+
+echo = None
+level = 0
+
+
+def loud():
+    global echo, level
+    echo = _loud
+    level = 5
+
+
+def quiet():
+    global echo, level
+    echo = _quiet
+    level += 1
+
+
+if os.environ.get("SHOP_LOUD"):
+    loud()
+else:
+    quiet()
+
+
+def choose():
+    global chosen
+    chosen = _loud
+
+
+def choose_other():
+    global chosen
+    chosen = _quiet
+=== expect
+m.by_import: output_changed
+m.by_module: output_changed
+m.after_a_call: output_changed
+m.only_functions_bind: output_changed
+m.class_set_later: output_changed
+m.class_set_now: output_changed
+m.asked_before: same output_changed

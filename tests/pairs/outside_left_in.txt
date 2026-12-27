@@ -1,0 +1,295 @@
+Which outside value a changed function leaves in objects, arguments and globals; `in` on attributes of outside values.
+=== base m.py
+import httpx
+
+
+def limit():
+    return 1
+
+
+def pick():
+    return httpx.a if limit() == 1 else httpx.b
+
+
+class S:
+    def __init__(self):
+        self.v = 0
+
+    def go(self):
+        self.v = httpx.a if limit() == 1 else httpx.b
+
+    def text(self):
+        self.v = httpx.a + limit()
+
+    def call(self):
+        self.v = httpx.a(limit())
+
+
+def into(d: dict):
+    d["x"] = httpx.a if limit() == 1 else httpx.b
+
+
+def outer(o: httpx.Request):
+    o.x.y = httpx.a if limit() == 1 else httpx.b
+
+
+CACHE = {}
+
+
+def glob():
+    CACHE["x"] = httpx.a if limit() == 1 else httpx.b
+=== base k.py
+import httpx
+
+
+def limit():
+    return 1
+
+
+def a(k: httpx.Request):
+    k()
+    return "x" in k.opts, limit()
+
+
+def b(k: httpx.Request):
+    return "x" in k.f(), limit()
+
+
+def c(k: httpx.Request):
+    k()
+    return ("x" in k.opts and limit()), 5
+
+
+def d(k: httpx.Request):
+    if k.go():
+        return limit()
+    return 0
+=== base p.py
+import httpx
+
+
+def limit():
+    return 1
+
+
+def a(k: httpx.Request):
+    return "x" in k.__dict__, limit()
+
+
+def b(k: httpx.Request):
+    return "x" in k.__annotations__, limit()
+
+
+def c(k: httpx.Request):
+    return "x" in k.__slots__, limit()
+
+
+def d(k: httpx.Request):
+    return "x" in k.run().__dict__, limit()
+
+
+def e(k: httpx.Request):
+    d = k.__dict__
+    return "x" in d, limit()
+=== base q.py
+import asyncio, json, os
+from dataclasses import dataclass, field
+from typing import Any
+import httpx
+
+
+def limit():
+    return 1
+
+
+def a(app: Any):
+    d = app.__dict__
+    return d.get("x"), limit()
+
+
+def b(s: str):
+    try:
+        return json.loads(s), limit()
+    except json.JSONDecodeError as e:
+        return e.lineno, e.colno, e.pos, e.msg, limit()
+
+
+def c(n: int):
+    try:
+        assert n
+    except BaseException as e:
+        return isinstance(e, asyncio.CancelledError), isinstance(e, (json.JSONDecodeError, AssertionError)), limit()
+
+
+def d(out: type, k: type[Any]):
+    return out(), k(), limit()
+
+
+@dataclass
+class Conf:
+    a: int
+    b: str = field(default_factory=lambda: os.environ.get("X", "k"))
+
+    def __post_init__(self):
+        self.c = self.a + limit()
+
+    def go(self):
+        return self.c, self.b
+=== head m.py
+import httpx
+
+
+def limit():
+    return 2
+
+
+def pick():
+    return httpx.a if limit() == 1 else httpx.b
+
+
+class S:
+    def __init__(self):
+        self.v = 0
+
+    def go(self):
+        self.v = httpx.a if limit() == 1 else httpx.b
+
+    def text(self):
+        self.v = httpx.a + limit()
+
+    def call(self):
+        self.v = httpx.a(limit())
+
+
+def into(d: dict):
+    d["x"] = httpx.a if limit() == 1 else httpx.b
+
+
+def outer(o: httpx.Request):
+    o.x.y = httpx.a if limit() == 1 else httpx.b
+
+
+CACHE = {}
+
+
+def glob():
+    CACHE["x"] = httpx.a if limit() == 1 else httpx.b
+=== head k.py
+import httpx
+
+
+def limit():
+    return 2
+
+
+def a(k: httpx.Request):
+    k()
+    return "x" in k.opts, limit()
+
+
+def b(k: httpx.Request):
+    return "x" in k.f(), limit()
+
+
+def c(k: httpx.Request):
+    k()
+    return ("x" in k.opts and limit()), 5
+
+
+def d(k: httpx.Request):
+    if k.go():
+        return limit()
+    return 0
+=== head p.py
+import httpx
+
+
+def limit():
+    return 2
+
+
+def a(k: httpx.Request):
+    return "x" in k.__dict__, limit()
+
+
+def b(k: httpx.Request):
+    return "x" in k.__annotations__, limit()
+
+
+def c(k: httpx.Request):
+    return "x" in k.__slots__, limit()
+
+
+def d(k: httpx.Request):
+    return "x" in k.run().__dict__, limit()
+
+
+def e(k: httpx.Request):
+    d = k.__dict__
+    return "x" in d, limit()
+=== head q.py
+import asyncio, json, os
+from dataclasses import dataclass, field
+from typing import Any
+import httpx
+
+
+def limit():
+    return 2
+
+
+def a(app: Any):
+    d = app.__dict__
+    return d.get("x"), limit()
+
+
+def b(s: str):
+    try:
+        return json.loads(s), limit()
+    except json.JSONDecodeError as e:
+        return e.lineno, e.colno, e.pos, e.msg, limit()
+
+
+def c(n: int):
+    try:
+        assert n
+    except BaseException as e:
+        return isinstance(e, asyncio.CancelledError), isinstance(e, (json.JSONDecodeError, AssertionError)), limit()
+
+
+def d(out: type, k: type[Any]):
+    return out(), k(), limit()
+
+
+@dataclass
+class Conf:
+    a: int
+    b: str = field(default_factory=lambda: os.environ.get("X", "k"))
+
+    def __post_init__(self):
+        self.c = self.a + limit()
+
+    def go(self):
+        return self.c, self.b
+=== expect
+m.pick: outside_changed
+m.S.go: outside_changed
+m.S.text: output_changed
+m.S.call: outside_changed
+m.into: outside_changed
+m.outer: outside_changed
+m.glob: outside_changed
+k.a: output_changed
+k.b: output_changed
+k.c: same output_changed
+k.d: same output_changed
+p.a: output_changed
+p.b: output_changed
+p.c: unknown
+p.d: output_changed
+p.e: output_changed
+q.a: output_changed
+q.b: output_changed
+q.c: same output_changed
+q.d: output_changed
+q.Conf.go: output_changed

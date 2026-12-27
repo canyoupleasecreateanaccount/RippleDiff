@@ -1,0 +1,132 @@
+Commands registered with the decorators of an object and of a class.
+=== base m.py
+class App:
+    def __init__(self):
+        self.commands = {}
+
+    def command(self, name):
+        def deco(f):
+            self.commands[name] = f
+            return f
+
+        return deco
+
+    def names(self):
+        return sorted(self.commands)
+
+    def run(self, name, *args):
+        return self.commands[name](*args)
+
+
+app = App()
+
+
+@app.command("one")
+def one(x):
+    return x + 1
+
+
+def names():
+    return app.names()
+
+
+def run(name, x):
+    return app.run(name, x)
+
+
+def has_two():
+    return "two" in app.commands
+
+
+class Shelf:
+    items = []
+
+    @classmethod
+    def put(cls, x):
+        cls.items.append(x)
+        return x
+
+
+@Shelf.put
+class First:
+    size = 1
+
+
+def sizes():
+    return [c.size for c in Shelf.items]
+
+=== head m.py
+class App:
+    def __init__(self):
+        self.commands = {}
+
+    def command(self, name):
+        def deco(f):
+            self.commands[name] = f
+            return f
+
+        return deco
+
+    def names(self):
+        return sorted(self.commands)
+
+    def run(self, name, *args):
+        return self.commands[name](*args)
+
+
+app = App()
+
+
+@app.command("one")
+def one(x):
+    return x + 1
+
+
+@app.command("two")
+def two(x):
+    return x + 2
+
+
+def names():
+    return app.names()
+
+
+def run(name, x):
+    return app.run(name, x)
+
+
+def has_two():
+    return "two" in app.commands
+
+
+class Shelf:
+    items = []
+
+    @classmethod
+    def put(cls, x):
+        cls.items.append(x)
+        return x
+
+
+@Shelf.put
+class First:
+    size = 1
+
+
+@Shelf.put
+class Second:
+    size = 2
+
+
+def sizes():
+    return [c.size for c in Shelf.items]
+
+=== expect
+m.App.run: same_error
+m.Shelf.put: same
+m.has_two: output_changed
+m.names: output_changed
+m.one: same
+m.run: same same_error branch_changed error_changed
+m.sizes: output_changed
+m.two: same

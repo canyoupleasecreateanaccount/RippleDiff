@@ -1,0 +1,154 @@
+Coroutine objects in results and given to outside calls.
+=== base m.py
+import asyncio
+import functools
+
+clients = {"a": object(), "b": object()}
+
+
+def limit():
+    return 1
+
+
+def with_account(readonly=False):
+    def decorator(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            account = kwargs.pop("account", None)
+            if account is not None:
+                return await fn(*args, **kwargs)
+
+            async def _call_for(label):
+                kw = dict(kwargs)
+                kw["account"] = label
+                return label, await fn(*args, **kw)
+
+            return await asyncio.gather(*[_call_for(label) for label in clients])
+
+        return wrapper
+
+    return decorator
+
+
+@with_account(readonly=True)
+async def changed(chat, account=None):
+    return [chat, limit(), 1]
+
+
+@with_account(readonly=True)
+async def unchanged(chat, account=None):
+    return [chat, 1]
+
+
+async def caller(chat):
+    limit()
+    return await unchanged(chat)
+
+
+async def _work(x):
+    return x + limit()
+
+
+def coroutine(x):
+    return _work(x)
+
+
+async def fixed(x):
+    return x
+
+
+def other_argument(x):
+    return fixed(x + limit())
+
+
+def same_coroutine(x):
+    limit()
+    return fixed(x)
+
+
+def given(x):
+    return asyncio.gather(_work(x))
+
+
+def given_other(x):
+    return asyncio.gather(fixed(x + limit()))
+=== head m.py
+import asyncio
+import functools
+
+clients = {"a": object(), "b": object()}
+
+
+def limit():
+    return 2
+
+
+def with_account(readonly=False):
+    def decorator(fn):
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs):
+            account = kwargs.pop("account", None)
+            if account is not None:
+                return await fn(*args, **kwargs)
+
+            async def _call_for(label):
+                kw = dict(kwargs)
+                kw["account"] = label
+                return label, await fn(*args, **kw)
+
+            return await asyncio.gather(*[_call_for(label) for label in clients])
+
+        return wrapper
+
+    return decorator
+
+
+@with_account(readonly=True)
+async def changed(chat, account=None):
+    return [chat, limit(), 1]
+
+
+@with_account(readonly=True)
+async def unchanged(chat, account=None):
+    return [chat, 1]
+
+
+async def caller(chat):
+    limit()
+    return await unchanged(chat)
+
+
+async def _work(x):
+    return x + limit()
+
+
+def coroutine(x):
+    return _work(x)
+
+
+async def fixed(x):
+    return x
+
+
+def other_argument(x):
+    return fixed(x + limit())
+
+
+def same_coroutine(x):
+    limit()
+    return fixed(x)
+
+
+def given(x):
+    return asyncio.gather(_work(x))
+
+
+def given_other(x):
+    return asyncio.gather(fixed(x + limit()))
+=== expect
+m.with_account: same_code
+m.coroutine: output_changed
+m.other_argument: output_changed
+m.same_coroutine: same
+m.given: outside_changed
+m.given_other: outside_changed

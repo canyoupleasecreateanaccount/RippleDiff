@@ -1,6 +1,6 @@
 [package]
 name = "ripplediff"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.100"
 license = "Apache-2.0"
@@ -18,7 +18,7 @@ required-features = ["cli"]
 default = ["cli"]
 # The command-line tool: Git snapshots, PyCG call graph, reports. Without it
 # the library builds for wasm32 (simulation of a slice bundle only).
-cli = ["dep:pycg-analysis", "dep:clap", "dep:tempfile", "dep:ctrlc", "dep:regex", "dep:yaml-rust2"]
+cli = ["dep:pycg-analysis", "dep:clap", "dep:tempfile", "dep:ctrlc", "dep:regex", "dep:yaml-rust2", "dep:flate2"]
 
 [lib]
 name = "ripplediff"
@@ -32,6 +32,10 @@ ruff_python_ast = "=0.0.22"
 ruff_python_parser = "=0.0.22"
 ruff_source_file = "=0.0.22"
 ruff_text_size = "=0.0.22"
+# Hashes the small keys of the object search; the parser already uses it.
+rustc-hash = "2"
+# Hashes the names the evaluator looks up; the parser already uses it.
+foldhash = "0.2"
 anyhow = "1"
 # Exact decimal coefficients for `decimal.Decimal` (28-digit context).
 num-bigint = { version = "0.5", default-features = false, features = ["std"] }
@@ -48,6 +52,8 @@ regex = { version = "1", optional = true }
 # YAML of changed deployment configuration; read as parser events, aliases
 # not expanded. Without `encoding` (UTF-8 text only).
 yaml-rust2 = { version = "0.13", optional = true, default-features = false }
+# Entries of the call graph cache (`--cache-dir`) are gzipped JSON.
+flate2 = { version = "1", optional = true, default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 tempfile = "3"

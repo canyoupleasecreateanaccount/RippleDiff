@@ -1,0 +1,267 @@
+Attributes of functions: what the import sets on a function is part of what
+the code that reads it does.
+=== base lib.py
+def tag(info):
+    def deco(f):
+        f.info = info
+        return f
+
+    return deco
+
+
+@tag("a")
+def first(x):
+    return x
+
+
+@tag("b")
+def second(x):
+    return x
+
+
+def limit(x):
+    return x
+
+
+limit.top = 3
+
+
+def level(x):
+    return x
+
+
+level.top = 3
+
+
+def outer(x):
+    return x
+
+
+def moved(x):
+    return x
+
+
+class Api:
+    def act(self, n):
+        return n
+
+    act.label = "A"
+
+    def go(self, n):
+        return n
+
+    go.label = "A"
+=== head lib.py
+def tag(info):
+    def deco(f):
+        f.info = info
+        return f
+
+    return deco
+
+
+@tag("a")
+def first(x):
+    return x
+
+
+@tag("changed")
+def second(x):
+    return x
+
+
+def limit(x):
+    return x
+
+
+limit.top = 3
+
+
+def level(x):
+    return x
+
+
+level.top = 5
+
+
+def outer(x):
+    return x
+
+
+def moved(x):
+    return x
+
+
+class Api:
+    def act(self, n):
+        return n
+
+    act.label = "A"
+
+    def go(self, n):
+        return n
+
+    go.label = "B"
+=== base ext.py
+import lib
+
+
+def mark(f, v):
+    f.mark = v
+
+
+mark(lib.outer, 1)
+lib.moved.mark = 1
+=== head ext.py
+import lib
+
+
+def mark(f, v):
+    f.mark = v
+
+
+mark(lib.outer, 1)
+lib.moved.mark = 1 + 1
+=== base use.py
+import ext
+import lib
+
+
+def reads_first(x: int):
+    n = 1
+    return lib.first.info, n + x
+
+
+def reads_second(x: int):
+    n = 1
+    return lib.second.info, n + x
+
+
+def reads_limit(x: int):
+    n = 1
+    return lib.limit.top, n + x
+
+
+def reads_level(x: int):
+    n = 1
+    return lib.level.top, n + x
+
+
+def reads_act(x: int):
+    n = 1
+    return lib.Api.act.label, n + x
+
+
+def reads_go(x: int):
+    n = 1
+    return lib.Api().go.label, n + x
+
+
+def reads_outer(x: int):
+    n = 1
+    return lib.outer.mark, n + x
+
+
+def lacks(x: int):
+    n = 1
+    return getattr(lib.first, "nope", None), hasattr(lib.limit, "info"), n + x
+
+
+def given(x: int):
+    n = 1
+    return lib.limit, n + x
+
+
+def given_level(x: int):
+    n = 1
+    return lib.level, n + x
+
+
+def counts(x: int):
+    n = 1
+    lib.limit.calls = getattr(lib.limit, "calls", 0) + n
+    return x
+
+
+def counts_two(x: int):
+    n = 1
+    lib.limit.calls = getattr(lib.limit, "calls", 0) + n
+    return x
+=== head use.py
+import ext
+import lib
+
+
+def reads_first(x: int):
+    n = 2 - 1
+    return lib.first.info, n + x
+
+
+def reads_second(x: int):
+    n = 2 - 1
+    return lib.second.info, n + x
+
+
+def reads_limit(x: int):
+    n = 2 - 1
+    return lib.limit.top, n + x
+
+
+def reads_level(x: int):
+    n = 2 - 1
+    return lib.level.top, n + x
+
+
+def reads_act(x: int):
+    n = 2 - 1
+    return lib.Api.act.label, n + x
+
+
+def reads_go(x: int):
+    n = 2 - 1
+    return lib.Api().go.label, n + x
+
+
+def reads_outer(x: int):
+    n = 2 - 1
+    return lib.outer.mark, n + x
+
+
+def lacks(x: int):
+    n = 2 - 1
+    return getattr(lib.first, "nope", None), hasattr(lib.limit, "info"), n + x
+
+
+def given(x: int):
+    n = 2 - 1
+    return lib.limit, n + x
+
+
+def given_level(x: int):
+    n = 2 - 1
+    return lib.level, n + x
+
+
+def counts(x: int):
+    n = 2 - 1
+    lib.limit.calls = getattr(lib.limit, "calls", 0) + n
+    return x
+
+
+def counts_two(x: int):
+    n = 2
+    lib.limit.calls = getattr(lib.limit, "calls", 0) + n
+    return x
+=== expect
+use.reads_first: same
+use.reads_second: output_changed
+use.reads_limit: same
+use.reads_level: output_changed
+use.reads_act: same
+use.reads_go: output_changed
+use.reads_outer: same
+use.lacks: same
+use.given: same
+use.given_level: unknown
+use.counts: same
+use.counts_two: output_changed

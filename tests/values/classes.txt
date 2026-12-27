@@ -1,0 +1,165 @@
+Metaclasses, super() kept in a variable, what Class.__dict__ and dir() list.
+=== file m.py
+import enum
+
+
+class Meta(type):
+    _instances = {}
+    tag = "meta"
+
+    def __call__(cls, *args, **kwargs):
+        if cls not in cls._instances:
+            cls._instances[cls] = super().__call__(*args, **kwargs)
+        return cls._instances[cls]
+
+    def reset(cls):
+        Meta._instances.pop(cls, None)
+        return cls.__name__
+
+
+class Par(metaclass=Meta):
+    def __init__(self, v=1):
+        self.v = v
+
+
+class Kid(Par):
+    def get(self):
+        return self.v + NNN
+
+
+def one_of_each(n: int):
+    a = Kid(n)
+    b = Kid(7)
+    name = Kid.reset()
+    c = Kid(5)
+    return a is b, a.v, c.v, name, Kid.tag, type(Kid).__name__, isinstance(a, Par), a.get()
+
+
+class Singleton(object):
+    _instance = None
+
+    def __new__(cls, *args, **kwargs):
+        if not cls._instance:
+            orig = super(Singleton, cls)
+            cls._instance = orig.__new__(cls, *args, **kwargs)
+        return cls._instance
+
+
+class Conf(Singleton):
+    def __init__(self):
+        self.x = NNN
+
+
+def singleton(n):
+    c = Conf()
+    c.y = n
+    return Conf().y + Conf().x
+
+
+class Base:
+    LIMIT = NNN
+
+    @property
+    def name(self):
+        return "base" + str(NNN)
+
+    def make(self, n):
+        return n + NNN
+
+    @classmethod
+    def build(cls, n):
+        return cls.__name__, n
+
+
+class Child(Base):
+    @property
+    def name(self):
+        return super().name + "!"
+
+    def make(self, n):
+        parent = super()
+        f = parent.make
+        return f(n) + parent.make(1) + super().LIMIT
+
+    @classmethod
+    def build(cls, n):
+        up = super().build
+        return up(n + NNN)
+
+
+def supers(n):
+    c = Child()
+    return c.name, c.make(n), Child.build(n)
+
+
+class Consts:
+    A = 1
+    B = "b"
+
+    def f(self):
+        return 1
+
+
+def listed(n):
+    names = []
+    for k in Consts.__dict__.keys():
+        if "__" not in k:
+            names.append(k)
+    public = [x for x in dir(Consts) if not x.startswith("_")]
+    return names, public, Consts.__dict__["A"], "B" in vars(Consts), n + NNN
+
+
+class Kind(enum.Enum):
+    A = 1
+    B = 2
+
+
+def members(n):
+    return getattr(Kind, "A").value + NNN, Kind["B"].value
+
+
+def local_class(n):
+    class K:
+        w = NNN
+
+        def __init__(self, a):
+            self.a = a
+
+        def f(self):
+            return self.a + n + self.w
+
+    return K(3).f()
+
+
+def local_error(n):
+    class E(Exception):
+        pass
+
+    try:
+        if n < 3:
+            raise E("x")
+        return n
+    except E:
+        return NNN
+=== values
+m.one_of_each(1)
+  before: (True, 1, 5, 'Kid', 'meta', 'Meta', True, 2)
+  after: (True, 1, 5, 'Kid', 'meta', 'Meta', True, 3)
+m.singleton(1)
+  before: 2
+  after: 3
+m.supers(1)
+  before: ('base1!', 5, ('Child', 2))
+  after: ('base2!', 8, ('Child', 3))
+m.listed(1)
+  before: (['A', 'B', 'f'], ['A', 'B', 'f'], 1, True, 2)
+  after: (['A', 'B', 'f'], ['A', 'B', 'f'], 1, True, 3)
+m.members(1)
+  before: (2, 2)
+  after: (3, 2)
+m.local_class(1)
+  before: 5
+  after: 6
+m.local_error(1)
+  before: 1
+  after: 2

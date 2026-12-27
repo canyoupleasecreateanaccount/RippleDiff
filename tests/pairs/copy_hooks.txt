@@ -1,0 +1,136 @@
+`copy.copy` and `copy.deepcopy` run the hooks of the classes; live
+`obj.__dict__` and properties read from the class.
+=== base m.py
+import copy
+from functools import cached_property
+
+
+class Money:
+    def __init__(self, amount):
+        self.amount = amount
+        self.log = []
+
+    def __deepcopy__(self, memo):
+        made = Money(self.amount)
+        made.log.append("copied")
+        return made
+
+
+class State:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        del state["b"]
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.b = 0
+
+
+def deep(amount):
+    made = copy.deepcopy({"m": Money(amount)})
+    return made["m"].amount, made["m"].log
+
+
+def short(a):
+    made = copy.copy(State(a, 7))
+    return made.a, made.b
+
+
+def live(a):
+    s = State(a, 1)
+    names = s.__dict__
+    s.c = 5
+    return sorted(names)
+
+
+class Box:
+    @property
+    def size(self):
+        return 1
+
+    @cached_property
+    def area(self):
+        return 2
+
+
+def getter():
+    return Box.size.fget(Box())
+
+
+def area_name():
+    return Box.area.attrname, Box().area
+=== head m.py
+import copy
+from functools import cached_property
+
+
+class Money:
+    def __init__(self, amount):
+        self.amount = amount
+        self.log = []
+
+    def __deepcopy__(self, memo):
+        made = Money(self.amount)
+        made.log.append("deep copied")
+        return made
+
+
+class State:
+    def __init__(self, a, b):
+        self.a = a
+        self.b = b
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        del state["b"]
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self.b = 1
+
+
+def deep(amount):
+    made = copy.deepcopy({"m": Money(amount)})
+    return made["m"].amount, made["m"].log
+
+
+def short(a):
+    made = copy.copy(State(a, 7))
+    return made.a, made.b
+
+
+def live(a):
+    s = State(a, 1)
+    names = s.__dict__
+    s.d = 5
+    return sorted(names)
+
+
+class Box:
+    @property
+    def size(self):
+        return 3
+
+    @cached_property
+    def area(self):
+        return 4
+
+
+def getter():
+    return Box.size.fget(Box())
+
+
+def area_name():
+    return Box.area.attrname, Box().area
+=== expect
+m.deep: output_changed
+m.short: output_changed
+m.live: output_changed
+m.getter: output_changed
+m.area_name: output_changed

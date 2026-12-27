@@ -62,14 +62,19 @@ pub fn repr(b: &[u8]) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum Codec {
     Utf8,
+    /// UTF-8 with a mark before the text.
+    Utf8Sig,
     Ascii,
     Latin1,
 }
 
+/// The mark of [`Codec::Utf8Sig`].
+const MARK: &[u8] = b"\xef\xbb\xbf";
+
 impl Codec {
     fn name(self) -> &'static str {
         match self {
-            Codec::Utf8 => "utf-8",
+            Codec::Utf8 | Codec::Utf8Sig => "utf-8",
             Codec::Ascii => "ascii",
             Codec::Latin1 => "latin-1",
         }
@@ -77,7 +82,7 @@ impl Codec {
 
     fn limit(self) -> u32 {
         match self {
-            Codec::Utf8 => 0x11_0000,
+            Codec::Utf8 | Codec::Utf8Sig => 0x11_0000,
             Codec::Ascii => 0x80,
             Codec::Latin1 => 0x100,
         }
@@ -100,6 +105,7 @@ fn codec(v: Option<&Value>) -> Result<Codec, Flow> {
     };
     match name.as_str() {
         "utf-8" | "utf8" | "u8" | "utf" | "cp65001" => Ok(Codec::Utf8),
+        "utf-8-sig" => Ok(Codec::Utf8Sig),
         "ascii" | "us-ascii" | "646" => Ok(Codec::Ascii),
         "latin-1" | "latin1" | "latin" | "l1" | "iso-8859-1" | "iso8859-1" | "8859" | "cp819"
         | "iso-ir-100" => Ok(Codec::Latin1),
@@ -130,9 +136,10 @@ fn params<'a>(
         match names.iter().position(|n| n == k) {
             Some(i) if out[i].is_none() => out[i] = Some(v),
             _ => {
-                return Err(unknown(format!(
-                    "keyword argument {k} is outside the subset"
-                )));
+                return Err(raise(
+                    "TypeError",
+                    &format!("got an unexpected or repeated keyword argument '{k}'"),
+                ));
             }
         }
     }
@@ -160,8 +167,10 @@ pub fn encode(s: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
         (Ok(c), Ok(e)) => (c, e),
         (Err(e), _) | (_, Err(e)) => return e,
     };
-    if codec == Codec::Utf8 {
-        return ok(s.as_bytes());
+    match codec {
+        Codec::Utf8 => return ok(s.as_bytes()),
+        Codec::Utf8Sig => return ok(&[MARK, s.as_bytes()].concat()),
+        Codec::Ascii | Codec::Latin1 => {}
     }
     let chars: Vec<char> = s.chars().collect();
     let limit = codec.limit();
@@ -303,6 +312,10 @@ pub fn decode(b: &[u8], args: &[Value], kwargs: &[(String, Value)]) -> Flow {
             "the error handler '{errors}' is outside the subset"
         ));
     }
+    let (codec, b) = match codec {
+        Codec::Utf8Sig => (Codec::Utf8, b.strip_prefix(MARK).unwrap_or(b)),
+        codec => (codec, b),
+    };
     let bad = |out: &mut String, bytes: &[u8]| match errors.as_str() {
         "replace" => out.push('\u{fffd}'),
         "backslashreplace" => {
@@ -326,7 +339,7 @@ pub fn decode(b: &[u8], args: &[Value], kwargs: &[(String, Value)]) -> Flow {
                 }
             }
         }
-        Codec::Utf8 => {
+        Codec::Utf8 | Codec::Utf8Sig => {
             if errors == "strict" {
                 return match std::str::from_utf8(b) {
                     Ok(s) => Flow::Value(Value::str(s)),
@@ -400,6 +413,7 @@ pub fn construct(args: &[Value], kwargs: &[(String, Value)]) -> Flow {
         ([Value::Str(_)], []) => raise("TypeError", "string argument without an encoding"),
         ([Value::Str(s), rest @ ..], kw) => encode(s, rest, kw),
         ([Value::Bytes(b)], []) => Flow::Value(Value::Bytes(b.clone())),
+        ([x], []) if let Some(b) = super::value::byte_view(x) => Flow::Value(Value::Bytes(b)),
         ([Value::Int(n)], []) if *n < 0 => raise("ValueError", "negative count"),
         ([Value::Int(n)], []) if *n as usize > MAX_STR_LEN => too_long(),
         ([Value::Int(n)], []) => ok(&vec![0; *n as usize]),
@@ -820,7 +834,8 @@ pub fn method(b: &[u8], name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                 let items = super::value::iterate(items)?;
                 let mut out = Vec::new();
                 for (i, item) in items.iter().enumerate() {
-                    let Value::Bytes(x) = item else {
+                    let view = super::value::byte_view(item).map(Value::Bytes);
+                    let Value::Bytes(x) = view.as_ref().unwrap_or(item) else {
                         return Err(raise(
                             "TypeError",
                             &format!(
@@ -865,6 +880,131 @@ pub fn binop_add(a: &[u8], other: &Value) -> Flow {
             "TypeError",
             &format!("can't concat {} to bytes", o.type_name()),
         ),
+    }
+}
+
+/// `fmt % args` for bytes; `outside` tells the values whose content is not
+/// known, which are taken to fit where they are given.
+pub fn percent(fmt: &[u8], args: &Value, outside: &dyn Fn(&Value) -> bool) -> Flow {
+    let unknown =
+        |why: &str| Flow::Unknown(format!("bytes % formatting {why} is outside the subset"));
+    let raise = |exc: &str, msg: String| Flow::Raise {
+        exc: exc.into(),
+        msg,
+    };
+    let latin = |b: &[u8]| b.iter().map(|b| char::from(*b)).collect::<String>();
+    let given: Vec<Value> = match args {
+        Value::Tuple(items) => items.to_vec(),
+        one => vec![one.clone()],
+    };
+    // The same as text, where each byte is one character.
+    let (mut text, mut values) = (String::new(), Vec::new());
+    let mut rest = fmt.iter().copied().peekable();
+    let mut wrong = None;
+    while let Some(b) = rest.next() {
+        text.push(char::from(b));
+        if b != b'%' {
+            continue;
+        }
+        while let Some(b) = rest.next_if(|b| b"-+ 0#123456789.hlL".contains(b)) {
+            text.push(char::from(b));
+        }
+        let Some(conv) = rest.next() else { break };
+        if b"(*".contains(&conv) {
+            return unknown("with names or `*`");
+        }
+        let Some(v) = (conv != b'%').then(|| given.get(values.len())).flatten() else {
+            text.push(char::from(conv));
+            continue;
+        };
+        let bytes = match v {
+            Value::Bytes(b) => Some(b.clone()),
+            v => super::value::byte_view(v),
+        };
+        let (conv, v) = match (conv, v) {
+            (b's' | b'b' | b'c', v) if outside(v) => ('s', Value::str("")),
+            (
+                b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'e' | b'E' | b'f' | b'F' | b'g' | b'G',
+                v,
+            ) if outside(v) => (char::from(conv), Value::Int(0)),
+            (b'r' | b'a', v) if outside(v) => ('s', Value::str("")),
+            (b's' | b'b' | b'c', Value::Object(_) | Value::Enum(_) | Value::Class(_)) => {
+                return unknown("of an object");
+            }
+            (b's' | b'b', v) => match bytes {
+                Some(b) => ('s', Value::str(&latin(&b))),
+                None => {
+                    wrong = Some(raise(
+                        "TypeError",
+                        format!(
+                            "%b requires a bytes-like object, or an object that implements __bytes__, not '{}'",
+                            v.type_name()
+                        ),
+                    ));
+                    break;
+                }
+            },
+            (b'c', v) => {
+                let one = match (bytes.as_deref(), v) {
+                    (Some([b]), _) => Some(i64::from(*b)),
+                    (_, Value::Int(n)) => Some(*n),
+                    (_, Value::Bool(b)) => Some(i64::from(*b)),
+                    _ => None,
+                };
+                match one.map(u8::try_from) {
+                    Some(Ok(b)) => ('s', Value::str(&latin(&[b]))),
+                    Some(Err(_)) => {
+                        wrong = Some(raise("OverflowError", "%c arg not in range(256)".into()));
+                        break;
+                    }
+                    None => {
+                        wrong = Some(raise(
+                            "TypeError",
+                            "%c requires an integer in range(256) or a single byte".into(),
+                        ));
+                        break;
+                    }
+                }
+            }
+            (b'r', v) => ('a', v.clone()),
+            (conv, v) => (char::from(conv), v.clone()),
+        };
+        text.push(conv);
+        values.push(v);
+    }
+    // What stands before the wrong value comes first.
+    if wrong.is_some() {
+        text.truncate(text.rfind('%').unwrap_or(0));
+    }
+    let used = values.len();
+    match super::value::percent_format(&text, &Value::tuple(values)) {
+        Flow::Value(_) if let Some(wrong) = wrong => wrong,
+        // A container could be asked for names.
+        Flow::Value(_)
+            if used < given.len()
+                && (matches!(args, Value::Tuple(_))
+                    || super::value::byte_view(args).is_some()
+                    || !matches!(args, Value::Dict(_) | Value::List(_))) =>
+        {
+            raise(
+                "TypeError",
+                "not all arguments converted during bytes formatting".into(),
+            )
+        }
+        Flow::Value(Value::Str(s)) => ok(&s.chars().map(|c| c as u8).collect::<Vec<u8>>()),
+        // A byte that cannot be shown is written another way than in text.
+        Flow::Raise { msg, .. }
+            if msg.starts_with(super::value::UNSUPPORTED_CONVERSION)
+                && msg.contains("'?'")
+                && !msg.contains("(0x3f)") =>
+        {
+            unknown("with this conversion")
+        }
+        Flow::Raise { exc, msg } if msg.starts_with("must be real number, not ") => Flow::Raise {
+            exc,
+            msg: msg.replace("must be real number", "float argument required"),
+        },
+        other => other,
     }
 }
 

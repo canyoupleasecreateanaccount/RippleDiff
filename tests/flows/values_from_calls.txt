@@ -1,0 +1,936 @@
+Values that objects and containers get from calls.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== im-sum-gen: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    return sum(q['v'] for q in [G1])
+
+=== im-sum-gen-write: spawn
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def spawn():
+    fill()
+    return sum(q['v'] for q in [G1])
+
+=== im-sum-list: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    return sum([q['v'] for q in [G1]])
+
+=== im-list-comp: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    return [q['v'] for q in [G1]]
+
+=== im-max-key: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = [G1]
+    return max(rows, key=id)['v']
+
+=== im-enumerate: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = [G1]
+    return next(enumerate(rows))[1]['v']
+
+=== im-local-class: spawn spawn.Item.read
+G1 = {'v': predict(1)}
+def spawn():
+    class Item:
+        def __init__(self, row):
+            self.row = row
+        def read(self):
+            return self.row['v']
+    return Item(G1).read()
+
+=== im-local-class-write: spawn spawn.Item.read
+G1 = {'v': 0}
+def spawn():
+    class Item:
+        def __init__(self, row):
+            self.row = row
+        def read(self):
+            return self.row['v']
+    G1['v'] = predict(1)
+    return Item(G1).read()
+
+=== im-class-attr: spawn
+class Gen:
+    table = {'v': predict(1)}
+def spawn():
+    return sum(q['v'] for q in [Gen.table])
+
+=== im-partial-two: spawn
+import functools
+def f5(a3, a4):
+    return a3
+G9 = functools.partial(f5, {'v': predict(1)})(1)
+def spawn():
+    return G9['v']
+
+=== im-default: spawn
+import collections
+G1 = collections.defaultdict(dict, k={'v': predict(1)})
+def spawn():
+    return G1['k'].get('v')
+
+=== partial-same-name: read spawn
+import functools
+G1 = {'v': 0}
+def fill(row):
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+read = functools.partial(read)
+T = {'f0': read}
+def spawn():
+    fill(1)
+    return T['f0'](G1, {'v': 0})
+
+=== partial-same-name-2: read spawn
+import functools
+def fill(row):
+    row['v'] = predict(1)
+def read(a):
+    return a['v']
+read = functools.partial(read)
+def spawn():
+    row = {}
+    fill(row)
+    return read(row)
+
+=== partial-pm-setattr: om show spawn
+import functools
+def om(self, rows):
+    row = next(iter(rows))
+    return row.get('v')
+class C1:
+    pass
+setattr(C1, 'm11', functools.partialmethod(om))
+K = [{'v': 0}]
+def fill():
+    K[0]['v'] = predict(1)
+def show():
+    box = dict.fromkeys(['k'], C1())
+    return getattr(box.setdefault('k', None), 'm11')(K)
+def spawn():
+    fill()
+    return show()
+
+=== nt-self-index: om spawn
+import typing
+def om(self):
+    return self[0]['v']
+class C1(typing.NamedTuple):
+    t3: object
+    m4 = om
+G8 = C1({'v': 0})
+def fill():
+    G8.t3['v'] = predict(1)
+def spawn():
+    fill()
+    return getattr(G8, 'm4')()
+
+=== nt-self-index-plain: om spawn
+import typing
+def om(self):
+    return self[0]['v']
+class C1(typing.NamedTuple):
+    t3: object
+    m4 = om
+G8 = C1({'v': 0})
+def fill():
+    G8.t3['v'] = predict(1)
+def spawn():
+    fill()
+    return G8.m4()
+
+=== v-name: spawn
+G1 = predict(1)
+def spawn():
+    x = G1
+    return x
+
+=== v-list: spawn
+G1 = predict(1)
+def spawn():
+    rows = [G1]
+    return rows[0]
+
+=== v-dict: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    row = G1
+    return row['v']
+
+=== v-dict-list: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = [G1]
+    return rows[0]['v']
+
+=== v-dict-dict: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = {'k': G1}
+    return rows['k']['v']
+
+=== v-append: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = []
+    rows.append(G1)
+    return rows[0]['v']
+
+=== v-arg: read spawn
+G1 = {'v': predict(1)}
+def read(row):
+    return row['v']
+def spawn():
+    return read(G1)
+
+=== v-arg-list: read spawn
+G1 = {'v': predict(1)}
+def read(rows):
+    return rows[0]['v']
+def spawn():
+    return read([G1])
+
+=== v-attr: spawn
+G1 = {'v': predict(1)}
+class Item:
+    pass
+def spawn():
+    x = Item()
+    x.row = G1
+    return x.row['v']
+
+=== v-ctor: spawn
+G1 = {'v': predict(1)}
+class Item:
+    def __init__(self, row):
+        self.row = row
+def spawn():
+    return Item(G1).row['v']
+
+=== v-global: spawn
+G1 = {'v': predict(1)}
+G2 = []
+def fill():
+    G2.append(G1)
+def spawn():
+    fill()
+    return G2[0]['v']
+
+=== v-tuple: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    a, b = G1, 1
+    return a['v']
+
+=== v-for: spawn
+G1 = [predict(1)]
+def spawn():
+    n = 0
+    for q in G1:
+        n += q
+    return n
+
+=== v-max: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    return max([G1], key=id)['v']
+
+=== v-max-2: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = [G1]
+    return max(rows)['v']
+
+=== v-sum: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = [G1]
+    return sum(q['v'] for q in rows)
+
+=== v-sorted: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = [G1]
+    return sorted(rows)[0]['v']
+
+=== v-with: spawn
+import contextlib
+G1 = {'v': predict(1)}
+def spawn():
+    with contextlib.nullcontext(G1) as w:
+        return w['v']
+
+=== v-lambda: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    f = lambda: G1
+    return f()['v']
+
+=== v-filter: spawn
+G1 = {'v': predict(1)}
+def spawn():
+    rows = list(filter(None, [G1]))
+    return rows[0]['v']
+
+=== v-ternary: spawn
+G1 = {'v': predict(1)}
+def spawn(a=1):
+    row = G1 if a else {'v': 0}
+    return row['v']
+
+=== ga-args: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    sql = paint
+def spawn():
+    rows = []
+    getattr(Gen(), 'sql')(rows)
+    return rows
+
+=== ga-self: spawn
+def paint(self):
+    self.rows.append(predict(1))
+class Gen:
+    sql = paint
+    def __init__(self):
+        self.rows = []
+def spawn():
+    g = Gen()
+    getattr(g, 'sql')()
+    return g.rows
+
+=== ga-returns: paint spawn
+def paint(self, n):
+    return self.rate + n
+class Gen:
+    sql = paint
+    def __init__(self):
+        self.rate = predict(1)
+def spawn():
+    return getattr(Gen(), 'sql')(1)
+
+=== held-args: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    sql = paint
+def spawn():
+    rows = []
+    f = Gen().sql
+    f(rows)
+    return rows
+
+=== held-self: spawn
+def paint(self):
+    self.rows.append(predict(1))
+class Gen:
+    sql = paint
+    def __init__(self):
+        self.rows = []
+def spawn():
+    g = Gen()
+    f = g.sql
+    f()
+    return g.rows
+
+=== held-passed: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    sql = paint
+def run(f, rows):
+    f(rows)
+def spawn():
+    rows = []
+    run(Gen().sql, rows)
+    return rows
+
+=== held-table: spawn
+def paint(self, rows):
+    rows.append(predict(1))
+class Gen:
+    sql = paint
+    def __init__(self):
+        self.table = {'a': self.sql}
+    def go(self, rows):
+        self.table['a'](rows)
+def spawn():
+    rows = []
+    Gen().go(rows)
+    return rows
+
+=== held-value: paint spawn
+def paint(self, n):
+    return self.rate + n
+class Gen:
+    sql = paint
+    def __init__(self):
+        self.rate = 1
+def spawn():
+    f = Gen().sql
+    return f(predict(1))
+
+=== A1: read spawn
+import functools
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+read = functools.partial(read)
+T = {'f0': read}
+def spawn():
+    fill()
+    return T['f0'](G1, {'v': 0})
+
+=== A2: read spawn
+import functools
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+read2 = functools.partial(read)
+T = {'f0': read2}
+def spawn():
+    fill()
+    return T['f0'](G1, {'v': 0})
+
+=== A3: read spawn
+import functools
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+read = functools.partial(read)
+def spawn():
+    fill()
+    return read(G1, {'v': 0})
+
+=== A4: read spawn
+import functools
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+T = {'f0': functools.partial(read)}
+def spawn():
+    fill()
+    return T['f0'](G1, {'v': 0})
+
+=== B1: read spawn
+import functools
+G1 = {'k': {'v': predict(1)}}
+def read(a):
+    return a['v']
+def spawn():
+    return functools.partial(read, G1['k'])()
+
+=== B3: read spawn
+import functools
+G1 = [{'v': predict(1)}]
+def read(a):
+    return a['v']
+def spawn():
+    return functools.partial(read, next(q for q in G1))()
+
+=== B4: read spawn
+import functools
+def read(a):
+    return a['v']
+def spawn():
+    G1 = [{'v': predict(1)}]
+    return functools.partial(read, next(q for q in G1))()
+
+=== B5: read spawn
+import functools
+def read(a):
+    return a['v']
+def spawn():
+    G1 = {'v': predict(1)}
+    return functools.partial(read, G1)()
+
+=== C1: read spawn
+import functools
+G3 = {'v': 0}
+def fill():
+    G3['v'] = predict(1)
+def read(a, b):
+    a.update(k=b)
+    return b['v']
+def spawn():
+    fill()
+    return functools.partial(read, {})(G3)
+
+=== C2: read spawn
+import functools
+G3 = {'v': 0}
+def fill(rows):
+    def go(p):
+        rows[0].update(v=predict(1))
+    go(rows)
+def read(a, b):
+    a.update(k=b)
+    return b['v']
+def spawn():
+    x = G3
+    y = x
+    functools.partial(fill, [y])()
+    return functools.partial(read, {})(x)
+
+=== D1: C0.m3 spawn
+G6 = {'v': predict(1)}
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    def m3(self):
+        return self.t1['v']
+    pm3 = property(m3)
+def spawn():
+    return C0(G6).pm3
+
+=== D2: C0.m3 spawn
+G6 = {'v': predict(1)}
+class C0:
+    def __init__(self, a):
+        self.t1 = None
+        self.t2 = a
+    @property
+    def m3(self):
+        self.t1 = self.t2
+        return self.t1['v']
+def spawn():
+    return C0(G6).m3
+
+=== D3: C0.m3 spawn
+import dataclasses
+G6 = {'v': predict(1)}
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    @property
+    def m3(self):
+        self.t1 = self.t2
+        return self.t1['v']
+def spawn():
+    return C0({}, next(map(lambda q: q, [G6]))).m3
+
+=== E1: C0.m8 spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    @property
+    def m8(self):
+        return self.t1['v']
+def spawn():
+    row = {}
+    g = C0(row)
+    row['v'] = predict(1)
+    return getattr(g, 'm8')
+
+=== E2: C0.m8 show spawn
+import typing
+class C0(typing.NamedTuple):
+    t1: object
+    @property
+    def m8(self):
+        return self.t1['v']
+G9 = {'v': 0}
+G10 = G9
+def show():
+    return getattr(C0(G9), 'm8')
+def spawn():
+    G10['v'] = predict(1)
+    return show()
+
+=== E3: C0.m8 spawn
+class C0:
+    def __init__(self, a):
+        self.t1 = a
+    @property
+    def m8(self):
+        return self.t1['v']
+def spawn():
+    row = {}
+    row['v'] = predict(1)
+    return getattr(C0(row), 'm8')
+
+=== A5: read spawn
+import functools
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+T = [functools.partial(read)]
+def spawn():
+    fill()
+    return T[0](G1, {'v': 0})
+
+=== A6: read spawn
+import functools
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+T = {'f0': functools.partial(read, G1)}
+def spawn():
+    fill()
+    return T['f0']({'v': 0})
+
+=== A7: read spawn
+import functools
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+def spawn():
+    fill()
+    T = {'f0': functools.partial(read)}
+    return T['f0'](G1, {'v': 0})
+
+=== L1: read spawn
+G1 = {'v': 0}
+def fill():
+    G1['v'] = predict(1)
+def read(a, b):
+    return a['v']
+T = {'f0': read}
+def spawn():
+    fill()
+    return T['f0'](G1, {'v': 0})
+
+=== L9: read spawn
+import functools
+def read(a, b):
+    return a['v']
+T = {'k': functools.partial(read)}
+def spawn():
+    row = {}
+    row['v'] = predict(1)
+    return T['k'](row, {'v': 0})
+
+=== L10: read spawn
+import functools
+def read(a, b):
+    return a
+T = {'k': functools.partial(read)}
+def spawn():
+    return T['k'](predict(1), {'v': 0})
+
+=== E4: C0.m8 show spawn
+import typing
+class C0(typing.NamedTuple):
+    t1: object
+    @property
+    def m8(self):
+        return self.t1['v']
+G9 = {'v': 0}
+def show():
+    return C0(G9).m8
+def spawn():
+    G9['v'] = predict(1)
+    return show()
+
+=== E5: C0.m8 show spawn
+import typing
+class C0(typing.NamedTuple):
+    t1: object
+    def m8(self):
+        return self.t1['v']
+G9 = {'v': 0}
+def show():
+    return C0(G9).m8()
+def spawn():
+    G9['v'] = predict(1)
+    return show()
+
+=== E6: C0.m8 show spawn
+class C0:
+    def __init__(self, t):
+        self.t1 = t
+    @property
+    def m8(self):
+        return self.t1['v']
+G9 = {'v': 0}
+def show():
+    return getattr(C0(G9), 'm8')
+def spawn():
+    G9['v'] = predict(1)
+    return show()
+
+=== E7: C0.m8 show spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    @property
+    def m8(self):
+        return self.t1['v']
+G9 = {'v': 0}
+def show():
+    return getattr(C0(G9), 'm8')
+def spawn():
+    G9['v'] = predict(1)
+    return show()
+
+=== E8: C0.m8 show spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    @property
+    def m8(self):
+        return self.t1['v']
+G9 = {'v': 0}
+def show():
+    c = C0(G9)
+    return c.m8
+def spawn():
+    G9['v'] = predict(1)
+    return show()
+
+=== F1: C0.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    @property
+    def m8(self):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return c.m8
+
+=== F2: C0.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    @property
+    def m8(self):
+        return self.t1
+G9 = 0
+def fill():
+    global G9
+    G9 = predict(1)
+def spawn():
+    fill()
+    c = C0(G9)
+    return c.m8
+
+=== F3: C0.m8 show spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    @property
+    def m8(self):
+        return self.t1
+G9 = {'v': 0}
+def show():
+    c = C0(G9['v'])
+    return c.m8
+def spawn():
+    G9['v'] = predict(1)
+    return show()
+
+=== F4: C0.m8 show spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    @property
+    def m8(self):
+        return self.t1['v']
+def show(g):
+    c = C0(g)
+    return c.m8
+def spawn():
+    g = {'v': 1}
+    g['v'] = predict(1)
+    return show(g)
+
+=== F5: Box.show C0.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    @property
+    def m8(self):
+        return self.t1['v']
+class Box:
+    def __init__(self):
+        self.row = {}
+    def fill(self):
+        self.row['v'] = predict(1)
+    def show(self):
+        c = C0(self.row)
+        return c.m8
+def spawn():
+    b = Box()
+    b.fill()
+    return b.show()
+
+=== len: C0.__len__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __len__(self):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return len(c)
+
+=== eq: C0.__eq__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __eq__(self, o):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return c == 3
+
+=== add: C0.__add__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __add__(self, o):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return c + 3
+
+=== iter: C0.__iter__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __iter__(self):
+        yield self.t1
+def spawn():
+    c = C0(predict(1))
+    return [q for q in c]
+
+=== get: C0.__getitem__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __getitem__(self, o):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return c[0]
+
+=== call: C0.__call__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __call__(self):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return c()
+
+=== enter: C0.__enter__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __enter__(self):
+        return self.t1
+    def __exit__(self, *a):
+        return None
+def spawn():
+    c = C0(predict(1))
+    with c as x:
+        return x
+
+=== radd: C0.__radd__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __radd__(self, o):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return 3 + c
+
+=== neg: C0.__neg__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __neg__(self):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return -c
+
+=== int: C0.__int__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __int__(self):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return int(c)
+
+=== prop: C0.m8 spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    @property
+    def m8(self):
+        return self.t1
+def spawn():
+    c = C0(predict(1))
+    return c.m8
+
+=== eqarg: C0.__eq__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __eq__(self, o):
+        return o.t1
+def spawn():
+    c = C0(predict(1))
+    return C0(1) == c
+
+=== addarg: C0.__add__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    def __add__(self, o):
+        return o
+def spawn():
+    c = C0(predict(1))
+    return C0(1) + predict(1)

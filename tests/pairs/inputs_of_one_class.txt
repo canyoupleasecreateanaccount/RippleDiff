@@ -1,0 +1,133 @@
+Two inputs of one class are told apart: swapped arguments are a change.
+=== base m.py
+import foreign
+
+
+class Foo:
+    def __init__(self, n):
+        if n < 0:
+            raise ValueError
+        self.n = n
+
+    def get(self):
+        return self.n
+
+
+class Key:
+    def __init__(self, k):
+        self.k = k
+
+    def __eq__(self, other):
+        return isinstance(other, Key) and self.k == other.k
+
+    def __hash__(self):
+        return hash(self.k)
+
+
+def g1(a: Foo, b: Foo):
+    return a.get()
+
+
+def g2(a: foreign.Foo, b: foreign.Foo):
+    return a.run()
+
+
+def g3(a: Foo, b: Foo):
+    return a.n
+
+
+def g4(a: Foo, b: Foo):
+    return [a.n.x]
+
+
+def g5(a: foreign.Foo, b: foreign.Foo):
+    return a
+
+
+def g6(a: Foo, b: Foo):
+    return a
+
+
+def g7(k: int):
+    return {Key(k): 1}[Key(k)]
+
+
+def g8(k: Key):
+    return {k: 1}
+
+
+def g9(k: Key):
+    d = {}
+    d[k] = 1
+    return k in d, list(d.values())
+=== head m.py
+import foreign
+
+
+class Foo:
+    def __init__(self, n):
+        if n < 0:
+            raise ValueError
+        self.n = n
+
+    def get(self):
+        return self.n
+
+
+class Key:
+    def __init__(self, k):
+        self.k = k
+
+    def __eq__(self, other):
+        return isinstance(other, Key) and self.k == other.k
+
+    def __hash__(self):
+        return hash(self.k)
+
+
+def g1(a: Foo, b: Foo):
+    return b.get()
+
+
+def g2(a: foreign.Foo, b: foreign.Foo):
+    return b.run()
+
+
+def g3(a: Foo, b: Foo):
+    return b.n
+
+
+def g4(a: Foo, b: Foo):
+    return [b.n.x]
+
+
+def g5(a: foreign.Foo, b: foreign.Foo):
+    return b
+
+
+def g6(a: Foo, b: Foo):
+    return b
+
+
+def g7(k: int):
+    return {Key(k): 2}[Key(k)]
+
+
+def g8(k: Key):
+    return {k: 2}
+
+
+def g9(k: Key):
+    d = {}
+    d[k] = 2
+    return k in d, list(d.values())
+=== expect
+m.g1: same output_changed
+m.g2: outside_changed
+m.g3: same output_changed
+m.g4: outside_changed
+m.g5: output_changed
+m.g6: output_changed
+m.g7: output_changed
+m.g8: output_changed
+m.g9: output_changed

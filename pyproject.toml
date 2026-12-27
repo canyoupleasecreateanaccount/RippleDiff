@@ -9,7 +9,7 @@ description = "Interactive behavioral diff for pull requests: change impact, val
 readme = "README.md"
 license = "Apache-2.0"
 authors = [{ name = "Yurii Abramenko" }]
-license-files = ["LICENSE", "NOTICE"]
+license-files = ["LICENSE", "NOTICE", "LICENSES/*"]
 requires-python = ">=3.9"
 keywords = [
   "code review",
@@ -26,7 +26,7 @@ keywords = [
   "github actions",
 ]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Environment :: Console",
   "Intended Audience :: Developers",
   "Operating System :: MacOS",

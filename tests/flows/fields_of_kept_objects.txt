@@ -1,0 +1,121 @@
+Values given to the generated constructor of a class, read as fields of an
+object that code outside the analyzed code may have kept.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== dataclass-method: C1.m8
+import dataclasses
+import lib
+@dataclasses.dataclass
+class C1:
+    t4: object
+    other: int = 0
+    def m8(self):
+        return self.t4
+    def m9(self):
+        return self.other
+def main():
+    lib.keep(C1(predict(1)))
+=== dataclass-field-by-name: C1.m9
+import dataclasses
+import lib
+@dataclasses.dataclass
+class C1:
+    t4: object
+    other: int = 0
+    def m8(self):
+        return self.t4
+    def m9(self):
+        return self.other
+def main():
+    lib.keep(C1(1, other=predict(1)))
+=== dataclass-container: C1.m8
+import dataclasses
+import lib
+@dataclasses.dataclass
+class C1:
+    t4: object
+    def m8(self):
+        return self.t4['v']
+def main():
+    lib.keep(C1({'v': predict(1)}))
+=== dataclass-container-written-later: C1.m8
+import dataclasses
+import lib
+@dataclasses.dataclass
+class C1:
+    t4: object
+    @property
+    def m8(self):
+        return self.t4['v']
+ROWS = {'v': 0}
+def fill():
+    ROWS['v'] = predict(1)
+def main():
+    lib.keep([C1(ROWS)])
+=== named-tuple-property: C1.m8
+import typing
+import lib
+class C1(typing.NamedTuple):
+    t4: object
+    @property
+    def m8(self):
+        return self.t4
+def main():
+    lib.keep(C1(predict(1)))
+=== model-given-to-handler: handle
+import pydantic
+import lib
+class Event(pydantic.BaseModel):
+    rate: int
+    name: str = ''
+def handle(event: Event):
+    return event.rate
+def name(event: Event):
+    return event.name
+def main():
+    lib.publish(Event(rate=predict(1)))
+=== field-of-a-base: Base.total
+import dataclasses
+import lib
+@dataclasses.dataclass
+class Base:
+    rate: int
+    def total(self):
+        return self.rate
+@dataclasses.dataclass
+class Child(Base):
+    name: str
+def main():
+    lib.keep(Child(predict(1), 'x'))
+=== other-object-made-there: make
+import dataclasses
+import lib
+@dataclasses.dataclass
+class C1:
+    t4: object
+def make():
+    return lib.keep(C1(predict(1)))
+def other():
+    x = C1(1)
+    return x.t4
+=== fields-by-unpacking: C1.m8
+import dataclasses
+import lib
+@dataclasses.dataclass
+class C1:
+    t4: object
+    def m8(self):
+        return self.t4
+def main():
+    lib.keep(C1(**{'t4': predict(1)}))
+=== whole-object: C1.as_dict
+import dataclasses
+import lib
+@dataclasses.dataclass
+class C1:
+    t4: object
+    def as_dict(self):
+        return dataclasses.asdict(self)
+def main():
+    lib.keep(C1(predict(1)))

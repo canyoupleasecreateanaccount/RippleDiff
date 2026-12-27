@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 CPY = r"""
-import asyncio, inspect, json, resource, signal, sys, warnings
+import asyncio, inspect, json, resource, signal, sys, types, warnings
 warnings.simplefilter("ignore")
 sys.setrecursionlimit(200)
 resource.setrlimit(resource.RLIMIT_AS, (1 << 30, 1 << 30))
@@ -27,7 +27,9 @@ def alarm(*_):
         raise Slow
 signal.signal(signal.SIGALRM, alarm)
 src = open(sys.argv[1]).read()
-ns = {}
+# The module `m` of the engine: names of classes and of modules are shown.
+sys.modules["m"] = types.ModuleType("m")
+ns = vars(sys.modules["m"])
 exec(compile(src, "m.py", "exec"), ns)
 out = []
 for entry, args in ns["CASES"]:
@@ -39,7 +41,14 @@ for entry, args in ns["CASES"]:
             r = ns[entry](*args)
             if inspect.iscoroutine(r):
                 r = asyncio.run(r)
-            text = repr(r)
+            # Python prints no int of over 4300 digits. That is an error of
+            # this `repr`, not of the function: such a result is skipped.
+            try:
+                text = repr(r)
+            except ValueError as e:
+                if "integer string conversion" not in str(e):
+                    raise
+                text = " at 0x"
             # Addresses (functions, generators) are not reproducible.
             res = ["VALUE", text] if len(text) <= 4000 and " at 0x" not in text else ["SKIP", ""]
         except Exception as e:

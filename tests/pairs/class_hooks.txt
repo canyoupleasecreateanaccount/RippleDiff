@@ -1,0 +1,252 @@
+Classes that decide `isinstance` themselves, their dictionaries, generic aliases, pytest fixtures with a `yield`.
+=== base m.py
+import types
+from abc import ABC
+from collections.abc import Sized
+
+import pytest
+
+
+def limit():
+    return 1
+
+
+class Closable(ABC):
+    needs = ("close",)
+
+    @classmethod
+    def __subclasshook__(cls, other):
+        if cls is not Closable:
+            return NotImplemented
+        return all(any(n in vars(k) for k in other.__mro__) for n in cls.needs)
+
+
+class Loud(Closable):
+    pass
+
+
+class File:
+    def close(self):
+        return limit()
+
+
+class Pipe(File):
+    pass
+
+
+class Text:
+    pass
+
+
+class Odd(ABC):
+    @classmethod
+    def __subclasshook__(cls, other):
+        return "yes"
+
+
+class Plain:
+    @classmethod
+    def __subclasshook__(cls, other):
+        return True
+
+
+def of_object(n: int):
+    x = Pipe() if n > 2 else Text()
+    if isinstance(x, Closable):
+        return x.close()
+    return -limit()
+
+
+def of_classes():
+    return [issubclass(c, Closable) for c in (File, Pipe, Text, int)], limit()
+
+
+def of_derived():
+    return isinstance(File(), Loud), issubclass(File, (int, Closable)), limit()
+
+
+def of_wrong_answer():
+    return isinstance(3, Odd), limit()
+
+
+def without_abc():
+    return isinstance(3, Plain), isinstance([], Sized), limit()
+
+
+def of_input(x):
+    return isinstance(x, Closable), limit()
+
+
+class Table:
+    __class_getitem__ = classmethod(types.GenericAlias)
+    __size__ = 5
+
+    def __init__(self, rows: int = 2):
+        self.rows = rows * limit()
+
+
+def alias_built():
+    return Table[int](3).rows, Table[int] == Table[int]
+
+
+def special_names():
+    return hasattr(Table, "__class_getitem__"), getattr(Table, "__size__"), hasattr(Table, "__none__"), limit()
+
+
+def builtin_names():
+    return "real" in int.__dict__, "nope" in int.__dict__, "keys" in dict.__dict__, limit()
+
+
+def names_in_line():
+    return ["close" in k.__dict__ for k in Pipe.__mro__], [k.__name__ for k in bool.__mro__], limit()
+
+
+@pytest.fixture()
+def rows():
+    n = limit()
+    yield [n] * 3
+
+
+@pytest.fixture(scope="module")
+def cleaned(request):
+    yield 5
+    request.addfinalizer(limit())
+
+
+@pytest.fixture
+def same_value(request):
+    yield 5
+    limit()
+=== head m.py
+import types
+from abc import ABC
+from collections.abc import Sized
+
+import pytest
+
+
+def limit():
+    return 2
+
+
+class Closable(ABC):
+    needs = ("close",)
+
+    @classmethod
+    def __subclasshook__(cls, other):
+        if cls is not Closable:
+            return NotImplemented
+        return all(any(n in vars(k) for k in other.__mro__) for n in cls.needs)
+
+
+class Loud(Closable):
+    pass
+
+
+class File:
+    def close(self):
+        return limit()
+
+
+class Pipe(File):
+    pass
+
+
+class Text:
+    pass
+
+
+class Odd(ABC):
+    @classmethod
+    def __subclasshook__(cls, other):
+        return "yes"
+
+
+class Plain:
+    @classmethod
+    def __subclasshook__(cls, other):
+        return True
+
+
+def of_object(n: int):
+    x = Pipe() if n > 2 else Text()
+    if isinstance(x, Closable):
+        return x.close()
+    return -limit()
+
+
+def of_classes():
+    return [issubclass(c, Closable) for c in (File, Pipe, Text, int)], limit()
+
+
+def of_derived():
+    return isinstance(File(), Loud), issubclass(File, (int, Closable)), limit()
+
+
+def of_wrong_answer():
+    return isinstance(3, Odd), limit()
+
+
+def without_abc():
+    return isinstance(3, Plain), isinstance([], Sized), limit()
+
+
+def of_input(x):
+    return isinstance(x, Closable), limit()
+
+
+class Table:
+    __class_getitem__ = classmethod(types.GenericAlias)
+    __size__ = 5
+
+    def __init__(self, rows: int = 2):
+        self.rows = rows * limit()
+
+
+def alias_built():
+    return Table[int](3).rows, Table[int] == Table[int]
+
+
+def special_names():
+    return hasattr(Table, "__class_getitem__"), getattr(Table, "__size__"), hasattr(Table, "__none__"), limit()
+
+
+def builtin_names():
+    return "real" in int.__dict__, "nope" in int.__dict__, "keys" in dict.__dict__, limit()
+
+
+def names_in_line():
+    return ["close" in k.__dict__ for k in Pipe.__mro__], [k.__name__ for k in bool.__mro__], limit()
+
+
+@pytest.fixture()
+def rows():
+    n = limit()
+    yield [n] * 3
+
+
+@pytest.fixture(scope="module")
+def cleaned(request):
+    yield 5
+    request.addfinalizer(limit())
+
+
+@pytest.fixture
+def same_value(request):
+    yield 5
+    limit()
+=== expect
+m.File.close: output_changed
+m.of_object: output_changed
+m.of_classes: output_changed
+m.of_derived: output_changed
+m.of_wrong_answer: same_error
+m.without_abc: output_changed
+m.of_input: output_changed
+m.alias_built: output_changed
+m.special_names: output_changed
+m.builtin_names: output_changed
+m.names_in_line: output_changed
+m.rows: output_changed
+m.cleaned: outside_changed
+m.same_value: same

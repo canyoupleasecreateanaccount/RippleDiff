@@ -8,12 +8,13 @@
 //! function hides what the change calls, and a changed file that could not
 //! be analyzed hides the change itself. Everything else is a note.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use crate::fast::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::{Expr, StmtFunctionDef};
 
 use crate::git;
-use crate::languages::python::{ParsedModule, PythonSnapshot};
+use crate::languages::python::{ParsedModule, PythonSnapshot, lost_track};
 use crate::model::{ChangedSymbol, Diagnostic, EdgeKind, Impact, NodeKind, UnresolvedCall};
 use crate::simulation::explore::is_test_or_example;
 
@@ -21,17 +22,6 @@ use crate::simulation::explore::is_test_or_example;
 pub(super) struct Coverage {
     pub reasons: Vec<String>,
     pub notes: Vec<String>,
-}
-
-/// The causes PyCG gives for a call it followed but could not narrow down
-/// (the value holds too many objects, a computed attribute name, or more
-/// possible targets than RippleDiff follows). Calls on values from outside
-/// the analyzed code or with no known value (a parameter a framework fills)
-/// are not among them.
-fn lost_track(cause: &str) -> bool {
-    cause.starts_with("saturated")
-        || cause.starts_with("computed name")
-        || cause.starts_with("PyCG gave")
 }
 
 /// Whether PyCG knows the called value and all of it comes from outside the
@@ -339,7 +329,7 @@ fn self_classes(snap: &PythonSnapshot, class: &str) -> Option<HashSet<String>> {
         r.class_decorators.is_empty() && (r.mro || !r.multiple_bases)
     };
     let r = records.get(class).filter(|r| plain(r))?;
-    let mut out: HashSet<String> = HashSet::from([class.to_owned()]);
+    let mut out: HashSet<String> = HashSet::from_iter([class.to_owned()]);
     out.extend(r.bases.iter().cloned());
     for (sub, sr) in records {
         if sr.bases.iter().any(|b| b == class) {
@@ -487,8 +477,91 @@ fn may_call(
     }
 }
 
+/// Whether an unresolved call may be one of `candidate` by what it passes
+/// and by the annotation of its receiver.
+pub(super) fn fits(snap: &PythonSnapshot, u: &UnresolvedCall, candidate: &str) -> bool {
+    let modules = snap.modules_by_path();
+    let Some(call) = shape(&modules, u) else {
+        return true;
+    };
+    let receiver = snap
+        .graph
+        .nodes
+        .iter()
+        .find(|n| n.id == u.caller)
+        .and_then(|n| receiver_class(snap, &n.symbol, &call));
+    may_call(snap, &call, receiver.as_ref(), None, candidate)
+}
+
+/// Which unresolved calls may be calls of functions of the analyzed code by
+/// the name they use: generic names (`get`, `run`) match many calls on values
+/// a framework fills.
+#[derive(Default)]
+pub(super) struct OpenCalls {
+    stored: std::cell::OnceCell<Option<HashSet<String>>>,
+    families: std::cell::RefCell<HashMap<String, Option<HashSet<String>>>>,
+}
+
+impl OpenCalls {
+    /// The call, one in `caller`, counts in the report if nothing else is
+    /// known about it.
+    pub(super) fn counts(
+        &self,
+        snap: &PythonSnapshot,
+        caller: &str,
+        u: &UnresolvedCall,
+        targets: &[&str],
+    ) -> bool {
+        !outside(&u.cause) && {
+            let modules = snap.modules_by_path();
+            let mut targets = targets.iter().copied();
+            self.may_call(snap, (Some(caller), u), &modules, &mut targets)
+        }
+    }
+
+    fn may_call(
+        &self,
+        snap: &PythonSnapshot,
+        (caller, u): (Option<&str>, &UnresolvedCall),
+        modules: &HashMap<&str, &ParsedModule>,
+        targets: &mut dyn Iterator<Item = &str>,
+    ) -> bool {
+        let Some(call) = shape(modules, u) else {
+            return true;
+        };
+        let receiver = caller.and_then(|caller| receiver_class(snap, caller, &call));
+        // A call through the first parameter of a method, or through a
+        // parameter annotated with a class of the analyzed code.
+        let class = caller
+            .filter(|c| snap.is_method(c))
+            .and_then(|caller| {
+                let (def, _, _) = snap.function(caller)?;
+                let p = &def.parameters;
+                let first = p.posonlyargs.iter().chain(&p.args).next()?;
+                let first = first.parameter.name.id.as_str();
+                (!is_static(def) && call.receiver.as_deref() == Some(first))
+                    .then(|| caller.rsplit_once('.').map(|(c, _)| c.to_owned()))
+                    .flatten()
+            })
+            .or_else(|| match &receiver {
+                Some(Receiver::Analyzed(c)) => Some(c.clone()),
+                _ => None,
+            });
+        let classes = class.and_then(|c| {
+            let mut families = self.families.borrow_mut();
+            let known = families.entry(c);
+            known.or_insert_with_key(|c| self_classes(snap, c)).clone()
+        });
+        let stored = self.stored.get_or_init(|| stored_attributes(snap));
+        let self_reach = classes.as_ref().zip(stored.as_ref());
+        targets
+            .filter(|c| !is_test_or_example(c))
+            .any(|c| may_call(snap, &call, receiver.as_ref(), self_reach, c))
+    }
+}
+
 /// Up to five names in backticks.
-fn listed(names: &BTreeSet<String>) -> String {
+pub(super) fn listed(names: &BTreeSet<String>) -> String {
     let mut text: Vec<String> = names.iter().take(5).map(|n| format!("`{n}`")).collect();
     if names.len() > 5 {
         text.push(format!("{} more", names.len() - 5));
@@ -516,11 +589,12 @@ impl Coverage {
         let mut notes = Vec::new();
 
         // Names a call to a changed function or class, or to one of their
-        // callers, would use. Module bodies are not called.
-        let mut names = BTreeSet::new();
-        // Name -> the symbols a call by that name may be.
-        let mut candidates: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut add = |symbol: &str, names: &mut BTreeSet<String>| {
+        // callers, would use, with the symbols a call by that name may be.
+        // By snapshot: a call the old version has can only be one of what
+        // changes or calls it there. Module bodies are not called.
+        type Candidates = BTreeMap<String, BTreeSet<String>>;
+        let mut candidates: [Candidates; 2] = Default::default();
+        let mut add = |symbol: &str, side: usize| {
             let mut found = BTreeSet::new();
             call_names(symbol, &mut found);
             for n in found {
@@ -533,18 +607,27 @@ impl Coverage {
                         .map_or(symbol, |(o, _)| o)
                         .to_owned()
                 };
-                candidates.entry(n.clone()).or_default().insert(target);
-                names.insert(n);
+                candidates[side].entry(n).or_default().insert(target);
             }
         };
         for c in changed.iter().filter(|c| c.kind != NodeKind::Module) {
-            add(&c.symbol, &mut names);
-        }
-        for i in impacts {
-            for c in &i.callers {
-                add(&c.symbol, &mut names);
+            for (side, id) in [&c.before_id, &c.after_id].into_iter().enumerate() {
+                if id.is_some() {
+                    add(&c.symbol, side);
+                }
             }
         }
+        for c in impacts.iter().flat_map(|i| &i.callers) {
+            let bare = c.symbol.split('#').next().unwrap_or(&c.symbol);
+            let sides = [("before", before.0), ("after", after.0)];
+            for (side, (name, snap)) in sides.into_iter().enumerate() {
+                let kind = snap.callables.get(bare).map(|c| c.kind);
+                if c.snapshots.contains(&name) && kind != Some(NodeKind::Module) {
+                    add(&c.symbol, side);
+                }
+            }
+        }
+        let names: BTreeSet<String> = candidates.iter().flat_map(|c| c.keys().cloned()).collect();
         let changed_ids: BTreeSet<&str> = changed
             .iter()
             .flat_map(|c| [c.before_id.as_deref(), c.after_id.as_deref()])
@@ -557,14 +640,16 @@ impl Coverage {
         let mut named: BTreeSet<String> = BTreeSet::new();
         let mut named_as: BTreeSet<String> = BTreeSet::new();
         let mut in_changed: BTreeSet<String> = BTreeSet::new();
+        let mut in_changed_tests: BTreeSet<String> = BTreeSet::new();
         let mut outside_in_changed: BTreeSet<String> = BTreeSet::new();
         let mut other: BTreeSet<String> = BTreeSet::new();
         let mut named_out_of_scope: BTreeSet<String> = BTreeSet::new();
-        let mut resolved: HashSet<&str> = HashSet::new();
-        for (snap, _) in [before, after] {
+        let mut from_outside: BTreeSet<String> = BTreeSet::new();
+        let mut outside_as: BTreeSet<String> = BTreeSet::new();
+        let mut resolved: HashSet<&str> = HashSet::default();
+        for ((snap, _), candidates) in [before, after].into_iter().zip(&candidates) {
             let modules = snap.modules_by_path();
-            let stored = std::cell::OnceCell::new();
-            let mut families: HashMap<String, Option<HashSet<String>>> = HashMap::new();
+            let open = OpenCalls::default();
             let symbol_of: HashMap<&str, &str> = snap
                 .callables
                 .iter()
@@ -572,11 +657,18 @@ impl Coverage {
                 .collect();
             for u in &snap.graph.unresolved_calls {
                 let id = site(&u.callsite.id);
+                // Where the called object comes from is known.
+                let traced = snap.traced_calls.get(&u.callsite.id);
+                if traced == Some(&false) {
+                    from_outside.insert(id);
+                    outside_as.extend(u.name.clone());
+                    continue;
+                }
                 let caller = symbol_of.get(u.caller.as_str()).copied();
                 let name = u
                     .name
                     .as_ref()
-                    .filter(|n| names.contains(*n) && !outside(&u.cause));
+                    .filter(|n| candidates.contains_key(*n) && !outside(&u.cause));
                 // A call in tests, examples, docs or benchmarks, or one that
                 // can only be a call of a function of them, reaches product
                 // code only as tests pass it there: outside the scope.
@@ -586,60 +678,29 @@ impl Coverage {
                             .get(n.as_str())
                             .is_none_or(|all| all.iter().all(|c| is_test_or_example(c)))
                 });
-                let name = name.filter(|_| !out_of_scope).filter(|n| {
-                    // Generic names (`get`, `run`) match many calls on
-                    // values a framework fills: keep those that fit.
-                    let Some(call) = shape(&modules, u) else {
-                        return true;
-                    };
-                    let receiver = caller.and_then(|caller| receiver_class(snap, caller, &call));
-                    // A call through the first parameter of a method, or
-                    // through a parameter annotated with a class of the
-                    // analyzed code.
-                    let class = caller
-                        .filter(|c| snap.is_method(c))
-                        .and_then(|caller| {
-                            let (def, _, _) = snap.function(caller)?;
-                            let first = def
-                                .parameters
-                                .posonlyargs
-                                .iter()
-                                .chain(&def.parameters.args)
-                                .next()?;
-                            (!is_static(def)
-                                && call.receiver.as_deref()
-                                    == Some(first.parameter.name.id.as_str()))
-                            .then(|| caller.rsplit_once('.').map(|(c, _)| c.to_owned()))
-                            .flatten()
-                        })
-                        .or_else(|| match &receiver {
-                            Some(Receiver::Analyzed(c)) => Some(c.clone()),
-                            _ => None,
+                let name = name
+                    .filter(|_| !out_of_scope && traced.is_none())
+                    .filter(|n| {
+                        let Some(all) = candidates.get(n.as_str()) else {
+                            return true;
+                        };
+                        // In a snapshot without the function nothing calls
+                        // it.
+                        let mut here = all.iter().map(String::as_str).filter(|c| {
+                            let bare = c.split('#').next().unwrap_or(c);
+                            snap.callables.contains_key(bare)
                         });
-                    let classes = class.and_then(|c| {
-                        families
-                            .entry(c.clone())
-                            .or_insert_with(|| self_classes(snap, &c))
-                            .clone()
+                        open.may_call(snap, (caller, u), &modules, &mut here)
                     });
-                    let stored = stored.get_or_init(|| stored_attributes(snap));
-                    let self_reach = classes.as_ref().zip(stored.as_ref());
-                    candidates.get(n.as_str()).is_none_or(|all| {
-                        all.iter().filter(|c| !is_test_or_example(c)).any(|c| {
-                            [before.0, after.0].iter().any(|s| {
-                                s.callables.contains_key(c.split('#').next().unwrap_or(c))
-                                    && may_call(s, &call, receiver.as_ref(), self_reach, c)
-                            })
-                        })
-                    })
-                });
                 if let Some(n) = name {
                     named_as.insert(n.clone());
                     named.insert(id);
                 } else if out_of_scope && !changed_ids.contains(u.caller.as_str()) {
                     named_out_of_scope.insert(id);
                 } else if changed_ids.contains(u.caller.as_str()) {
-                    if lost_track(&u.cause) {
+                    if lost_track(&u.cause) && caller.is_some_and(is_test_or_example) {
+                        in_changed_tests.insert(id);
+                    } else if lost_track(&u.cause) {
                         in_changed.insert(id);
                     } else {
                         outside_in_changed.insert(id);
@@ -661,7 +722,9 @@ impl Coverage {
         }
         for set in [
             &mut named_out_of_scope,
+            &mut from_outside,
             &mut in_changed,
+            &mut in_changed_tests,
             &mut outside_in_changed,
             &mut other,
         ] {
@@ -670,8 +733,10 @@ impl Coverage {
         named_out_of_scope
             .retain(|id| !in_changed.contains(id) && !outside_in_changed.contains(id));
         other.retain(|id| !named_out_of_scope.contains(id));
-        outside_in_changed.retain(|id| !in_changed.contains(id));
-        other.retain(|id| !in_changed.contains(id) && !outside_in_changed.contains(id));
+        outside_in_changed.retain(|id| !in_changed.contains(id) && !in_changed_tests.contains(id));
+        for set in [&in_changed, &in_changed_tests, &outside_in_changed] {
+            other.retain(|id| !set.contains(id));
+        }
         if !named.is_empty() {
             reasons.push(format!(
                 "{} call site(s) with unresolved targets use the name of a changed function or of one of its callers ({}): they may be callers the analysis does not know",
@@ -685,10 +750,23 @@ impl Coverage {
                 in_changed.len()
             ));
         }
+        if !from_outside.is_empty() {
+            notes.push(format!(
+                "{} call site(s) use the name of a changed function or of one of its callers ({}) on an object that comes from code outside the analyzed code; as far as the analysis sees, none of the analyzed code's functions by that name gets there",
+                from_outside.len(),
+                listed(&outside_as)
+            ));
+        }
         if !named_out_of_scope.is_empty() {
             notes.push(format!(
                 "{} call site(s) with unresolved targets use the name of a changed function or of one of its callers in tests, examples, docs or benchmarks, or can only call functions of them; these are outside the analysis scope",
                 named_out_of_scope.len()
+            ));
+        }
+        if !in_changed_tests.is_empty() {
+            notes.push(format!(
+                "{} call site(s) in changed tests, examples, docs or benchmarks have targets PyCG could not narrow down; these are outside the analysis scope",
+                in_changed_tests.len()
             ));
         }
         if !outside_in_changed.is_empty() {

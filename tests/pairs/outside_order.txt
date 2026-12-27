@@ -1,0 +1,161 @@
+Order of a value from outside against constants: the answers have to fit one value, and where the versions ask in different ways they are answers about the same value.
+=== base m.py
+import ext
+
+
+def o1(k: int):
+    code = ext.get(k)
+    return code >= 400
+
+
+def o2(k: int):
+    code = ext.get(k)
+    return "bad" if code >= 400 else "ok"
+
+
+def o3(k: int):
+    n = len(ext.get(k))
+    return "some" if n > 0 else "none"
+
+
+def o4(k: int):
+    n = len(ext.get(k))
+    return "some" if n else "none"
+
+
+def o5(k: int):
+    n = len(ext.get(k))
+    return "some" if n > 1 else "none"
+
+
+def o6(k: int):
+    code = ext.get(k)
+    return code > 399
+
+
+def o7(k: int):
+    code = ext.get(k)
+    return 200 <= code < 300
+
+
+def o8(k: int):
+    code = ext.get(k)
+    if code >= 400:
+        return "bad"
+    return "ok"
+
+
+def o9(k: int):
+    v = ext.version()
+    return v >= "2.0"
+
+
+def o10(k: int):
+    x = ext.get(k)
+    if x == 5:
+        return x > 3
+    if x is None:
+        return x > 3
+    if x > 9:
+        return x > 5
+    return x < 10, 1
+
+
+def o11(k: int):
+    x = ext.get(k)
+    if x <= 0:
+        return 0
+    if x < 0:
+        return 1
+    if not x:
+        return 2
+    if x == -1:
+        return 3
+    return 4
+=== head m.py
+import ext
+
+
+def o1(k: int):
+    code = ext.get(k)
+    return code > 400
+
+
+def o2(k: int):
+    code = ext.get(k)
+    return "ok" if code < 400 else "bad"
+
+
+def o3(k: int):
+    n = len(ext.get(k))
+    return "some" if n >= 1 else "none"
+
+
+def o4(k: int):
+    n = len(ext.get(k))
+    return "some" if n > 0 else "none"
+
+
+def o5(k: int):
+    n = len(ext.get(k))
+    return "some" if n > 0 else "none"
+
+
+def o6(k: int):
+    code = ext.get(k)
+    return code >= 400
+
+
+def o7(k: int):
+    code = ext.get(k)
+    return code == 200
+
+
+def o8(k: int):
+    code = ext.get(k)
+    if code > 500:
+        return "worse"
+    if code >= 400:
+        return "bad"
+    return "ok"
+
+
+def o9(k: int):
+    v = ext.version()
+    return v > "2.0"
+
+
+def o10(k: int):
+    x = ext.get(k)
+    if x == 5:
+        return x > 3
+    if x is None:
+        return x > 3
+    if x > 9:
+        return x > 5
+    return x < 10, 2
+
+
+def o11(k: int):
+    x = ext.get(k)
+    if x <= 0:
+        return 0
+    if x < 0:
+        return 1
+    if not x:
+        return 2
+    if x == -1:
+        return 33
+    return 4
+=== expect
+m.o1: same output_changed
+m.o2: same
+m.o3: same
+m.o4: same
+m.o5: same output_changed
+m.o6: same outside_changed
+m.o7: same output_changed
+m.o8: same output_changed branch_changed
+m.o9: same output_changed
+m.o10: same same_error output_changed
+m.o11: same

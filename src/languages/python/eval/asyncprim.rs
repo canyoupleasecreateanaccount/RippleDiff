@@ -28,6 +28,11 @@ fn raise(exc: &str, msg: &str) -> Abort {
 
 /// A new primitive, or `None` when the arguments are not modeled.
 pub(super) fn construct(class: &str, args: &[Val], kwargs: &[(String, Val)]) -> Option<Value> {
+    // `loop=` was removed in Python 3.10; before, it changed nothing here.
+    let kwargs = match kwargs {
+        [(k, _)] if k == "loop" => &[],
+        other => other,
+    };
     let state = match (class, args, kwargs) {
         ("asyncio.Lock", [], []) => 0,
         ("asyncio.Event", [], []) => 0,

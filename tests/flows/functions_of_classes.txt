@@ -1,0 +1,3608 @@
+Functions classes hold (`m5 = om5`, `C0.m5 = om5`) called by name, by a variable
+and by `getattr`; methods called without a call of them (loops, `with`, operators,
+`operator.*`, `methodcaller`). `predict(n)`, put before each case, changes;
+`=== NAME: ...` gives the functions whose return value must be reached.
+
+=== back-alias-dot: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = C0().m5(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-alias-var: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    f = C0().m5
+    y = f(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-alias-get: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = getattr(C0(), 'm5')(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-alias-lst: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = [f(G.t1) for f in [C0().m5]]
+def spawn():
+    return G.t1['v']
+
+=== back-alias-or: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = (C0().m5 or 1)(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-alias-arg: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = apply(C0().m5, G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-alias-map: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = list(map(C0().m5, [G.t1]))
+def spawn():
+    return G.t1['v']
+
+=== back-alias-part: spawn
+import functools
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = functools.partial(C0().m5, G.t1)()
+def spawn():
+    return G.t1['v']
+
+=== back-alias-dict: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = {'a': C0().m5}['a'](G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-set-dot: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = C0().m5(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-set-var: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    f = C0().m5
+    y = f(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-set-get: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = getattr(C0(), 'm5')(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-set-lst: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = [f(G.t1) for f in [C0().m5]]
+def spawn():
+    return G.t1['v']
+
+=== back-set-or: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = (C0().m5 or 1)(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-set-arg: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = apply(C0().m5, G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-set-map: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = list(map(C0().m5, [G.t1]))
+def spawn():
+    return G.t1['v']
+
+=== back-set-part: spawn
+import functools
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = functools.partial(C0().m5, G.t1)()
+def spawn():
+    return G.t1['v']
+
+=== back-set-dict: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = {'a': C0().m5}['a'](G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-def-dot: spawn
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = C0().m5(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-def-var: spawn
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    f = C0().m5
+    y = f(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-def-get: spawn
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = getattr(C0(), 'm5')(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-def-lst: spawn
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = [f(G.t1) for f in [C0().m5]]
+def spawn():
+    return G.t1['v']
+
+=== back-def-or: spawn
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = (C0().m5 or 1)(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-def-arg: spawn
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = apply(C0().m5, G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-def-map: spawn
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = list(map(C0().m5, [G.t1]))
+def spawn():
+    return G.t1['v']
+
+=== back-def-part: spawn
+import functools
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = functools.partial(C0().m5, G.t1)()
+def spawn():
+    return G.t1['v']
+
+=== back-def-dict: spawn
+class C0:
+    def m5(self, a4):
+        a4['v'] = predict(1)
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = {'a': C0().m5}['a'](G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-opt-dot: spawn
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = C0().m5(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-opt-var: spawn
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    f = C0().m5
+    y = f(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-opt-get: spawn
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = getattr(C0(), 'm5')(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-opt-lst: spawn
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = [f(G.t1) for f in [C0().m5]]
+def spawn():
+    return G.t1['v']
+
+=== back-opt-or: spawn
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = (C0().m5 or 1)(G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-opt-arg: spawn
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = apply(C0().m5, G.t1)
+def spawn():
+    return G.t1['v']
+
+=== back-opt-map: spawn
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = list(map(C0().m5, [G.t1]))
+def spawn():
+    return G.t1['v']
+
+=== back-opt-part: spawn
+import functools
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = functools.partial(C0().m5, G.t1)()
+def spawn():
+    return G.t1['v']
+
+=== back-opt-dict: spawn
+def om5(self, a4=None, b=1):
+    a4['v'] = predict(1)
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def main():
+    y = {'a': C0().m5}['a'](G.t1)
+def spawn():
+    return G.t1['v']
+
+=== fwd-alias-dot: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = C0().m5(predict(1))
+    return y
+
+=== fwd-alias-var: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    f = C0().m5
+    y = f(predict(1))
+    return y
+
+=== fwd-alias-get: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = getattr(C0(), 'm5')(predict(1))
+    return y
+
+=== fwd-alias-lst: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = [f(predict(1)) for f in [C0().m5]]
+    return y
+
+=== fwd-alias-or: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = (C0().m5 or 1)(predict(1))
+    return y
+
+=== fwd-alias-arg: apply om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = apply(C0().m5, predict(1))
+    return y
+
+=== fwd-alias-map: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = list(map(C0().m5, [predict(1)]))
+    return y
+
+=== fwd-alias-part: om5 spawn
+import functools
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = functools.partial(C0().m5, predict(1))()
+    return y
+
+=== fwd-alias-dict: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = {'a': C0().m5}['a'](predict(1))
+    return y
+
+=== fwd-set-dot: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = C0().m5(predict(1))
+    return y
+
+=== fwd-set-var: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    f = C0().m5
+    y = f(predict(1))
+    return y
+
+=== fwd-set-get: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = getattr(C0(), 'm5')(predict(1))
+    return y
+
+=== fwd-set-lst: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = [f(predict(1)) for f in [C0().m5]]
+    return y
+
+=== fwd-set-or: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = (C0().m5 or 1)(predict(1))
+    return y
+
+=== fwd-set-arg: apply om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = apply(C0().m5, predict(1))
+    return y
+
+=== fwd-set-map: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = list(map(C0().m5, [predict(1)]))
+    return y
+
+=== fwd-set-part: om5 spawn
+import functools
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = functools.partial(C0().m5, predict(1))()
+    return y
+
+=== fwd-set-dict: om5 spawn
+def om5(self, a4):
+    return a4
+class C0:
+    pass
+C0.m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = {'a': C0().m5}['a'](predict(1))
+    return y
+
+=== fwd-def-dot: C0.m5 spawn
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = C0().m5(predict(1))
+    return y
+
+=== fwd-def-var: C0.m5 spawn
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    f = C0().m5
+    y = f(predict(1))
+    return y
+
+=== fwd-def-get: C0.m5 spawn
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = getattr(C0(), 'm5')(predict(1))
+    return y
+
+=== fwd-def-lst: C0.m5 spawn
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = [f(predict(1)) for f in [C0().m5]]
+    return y
+
+=== fwd-def-or: C0.m5 spawn
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = (C0().m5 or 1)(predict(1))
+    return y
+
+=== fwd-def-arg: C0.m5 apply spawn
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = apply(C0().m5, predict(1))
+    return y
+
+=== fwd-def-map: C0.m5 spawn
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = list(map(C0().m5, [predict(1)]))
+    return y
+
+=== fwd-def-part: C0.m5 spawn
+import functools
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = functools.partial(C0().m5, predict(1))()
+    return y
+
+=== fwd-def-dict: C0.m5 spawn
+class C0:
+    def m5(self, a4):
+        return a4
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = {'a': C0().m5}['a'](predict(1))
+    return y
+
+=== fwd-opt-dot: om5 spawn
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = C0().m5(predict(1))
+    return y
+
+=== fwd-opt-var: om5 spawn
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    f = C0().m5
+    y = f(predict(1))
+    return y
+
+=== fwd-opt-get: om5 spawn
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = getattr(C0(), 'm5')(predict(1))
+    return y
+
+=== fwd-opt-lst: om5 spawn
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = [f(predict(1)) for f in [C0().m5]]
+    return y
+
+=== fwd-opt-or: om5 spawn
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = (C0().m5 or 1)(predict(1))
+    return y
+
+=== fwd-opt-arg: apply om5 spawn
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = apply(C0().m5, predict(1))
+    return y
+
+=== fwd-opt-map: om5 spawn
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = list(map(C0().m5, [predict(1)]))
+    return y
+
+=== fwd-opt-part: om5 spawn
+import functools
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = functools.partial(C0().m5, predict(1))()
+    return y
+
+=== fwd-opt-dict: om5 spawn
+def om5(self, a4=None, b=1):
+    return a4
+class C0:
+    m5 = om5
+class D0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = D0({'v': 0})
+def apply(f, x):
+    return f(x)
+def spawn():
+    y = {'a': C0().m5}['a'](predict(1))
+    return y
+
+=== def-dot: spawn
+class C0:
+    def m5(self, a):
+        a['v'] = predict(1)
+G = {'v': 0}
+def main(name='m5'):
+    C0().m5(G)
+def spawn():
+    return G['v']
+
+=== def-lit: spawn
+class C0:
+    def m5(self, a):
+        a['v'] = predict(1)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm5')(G)
+def spawn():
+    return G['v']
+
+=== def-comp: spawn
+class C0:
+    def m5(self, a):
+        a['v'] = predict(1)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm' + str(5))(G)
+def spawn():
+    return G['v']
+
+=== def-param: spawn
+class C0:
+    def m5(self, a):
+        a['v'] = predict(1)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), name)(G)
+def spawn():
+    return G['v']
+
+=== def-var: spawn
+class C0:
+    def m5(self, a):
+        a['v'] = predict(1)
+G = {'v': 0}
+def main(name='m5'):
+    f = getattr(C0(), 'm5')
+    f(G)
+def spawn():
+    return G['v']
+
+=== def-local: spawn
+class C0:
+    def m5(self, a):
+        a['v'] = predict(1)
+G = {'v': 0}
+def main(name='m5'):
+    o = C0()
+    getattr(o, 'm5')(G)
+def spawn():
+    return G['v']
+
+=== def-cls: spawn
+class C0:
+    def m5(self, a):
+        a['v'] = predict(1)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0, 'm5')(C0(), G)
+def spawn():
+    return G['v']
+
+=== def-mc: spawn
+import operator
+class C0:
+    def m5(self, a):
+        a['v'] = predict(1)
+G = {'v': 0}
+def main(name='m5'):
+    operator.methodcaller('m5', G)(C0())
+def spawn():
+    return G['v']
+
+=== alias-dot: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    C0().m5(G)
+def spawn():
+    return G['v']
+
+=== alias-lit: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm5')(G)
+def spawn():
+    return G['v']
+
+=== alias-comp: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm' + str(5))(G)
+def spawn():
+    return G['v']
+
+=== alias-param: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), name)(G)
+def spawn():
+    return G['v']
+
+=== alias-var: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    f = getattr(C0(), 'm5')
+    f(G)
+def spawn():
+    return G['v']
+
+=== alias-local: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    o = C0()
+    getattr(o, 'm5')(G)
+def spawn():
+    return G['v']
+
+=== alias-cls: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0, 'm5')(C0(), G)
+def spawn():
+    return G['v']
+
+=== alias-mc: spawn
+import operator
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    operator.methodcaller('m5', G)(C0())
+def spawn():
+    return G['v']
+
+=== set-dot: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    C0().m5(G)
+def spawn():
+    return G['v']
+
+=== set-lit: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm5')(G)
+def spawn():
+    return G['v']
+
+=== set-comp: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm' + str(5))(G)
+def spawn():
+    return G['v']
+
+=== set-param: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), name)(G)
+def spawn():
+    return G['v']
+
+=== set-var: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    f = getattr(C0(), 'm5')
+    f(G)
+def spawn():
+    return G['v']
+
+=== set-local: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    o = C0()
+    getattr(o, 'm5')(G)
+def spawn():
+    return G['v']
+
+=== set-cls: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0, 'm5')(C0(), G)
+def spawn():
+    return G['v']
+
+=== set-mc: spawn
+import operator
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+C0.m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    operator.methodcaller('m5', G)(C0())
+def spawn():
+    return G['v']
+
+=== seta-dot: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+setattr(C0, 'm5', om5)
+G = {'v': 0}
+def main(name='m5'):
+    C0().m5(G)
+def spawn():
+    return G['v']
+
+=== seta-lit: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+setattr(C0, 'm5', om5)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm5')(G)
+def spawn():
+    return G['v']
+
+=== seta-comp: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+setattr(C0, 'm5', om5)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm' + str(5))(G)
+def spawn():
+    return G['v']
+
+=== seta-param: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+setattr(C0, 'm5', om5)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), name)(G)
+def spawn():
+    return G['v']
+
+=== seta-var: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+setattr(C0, 'm5', om5)
+G = {'v': 0}
+def main(name='m5'):
+    f = getattr(C0(), 'm5')
+    f(G)
+def spawn():
+    return G['v']
+
+=== seta-local: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+setattr(C0, 'm5', om5)
+G = {'v': 0}
+def main(name='m5'):
+    o = C0()
+    getattr(o, 'm5')(G)
+def spawn():
+    return G['v']
+
+=== seta-cls: spawn
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+setattr(C0, 'm5', om5)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0, 'm5')(C0(), G)
+def spawn():
+    return G['v']
+
+=== seta-mc: spawn
+import operator
+def om5(self, a):
+    a['v'] = predict(1)
+class C0:
+    pass
+setattr(C0, 'm5', om5)
+G = {'v': 0}
+def main(name='m5'):
+    operator.methodcaller('m5', G)(C0())
+def spawn():
+    return G['v']
+
+=== inner-dot: spawn
+class C0:
+    def om5(self, a):
+        a['v'] = predict(1)
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    C0().m5(G)
+def spawn():
+    return G['v']
+
+=== inner-lit: spawn
+class C0:
+    def om5(self, a):
+        a['v'] = predict(1)
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm5')(G)
+def spawn():
+    return G['v']
+
+=== inner-comp: spawn
+class C0:
+    def om5(self, a):
+        a['v'] = predict(1)
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm' + str(5))(G)
+def spawn():
+    return G['v']
+
+=== inner-param: spawn
+class C0:
+    def om5(self, a):
+        a['v'] = predict(1)
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), name)(G)
+def spawn():
+    return G['v']
+
+=== inner-var: spawn
+class C0:
+    def om5(self, a):
+        a['v'] = predict(1)
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    f = getattr(C0(), 'm5')
+    f(G)
+def spawn():
+    return G['v']
+
+=== inner-local: spawn
+class C0:
+    def om5(self, a):
+        a['v'] = predict(1)
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    o = C0()
+    getattr(o, 'm5')(G)
+def spawn():
+    return G['v']
+
+=== inner-cls: spawn
+class C0:
+    def om5(self, a):
+        a['v'] = predict(1)
+    m5 = om5
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0, 'm5')(C0(), G)
+def spawn():
+    return G['v']
+
+=== wrap-dot: spawn
+import functools
+def om5(self, a, b=1):
+    a['v'] = predict(1)
+class C0:
+    m5 = functools.partialmethod(om5, b=2)
+G = {'v': 0}
+def main(name='m5'):
+    C0().m5(G)
+def spawn():
+    return G['v']
+
+=== wrap-lit: spawn
+import functools
+def om5(self, a, b=1):
+    a['v'] = predict(1)
+class C0:
+    m5 = functools.partialmethod(om5, b=2)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm5')(G)
+def spawn():
+    return G['v']
+
+=== wrap-comp: spawn
+import functools
+def om5(self, a, b=1):
+    a['v'] = predict(1)
+class C0:
+    m5 = functools.partialmethod(om5, b=2)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm' + str(5))(G)
+def spawn():
+    return G['v']
+
+=== wrap-param: spawn
+import functools
+def om5(self, a, b=1):
+    a['v'] = predict(1)
+class C0:
+    m5 = functools.partialmethod(om5, b=2)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), name)(G)
+def spawn():
+    return G['v']
+
+=== wrap-var: spawn
+import functools
+def om5(self, a, b=1):
+    a['v'] = predict(1)
+class C0:
+    m5 = functools.partialmethod(om5, b=2)
+G = {'v': 0}
+def main(name='m5'):
+    f = getattr(C0(), 'm5')
+    f(G)
+def spawn():
+    return G['v']
+
+=== wrap-local: spawn
+import functools
+def om5(self, a, b=1):
+    a['v'] = predict(1)
+class C0:
+    m5 = functools.partialmethod(om5, b=2)
+G = {'v': 0}
+def main(name='m5'):
+    o = C0()
+    getattr(o, 'm5')(G)
+def spawn():
+    return G['v']
+
+=== wrap-cls: spawn
+import functools
+def om5(self, a, b=1):
+    a['v'] = predict(1)
+class C0:
+    m5 = functools.partialmethod(om5, b=2)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0, 'm5')(C0(), G)
+def spawn():
+    return G['v']
+
+=== wrap-mc: spawn
+import operator
+import functools
+def om5(self, a, b=1):
+    a['v'] = predict(1)
+class C0:
+    m5 = functools.partialmethod(om5, b=2)
+G = {'v': 0}
+def main(name='m5'):
+    operator.methodcaller('m5', G)(C0())
+def spawn():
+    return G['v']
+
+=== static-dot: spawn
+def om5(a):
+    a['v'] = predict(1)
+class C0:
+    m5 = staticmethod(om5)
+G = {'v': 0}
+def main(name='m5'):
+    C0().m5(G)
+def spawn():
+    return G['v']
+
+=== static-lit: spawn
+def om5(a):
+    a['v'] = predict(1)
+class C0:
+    m5 = staticmethod(om5)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm5')(G)
+def spawn():
+    return G['v']
+
+=== static-comp: spawn
+def om5(a):
+    a['v'] = predict(1)
+class C0:
+    m5 = staticmethod(om5)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), 'm' + str(5))(G)
+def spawn():
+    return G['v']
+
+=== static-param: spawn
+def om5(a):
+    a['v'] = predict(1)
+class C0:
+    m5 = staticmethod(om5)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0(), name)(G)
+def spawn():
+    return G['v']
+
+=== static-var: spawn
+def om5(a):
+    a['v'] = predict(1)
+class C0:
+    m5 = staticmethod(om5)
+G = {'v': 0}
+def main(name='m5'):
+    f = getattr(C0(), 'm5')
+    f(G)
+def spawn():
+    return G['v']
+
+=== static-local: spawn
+def om5(a):
+    a['v'] = predict(1)
+class C0:
+    m5 = staticmethod(om5)
+G = {'v': 0}
+def main(name='m5'):
+    o = C0()
+    getattr(o, 'm5')(G)
+def spawn():
+    return G['v']
+
+=== static-cls: spawn
+def om5(a):
+    a['v'] = predict(1)
+class C0:
+    m5 = staticmethod(om5)
+G = {'v': 0}
+def main(name='m5'):
+    getattr(C0, 'm5')(G)
+def spawn():
+    return G['v']
+
+=== static-mc: spawn
+import operator
+def om5(a):
+    a['v'] = predict(1)
+class C0:
+    m5 = staticmethod(om5)
+G = {'v': 0}
+def main(name='m5'):
+    operator.methodcaller('m5', G)(C0())
+def spawn():
+    return G['v']
+
+=== for-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    for q in C0(1, G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== for-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    for q in C0(1, G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== for-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    for q in o:
+        pass
+def spawn():
+    return G11['v']
+
+=== for-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    for q in make(G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== comp-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = [q for q in C0(1, G11)]
+def spawn():
+    return G11['v']
+
+=== comp-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = [q for q in C0(1, G11)]
+def spawn():
+    return G11['v']
+
+=== comp-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = [q for q in o]
+def spawn():
+    return G11['v']
+
+=== comp-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = [q for q in make(G11)]
+def spawn():
+    return G11['v']
+
+=== list-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = list(C0(1, G11))
+def spawn():
+    return G11['v']
+
+=== list-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = list(C0(1, G11))
+def spawn():
+    return G11['v']
+
+=== list-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = list(o)
+def spawn():
+    return G11['v']
+
+=== list-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = list(make(G11))
+def spawn():
+    return G11['v']
+
+=== unpack-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    a, = C0(1, G11)
+def spawn():
+    return G11['v']
+
+=== unpack-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    a, = C0(1, G11)
+def spawn():
+    return G11['v']
+
+=== unpack-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    a, = o
+def spawn():
+    return G11['v']
+
+=== unpack-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    a, = make(G11)
+def spawn():
+    return G11['v']
+
+=== star-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = [*C0(1, G11)]
+def spawn():
+    return G11['v']
+
+=== star-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = [*C0(1, G11)]
+def spawn():
+    return G11['v']
+
+=== star-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = [*o]
+def spawn():
+    return G11['v']
+
+=== star-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = [*make(G11)]
+def spawn():
+    return G11['v']
+
+=== enum-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    for i, q in enumerate(C0(1, G11)):
+        pass
+def spawn():
+    return G11['v']
+
+=== enum-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    for i, q in enumerate(C0(1, G11)):
+        pass
+def spawn():
+    return G11['v']
+
+=== enum-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    for i, q in enumerate(o):
+        pass
+def spawn():
+    return G11['v']
+
+=== enum-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    for i, q in enumerate(make(G11)):
+        pass
+def spawn():
+    return G11['v']
+
+=== with-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __enter__(self):
+        self.t2['v'] = predict(1)
+        return self
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    with C0(1, G11) as w:
+        pass
+def spawn():
+    return G11['v']
+
+=== with-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __enter__(self):
+        self.t2['v'] = predict(1)
+        return self
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    with C0(1, G11) as w:
+        pass
+def spawn():
+    return G11['v']
+
+=== with-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __enter__(self):
+        self.t2['v'] = predict(1)
+        return self
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    with o as w:
+        pass
+def spawn():
+    return G11['v']
+
+=== with-dc-made: C0.__enter__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __enter__(self):
+        self.t2['v'] = predict(1)
+        return self
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    with make(G11) as w:
+        pass
+def spawn():
+    return G11['v']
+
+=== withno-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __enter__(self):
+        self.t2['v'] = predict(1)
+        return self
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    with C0(1, G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== withno-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __enter__(self):
+        self.t2['v'] = predict(1)
+        return self
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    with C0(1, G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== withno-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __enter__(self):
+        self.t2['v'] = predict(1)
+        return self
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    with o:
+        pass
+def spawn():
+    return G11['v']
+
+=== withno-dc-made: C0.__enter__ spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __enter__(self):
+        self.t2['v'] = predict(1)
+        return self
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    with make(G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== sub-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __getitem__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = C0(1, G11)[0]
+def spawn():
+    return G11['v']
+
+=== sub-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __getitem__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = C0(1, G11)[0]
+def spawn():
+    return G11['v']
+
+=== sub-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __getitem__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = o[0]
+def spawn():
+    return G11['v']
+
+=== sub-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __getitem__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = make(G11)[0]
+def spawn():
+    return G11['v']
+
+=== call-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __call__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = C0(1, G11)(0)
+def spawn():
+    return G11['v']
+
+=== call-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __call__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = C0(1, G11)(0)
+def spawn():
+    return G11['v']
+
+=== call-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __call__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = o(0)
+def spawn():
+    return G11['v']
+
+=== call-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __call__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = make(G11)(0)
+def spawn():
+    return G11['v']
+
+=== len-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __len__(self):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = len(C0(1, G11))
+def spawn():
+    return G11['v']
+
+=== len-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __len__(self):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = len(C0(1, G11))
+def spawn():
+    return G11['v']
+
+=== len-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __len__(self):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = len(o)
+def spawn():
+    return G11['v']
+
+=== len-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __len__(self):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = len(make(G11))
+def spawn():
+    return G11['v']
+
+=== add-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __add__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = C0(1, G11) + 1
+def spawn():
+    return G11['v']
+
+=== add-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __add__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = C0(1, G11) + 1
+def spawn():
+    return G11['v']
+
+=== add-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __add__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = o + 1
+def spawn():
+    return G11['v']
+
+=== add-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __add__(self, i):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = make(G11) + 1
+def spawn():
+    return G11['v']
+
+=== str-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __str__(self):
+        self.t2['v'] = predict(1)
+        return ''
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = str(C0(1, G11))
+def spawn():
+    return G11['v']
+
+=== str-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __str__(self):
+        self.t2['v'] = predict(1)
+        return ''
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = str(C0(1, G11))
+def spawn():
+    return G11['v']
+
+=== str-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __str__(self):
+        self.t2['v'] = predict(1)
+        return ''
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = str(o)
+def spawn():
+    return G11['v']
+
+=== str-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __str__(self):
+        self.t2['v'] = predict(1)
+        return ''
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = str(make(G11))
+def spawn():
+    return G11['v']
+
+=== fstr-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __str__(self):
+        self.t2['v'] = predict(1)
+        return ''
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = f'{C0(1, G11)}'
+def spawn():
+    return G11['v']
+
+=== fstr-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __str__(self):
+        self.t2['v'] = predict(1)
+        return ''
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = f'{C0(1, G11)}'
+def spawn():
+    return G11['v']
+
+=== fstr-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __str__(self):
+        self.t2['v'] = predict(1)
+        return ''
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = f'{o}'
+def spawn():
+    return G11['v']
+
+=== fstr-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __str__(self):
+        self.t2['v'] = predict(1)
+        return ''
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = f'{make(G11)}'
+def spawn():
+    return G11['v']
+
+=== if-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __bool__(self):
+        self.t2['v'] = predict(1)
+        return True
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    if C0(1, G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== if-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __bool__(self):
+        self.t2['v'] = predict(1)
+        return True
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    if C0(1, G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== if-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __bool__(self):
+        self.t2['v'] = predict(1)
+        return True
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    if o:
+        pass
+def spawn():
+    return G11['v']
+
+=== if-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __bool__(self):
+        self.t2['v'] = predict(1)
+        return True
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    if make(G11):
+        pass
+def spawn():
+    return G11['v']
+
+=== in-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def __contains__(self, i):
+        self.t2['v'] = predict(1)
+        return True
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = 1 in C0(1, G11)
+def spawn():
+    return G11['v']
+
+=== in-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __contains__(self, i):
+        self.t2['v'] = predict(1)
+        return True
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = 1 in C0(1, G11)
+def spawn():
+    return G11['v']
+
+=== in-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __contains__(self, i):
+        self.t2['v'] = predict(1)
+        return True
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = 1 in o
+def spawn():
+    return G11['v']
+
+=== in-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __contains__(self, i):
+        self.t2['v'] = predict(1)
+        return True
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = 1 in make(G11)
+def spawn():
+    return G11['v']
+
+=== run-init-new: spawn
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+        self.t2 = t2
+    def run(self):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = C0(1, G11).run()
+def spawn():
+    return G11['v']
+
+=== run-dc-new: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def run(self):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = C0(1, G11).run()
+def spawn():
+    return G11['v']
+
+=== run-dc-var: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def run(self):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    o = C0(1, G11)
+    y = o.run()
+def spawn():
+    return G11['v']
+
+=== run-dc-made: spawn
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def run(self):
+        self.t2['v'] = predict(1)
+        return 1
+G11 = {'v': 0}
+def make(x):
+    return C0(1, x)
+def f12():
+    y = make(G11).run()
+def spawn():
+    return G11['v']
+
+=== mod-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __mod__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.mod(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== mod-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __mod__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.mod(O, G9)
+def spawn():
+    return G9['v']
+
+=== add-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __add__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.add(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== add-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __add__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.add(O, G9)
+def spawn():
+    return G9['v']
+
+=== eq-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __eq__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.eq(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== eq-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __eq__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.eq(O, G9)
+def spawn():
+    return G9['v']
+
+=== matmul-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __matmul__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.matmul(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== matmul-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __matmul__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.matmul(O, G9)
+def spawn():
+    return G9['v']
+
+=== lt-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __lt__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.lt(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== lt-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __lt__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.lt(O, G9)
+def spawn():
+    return G9['v']
+
+=== iadd-new-item: make spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __iadd__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.iadd(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== iadd-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __iadd__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.iadd(O, G9)
+def spawn():
+    return G9['v']
+
+=== contains-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __contains__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.contains(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== contains-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __contains__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.contains(O, G9)
+def spawn():
+    return G9['v']
+
+=== getitem-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __getitem__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.getitem(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== getitem-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __getitem__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.getitem(O, G9)
+def spawn():
+    return G9['v']
+
+=== concat-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __add__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.concat(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== concat-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __add__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.concat(O, G9)
+def spawn():
+    return G9['v']
+
+=== pow-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __pow__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.pow(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== pow-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __pow__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.pow(O, G9)
+def spawn():
+    return G9['v']
+
+=== floordiv-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __floordiv__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.floordiv(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== floordiv-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __floordiv__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.floordiv(O, G9)
+def spawn():
+    return G9['v']
+
+=== truediv-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __truediv__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.truediv(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== truediv-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __truediv__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.truediv(O, G9)
+def spawn():
+    return G9['v']
+
+=== sub-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __sub__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.sub(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== sub-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __sub__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.sub(O, G9)
+def spawn():
+    return G9['v']
+
+=== and_-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __and__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.and_(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== and_-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __and__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.and_(O, G9)
+def spawn():
+    return G9['v']
+
+=== or_-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __or__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.or_(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== or_-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __or__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.or_(O, G9)
+def spawn():
+    return G9['v']
+
+=== lshift-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __lshift__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.lshift(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== lshift-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __lshift__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.lshift(O, G9)
+def spawn():
+    return G9['v']
+
+=== call-new-item: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __call__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.call(C0(1), G8[0]['k'])
+def spawn():
+    return G9['v']
+
+=== call-var-name: spawn
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def __call__(self, a4):
+        a4.update(v=predict(1))
+G9 = {'v': 0}
+G8 = [{'k': G9}]
+O = C0(1)
+def make():
+    return C0(1)
+def start():
+    operator.call(O, G9)
+def spawn():
+    return G9['v']
+
+=== g2: spawn
+def om5(self, a3, a4):
+    a4['v'] = predict(1)
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    m5 = om5
+G = C0({'v': 0})
+def spawn():
+    return G.t1['v']
+def main():
+    getattr(C0(1), 'm5')(1, G.t1)
+
+=== g4: spawn
+def om5(self, a3, a4):
+    a4['v'] = predict(1)
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    m5 = om5
+G = C0({'v': 0})
+def spawn():
+    return G.t1['v']
+def main():
+    getattr(C0(1), 'm5')(1, a4=G.t1)
+
+=== g8: spawn
+def om5(self, a4):
+    a4['v'] = predict(1)
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    m5 = om5
+G = {'v': 0}
+def spawn():
+    return G['v']
+def main():
+    getattr(C0(1), 'm5')(G)
+
+=== it6: spawn
+import copy
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield C0(self.t1, self.t2)
+G11 = {'v': 0}
+def f12():
+    x14 = [G11]
+    y = C0(1, copy.copy(x14)[0])
+    y.__iter__().__next__()
+def spawn():
+    return G11['v']
+
+=== it9: spawn spawn.g23
+import copy
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+    t2: object
+    def __iter__(self):
+        self.t2['v'] = predict(1)
+        yield C0(self.t1, self.t2)
+G11 = {'v': 0}
+def f12():
+    x14 = [G11]
+    y15 = ([q for q in C0(t1=G11, t2=copy.copy(x14)[0])][0])
+def spawn(a=1):
+    def g23(p):
+        y = f12()
+        return G11['v']
+    return g23(a)

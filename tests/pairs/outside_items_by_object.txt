@@ -1,0 +1,153 @@
+Items of outside values looked up with a function or an object of the analyzed code, operators
+on attributes nothing tells the type of, and results a library builds in many steps.
+=== base m.py
+import fsts
+from kernels import kernel, table
+
+
+class Key:
+    def __init__(self, n):
+        self.n = n
+
+
+def launch(x):
+    grid = lambda meta: (x,)
+    kernel[grid](x, warps=32)
+    return limit()
+
+
+def launch_other(x):
+    grid = lambda meta: (x + limit(),)
+    kernel[grid](x, warps=32)
+
+
+def look(x):
+    v = table[Key(x)]
+    return v.total, limit()
+
+
+def look_other(x):
+    return table[Key(limit())].total
+
+
+class Graph:
+    def __init__(self, name: str):
+        self.name = name
+        self.fst = None
+
+    def build(self, rules):
+        self.fst = fsts.compile(rules)
+
+
+def join(a: Graph, b: Graph):
+    return (fsts.acc("x") @ a.fst) + b.fst, limit()
+
+
+def chain(n):
+    out = fsts.acc("start")
+    for i in range(120):
+        out = fsts.insert(str(i)) + out
+    return out, limit()
+
+
+def chain_same(n):
+    out = fsts.acc("start")
+    for i in range(120):
+        out = fsts.insert(str(i)) + out
+    return out, limit() > 0
+
+
+class Holder:
+    def __init__(self, n):
+        self.x = n
+
+    def nest(self):
+        x = []
+        for i in range(150):
+            x = [x]
+        self.x = x
+        limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import fsts
+from kernels import kernel, table
+
+
+class Key:
+    def __init__(self, n):
+        self.n = n
+
+
+def launch(x):
+    grid = lambda meta: (x,)
+    kernel[grid](x, warps=32)
+    return limit()
+
+
+def launch_other(x):
+    grid = lambda meta: (x + limit(),)
+    kernel[grid](x, warps=32)
+
+
+def look(x):
+    v = table[Key(x)]
+    return v.total, limit()
+
+
+def look_other(x):
+    return table[Key(limit())].total
+
+
+class Graph:
+    def __init__(self, name: str):
+        self.name = name
+        self.fst = None
+
+    def build(self, rules):
+        self.fst = fsts.compile(rules)
+
+
+def join(a: Graph, b: Graph):
+    return (fsts.acc("x") @ a.fst) + b.fst, limit()
+
+
+def chain(n):
+    out = fsts.acc("start")
+    for i in range(120):
+        out = fsts.insert(str(i)) + out
+    return out, limit()
+
+
+def chain_same(n):
+    out = fsts.acc("start")
+    for i in range(120):
+        out = fsts.insert(str(i)) + out
+    return out, limit() > 0
+
+
+class Holder:
+    def __init__(self, n):
+        self.x = n
+
+    def nest(self):
+        x = []
+        for i in range(150):
+            x = [x]
+        self.x = x
+        limit()
+
+
+def limit():
+    return 2
+=== expect
+m.launch: output_changed
+m.launch_other: outside_changed
+m.look: output_changed
+m.look_other: outside_changed
+m.join: output_changed
+m.chain: output_changed
+m.chain_same: same
+m.Holder.nest: same

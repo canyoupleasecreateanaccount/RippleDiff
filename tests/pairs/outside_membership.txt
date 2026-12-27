@@ -1,0 +1,227 @@
+Membership in views of a dict, attributes of classes with a base from outside.
+=== base m.py
+import httpx
+import torch
+
+
+def limit():
+    return 1
+
+
+TABLE = {"a": 1, "b": 2, "c": 3}
+CLASSES = {"a": int, "b": str}
+
+
+def keys(x):
+    r = httpx.get("u").kind
+    if r not in TABLE.keys():
+        return 0
+    return limit()
+
+
+def table(x):
+    r = httpx.get("u").kind
+    if r in TABLE:
+        return TABLE[r] + limit()
+    return limit()
+
+
+def classes():
+    r = httpx.get("u").kind
+    if r not in CLASSES.keys():
+        return limit()
+    return CLASSES[r], limit()
+
+
+def values():
+    r = httpx.get("u").kind
+    return r in TABLE.values(), limit()
+
+
+def listed():
+    r = httpx.get("u").kind
+    return r in list(TABLE), limit()
+
+
+def items():
+    r = httpx.get("u").kind
+    return (r, 1) in TABLE.items(), limit()
+
+
+class Base(torch.nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def __getattr__(self, name):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self.model, name)
+
+
+class Real:
+    def __init__(self):
+        self.size = 5
+
+
+def hook_param():
+    out = []
+    for n in Base(Real()).named_parameters():
+        out.append(n)
+    return out, limit()
+
+
+def hook_own():
+    return Base(Real()).size, limit()
+
+
+def hook_has():
+    return hasattr(Base(Real()), "size"), limit()
+=== base k.py
+def limit():
+    return 1
+
+
+class Loader:
+    def __init__(self, n):
+        self.n = n
+
+    def _load(self, k):
+        return self.n + k + limit()
+
+    def _plain(self, k):
+        return self.n + k
+
+    def pick(self, fast):
+        if fast:
+            return self._load
+        return self._plain
+
+
+def make(n):
+    return Loader(n)._load
+
+
+def make_plain(n):
+    limit()
+    return Loader(n)._plain
+=== head m.py
+import httpx
+import torch
+
+
+def limit():
+    return 2
+
+
+TABLE = {"a": 1, "b": 2, "c": 3}
+CLASSES = {"a": int, "b": str}
+
+
+def keys(x):
+    r = httpx.get("u").kind
+    if r not in TABLE.keys():
+        return 0
+    return limit()
+
+
+def table(x):
+    r = httpx.get("u").kind
+    if r in TABLE:
+        return TABLE[r] + limit()
+    return limit()
+
+
+def classes():
+    r = httpx.get("u").kind
+    if r not in CLASSES.keys():
+        return limit()
+    return CLASSES[r], limit()
+
+
+def values():
+    r = httpx.get("u").kind
+    return r in TABLE.values(), limit()
+
+
+def listed():
+    r = httpx.get("u").kind
+    return r in list(TABLE), limit()
+
+
+def items():
+    r = httpx.get("u").kind
+    return (r, 1) in TABLE.items(), limit()
+
+
+class Base(torch.nn.Module):
+    def __init__(self, model):
+        super().__init__()
+        self.model = model
+
+    def __getattr__(self, name):
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self.model, name)
+
+
+class Real:
+    def __init__(self):
+        self.size = 5
+
+
+def hook_param():
+    out = []
+    for n in Base(Real()).named_parameters():
+        out.append(n)
+    return out, limit()
+
+
+def hook_own():
+    return Base(Real()).size, limit()
+
+
+def hook_has():
+    return hasattr(Base(Real()), "size"), limit()
+=== head k.py
+def limit():
+    return 2
+
+
+class Loader:
+    def __init__(self, n):
+        self.n = n
+
+    def _load(self, k):
+        return self.n + k + limit()
+
+    def _plain(self, k):
+        return self.n + k
+
+    def pick(self, fast):
+        if fast:
+            return self._load
+        return self._plain
+
+
+def make(n):
+    return Loader(n)._load
+
+
+def make_plain(n):
+    limit()
+    return Loader(n)._plain
+=== expect
+m.keys: same output_changed
+m.table: output_changed
+m.classes: output_changed
+m.values: output_changed
+m.listed: output_changed
+m.items: unknown
+m.hook_param: same_error output_changed
+m.hook_own: output_changed
+m.hook_has: output_changed
+k.Loader._load: output_changed
+k.make_plain: same

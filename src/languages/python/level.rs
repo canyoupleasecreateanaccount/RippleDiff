@@ -4,14 +4,16 @@
 //! gave another expected value, and the analyzed functions it calls.
 
 use std::cell::OnceCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
-use ruff_python_ast::visitor::{Visitor, walk_expr};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
+use super::enums::{RecordKind, names_bound_in};
+use super::readers::{Readers, chain, constructor_texts, target_chains};
 use super::{ParsedModule, PythonSnapshot};
-use crate::model::NodeKind;
+use crate::model::{ChangedSymbol, Impact, NodeKind};
 
 /// Readers listed per changed name.
 const MAX_READERS: usize = 8;
@@ -26,6 +28,17 @@ const MAX_VALUE: usize = 120;
 struct Body {
     names: BTreeMap<String, Vec<String>>,
     other: BTreeSet<String>,
+    /// Statements that change what a name already holds, or an attribute of
+    /// it (`LIMITS["a"] = 1`, `LIMITS.update(...)`, `m.Client.retries = 5`),
+    /// by the name chain they change.
+    changes: BTreeMap<String, Vec<String>>,
+    /// The conditions of the statements around those, and whole loops, by
+    /// the name chain they give or change a value of.
+    under: BTreeMap<String, Vec<String>>,
+    /// Every name bound here, in the blocks of statements too.
+    bound: BTreeSet<String>,
+    /// The statement of a class without its body.
+    header: String,
 }
 
 /// Source text on one line (compared in full, shortened when shown).
@@ -69,9 +82,102 @@ fn target_names(target: &Expr, out: &mut Vec<String>) {
     }
 }
 
+/// The names a statement with blocks gives a value or whose value it
+/// changes, as chains.
+#[derive(Default)]
+struct Given(BTreeSet<String>);
+
+impl Given {
+    fn add(&mut self, target: &Expr) {
+        let mut chains = Vec::new();
+        target_chains(target, &mut chains);
+        self.0.extend(chains.iter().map(|c| c.join(".")));
+    }
+}
+
+impl<'a> Visitor<'a> for Given {
+    fn visit_stmt(&mut self, s: &'a Stmt) {
+        match s {
+            Stmt::FunctionDef(d) => {
+                self.0.insert(d.name.id.to_string());
+            }
+            Stmt::ClassDef(c) => {
+                self.0.insert(c.name.id.to_string());
+            }
+            Stmt::Assign(a) => a.targets.iter().for_each(|t| self.add(t)),
+            Stmt::AnnAssign(a) if a.value.is_some() => self.add(&a.target),
+            Stmt::AugAssign(a) => self.add(&a.target),
+            Stmt::Delete(d) => d.targets.iter().for_each(|t| self.add(t)),
+            Stmt::For(f) => {
+                self.add(&f.target);
+                walk_stmt(self, s);
+            }
+            Stmt::Expr(e) => {
+                if let Expr::Call(c) = e.value.as_ref()
+                    && let Expr::Attribute(f) = c.func.as_ref()
+                {
+                    self.add(&f.value);
+                }
+            }
+            _ => walk_stmt(self, s),
+        }
+    }
+
+    fn visit_expr(&mut self, _: &'a Expr) {}
+}
+
+/// What the names a statement with blocks sets depend on besides their own
+/// statements: its conditions, or all of a loop.
+fn conditions(stmt: &Stmt, module: &ParsedModule, body: &mut Body) {
+    let text = |e: &Expr| squash(&module.text[e.range()]);
+    let on = match stmt {
+        Stmt::If(i) => {
+            let more = i.elif_else_clauses.iter().filter_map(|c| c.test.as_ref());
+            let tests: Vec<String> = std::iter::once(&*i.test).chain(more).map(text).collect();
+            tests.join(" / ")
+        }
+        Stmt::For(_) | Stmt::While(_) | Stmt::Match(_) | Stmt::Delete(_) => {
+            squash(&module.text[stmt.range()])
+        }
+        _ => return,
+    };
+    let mut given = Given::default();
+    given.visit_stmt(stmt);
+    for name in given.0 {
+        body.under.entry(name).or_default().push(on.clone());
+    }
+}
+
 fn collect(stmts: &[Stmt], module: &ParsedModule, body: &mut Body) {
     let text = |s: &Stmt| squash(&module.text[s.range()]);
     for stmt in stmts {
+        conditions(stmt, module, body);
+        body.bound.extend(names_bound_in(stmt));
+        let mut changed = Vec::new();
+        match stmt {
+            Stmt::Assign(a) => a
+                .targets
+                .iter()
+                .filter(|t| !t.is_name_expr())
+                .for_each(|t| target_chains(t, &mut changed)),
+            Stmt::AugAssign(a) if !a.target.is_name_expr() => {
+                target_chains(&a.target, &mut changed)
+            }
+            Stmt::Expr(e) => {
+                if let Expr::Call(c) = e.value.as_ref()
+                    && let Expr::Attribute(f) = c.func.as_ref()
+                {
+                    target_chains(&f.value, &mut changed);
+                }
+            }
+            _ => {}
+        }
+        for c in changed {
+            body.changes
+                .entry(c.join("."))
+                .or_default()
+                .push(text(stmt));
+        }
         match stmt {
             Stmt::Assign(a) => {
                 let value = squash(&module.text[a.value.range()]);
@@ -156,6 +262,7 @@ fn body_of(snap: &PythonSnapshot, symbol: &str, kind: NodeKind) -> Option<Body> 
             if let Some(args) = &class.arguments {
                 header.push_str(&squash(&module.text[args.range()]));
             }
+            body.header = header.clone();
             body.other.insert(header);
             let own: Vec<Stmt> = class
                 .body
@@ -167,114 +274,6 @@ fn body_of(snap: &PythonSnapshot, symbol: &str, kind: NodeKind) -> Option<Body> 
             Some(body)
         }
         _ => None,
-    }
-}
-
-/// Dotted name chains a function body reads (`a`, `a.b.c`).
-struct Chains(Vec<Vec<String>>);
-
-impl Visitor<'_> for Chains {
-    fn visit_expr(&mut self, expr: &Expr) {
-        let mut parts = Vec::new();
-        let mut cur = expr;
-        loop {
-            match cur {
-                Expr::Attribute(a) => {
-                    parts.push(a.attr.id.to_string());
-                    cur = &a.value;
-                }
-                Expr::Name(n) => {
-                    parts.push(n.id.to_string());
-                    parts.reverse();
-                    self.0.push(parts);
-                    return;
-                }
-                _ => break,
-            }
-        }
-        walk_expr(self, expr);
-    }
-}
-
-/// The dotted name chains each function reads, indexed by every name in
-/// them, built once per snapshot when a changed name needs its readers.
-struct ReadIndex {
-    /// Function symbol, its module, and the chains it reads.
-    functions: Vec<(String, String, Vec<Vec<String>>)>,
-    /// Name -> indexes into `functions`.
-    by_name: HashMap<String, Vec<usize>>,
-}
-
-impl ReadIndex {
-    fn new(snap: &PythonSnapshot) -> Self {
-        let mut functions = Vec::new();
-        let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
-        for (symbol, callable) in &snap.callables {
-            if callable.kind != NodeKind::Function {
-                continue;
-            }
-            let Some((def, _, _)) = snap.function(symbol) else {
-                continue;
-            };
-            let module = super::eval::SimEnv::module_of(snap, symbol)
-                .unwrap_or_default()
-                .to_owned();
-            let mut chains = Chains(Vec::new());
-            chains.visit_body(&def.body);
-            chains.0.sort();
-            chains.0.dedup();
-            let i = functions.len();
-            let names: BTreeSet<&String> = chains.0.iter().flatten().collect();
-            for n in names {
-                by_name.entry(n.clone()).or_default().push(i);
-            }
-            functions.push((symbol.clone(), module, chains.0));
-        }
-        ReadIndex { functions, by_name }
-    }
-
-    /// Functions that read `full` (`pkg.config.TIMEOUT`, or an attribute
-    /// of the class `pkg.models.User`), and how many there are.
-    fn readers(
-        &self,
-        snap: &PythonSnapshot,
-        full: &str,
-        attr_of_self: Option<(&str, &str)>,
-    ) -> (Vec<String>, usize) {
-        let Some((owner, name)) = full.rsplit_once('.') else {
-            return (Vec::new(), 0);
-        };
-        let mut found = BTreeSet::new();
-        for &i in self
-            .by_name
-            .get(name)
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-        {
-            let (symbol, module, chains) = &self.functions[i];
-            let reads = chains.iter().any(|parts| {
-                // A method reading the changed attribute of its own class.
-                if let Some((class, attr)) = attr_of_self
-                    && symbol.starts_with(&format!("{class}."))
-                    && parts.len() >= 2
-                    && matches!(parts[0].as_str(), "self" | "cls")
-                    && parts[1] == attr
-                {
-                    return true;
-                }
-                let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-                let resolved = snap.enums.resolve(module, &refs).or_else(|| {
-                    // A name of the function's own module.
-                    (module == owner).then(|| format!("{module}.{}", parts.join(".")))
-                });
-                resolved.is_some_and(|r| r == full || r.starts_with(&format!("{full}.")))
-            });
-            if reads {
-                found.insert(symbol.clone());
-            }
-        }
-        let total = found.len();
-        (found.into_iter().take(MAX_READERS).collect(), total)
     }
 }
 
@@ -295,7 +294,32 @@ fn listed(readers: &(Vec<String>, usize), side: &str) -> String {
 pub struct Levels<'a> {
     before: &'a PythonSnapshot,
     after: &'a PythonSnapshot,
-    index: [OnceCell<ReadIndex>; 2],
+    index: [OnceCell<Readers<'a>>; 2],
+}
+
+/// The functions a changed symbol reaches through values made at import,
+/// by the number of steps.
+#[derive(Default)]
+pub struct Reached {
+    /// They read a value the change sets, directly or through others.
+    pub readers: BTreeMap<String, u32>,
+    /// They read a value made by a call that runs the changed function.
+    pub of_calls: BTreeMap<String, u32>,
+}
+
+/// Adds what `from` reaches, with the fewest steps.
+fn merge(into: &mut BTreeMap<String, u32>, from: BTreeMap<String, u32>) {
+    for (f, step) in from {
+        into.entry(f)
+            .and_modify(|s| *s = step.min(*s))
+            .or_insert(step);
+    }
+}
+
+/// The class whose objects a constructor makes.
+fn constructed(f: &str) -> Option<String> {
+    let (class, name) = f.rsplit_once('.')?;
+    matches!(name, "__init__" | "__new__" | "__post_init__").then(|| class.to_owned())
 }
 
 impl<'a> Levels<'a> {
@@ -307,16 +331,235 @@ impl<'a> Levels<'a> {
         }
     }
 
-    fn readers(
-        &self,
-        after: bool,
-        full: &str,
-        class: Option<(&str, &str)>,
-    ) -> (Vec<String>, usize) {
+    fn index(&self, after: bool) -> &Readers<'a> {
         let snap = if after { self.after } else { self.before };
-        self.index[usize::from(after)]
-            .get_or_init(|| ReadIndex::new(snap))
-            .readers(snap, full, class)
+        self.index[usize::from(after)].get_or_init(|| Readers::new(snap))
+    }
+
+    /// The functions that read the full name `name`, and how many there are.
+    fn readers(&self, after: bool, name: &str) -> (Vec<String>, usize) {
+        let found = self.index(after).direct(name);
+        let total = found.len();
+        (found.into_iter().take(MAX_READERS).collect(), total)
+    }
+
+    /// The functions a change of `c` reaches through values made at import:
+    /// Explore runs them, as it runs the callers of a changed function.
+    pub fn reached(&self, c: &ChangedSymbol, impact: &Impact) -> Reached {
+        let symbol = c.symbol.as_str();
+        let mut out = Reached::default();
+        let entries = self.changed_entries(symbol, c.kind);
+        for after in [false, true] {
+            merge(
+                &mut out.readers,
+                self.index(after)
+                    .reached(&entries[usize::from(after)], true),
+            );
+        }
+        if c.kind != NodeKind::Function {
+            let names = self.changed_values(symbol, c.kind);
+            for after in [false, true] {
+                merge(
+                    &mut out.readers,
+                    self.index(after).reached(&names[usize::from(after)], true),
+                );
+            }
+            return out;
+        }
+        // What the definition says is read as an attribute of the function.
+        let said = ["__doc__", "__annotations__"].map(|a| format!("{symbol}.{a}"));
+        for after in [false, true] {
+            merge(&mut out.readers, self.index(after).reached(&said, true));
+        }
+        // The attributes the constructor sets in another way.
+        if let Some(class) = constructed(symbol) {
+            let texts = [self.before, self.after].map(|s| constructor_texts(s, symbol));
+            let names: Vec<String> = texts[0]
+                .keys()
+                .chain(texts[1].keys())
+                .filter(|n| texts[0].get(*n) != texts[1].get(*n))
+                .map(|n| format!("{class}.{n}"))
+                .collect();
+            for after in [false, true] {
+                merge(&mut out.readers, self.index(after).reached(&names, true));
+            }
+        }
+        // What the import gets from a call of it, or of what calls it.
+        out.of_calls = self.made_by_calls(
+            std::iter::once(symbol).chain(impact.callers.iter().map(|c| c.symbol.as_str())),
+        );
+        out
+    }
+
+    /// The functions that read what the import gets from calls of
+    /// `functions`, by the number of steps.
+    pub fn made_by_calls<'f>(
+        &self,
+        functions: impl Iterator<Item = &'f str>,
+    ) -> BTreeMap<String, u32> {
+        let calls: Vec<String> = functions
+            .flat_map(|f| {
+                [Some(f.to_owned()), constructed(f)]
+                    .into_iter()
+                    .flatten()
+                    .map(|n| format!("{n}()"))
+            })
+            .collect();
+        let mut out = BTreeMap::new();
+        for after in [false, true] {
+            merge(&mut out, self.index(after).reached(&calls, false));
+        }
+        out
+    }
+
+    /// The names whose value changes because the import runs a statement of
+    /// `symbol` in one version only, or another one in its place: the
+    /// registry of a decorator of an added function or class, of the
+    /// `__init_subclass__` or the metaclass of its base, or of a call
+    /// (`register("csv", read_csv)`).
+    fn changed_entries(&self, symbol: &str, kind: NodeKind) -> [Vec<String>; 2] {
+        let snaps = [self.before, self.after];
+        let place = |r: ruff_text_size::TextRange| [r.start().to_u32(), r.end().to_u32()];
+        // The statements of each version, with their texts, and whether
+        // those inside them count.
+        let mut at: [Vec<([u32; 2], String, bool)>; 2] = Default::default();
+        for (side, snap) in snaps.iter().enumerate() {
+            match kind {
+                NodeKind::Function => {
+                    if let Some((def, _, module)) = snap.function(symbol)
+                        && !def.decorator_list.is_empty()
+                    {
+                        let on = def.decorator_list.iter();
+                        let on = on.map(|d| squash(&module.text[d.range()])).collect();
+                        at[side].push((place(def.range()), on, true));
+                    }
+                }
+                NodeKind::Class => {
+                    let body = body_of(snap, symbol, kind);
+                    if let Some((class, _)) = snap.class(symbol)
+                        && let Some(body) = body
+                    {
+                        let text = format!("{} {:?}", body.header, body.names);
+                        at[side].push((place(class.range()), text, false));
+                    }
+                }
+                _ => {
+                    let Some(module) = snap.modules.get(symbol) else {
+                        continue;
+                    };
+                    let run = super::effective_body(&module.ast.body);
+                    let run = run
+                        .into_iter()
+                        .filter(|s| !matches!(s, Stmt::FunctionDef(_) | Stmt::ClassDef(_)));
+                    at[side].extend(run.map(|s| {
+                        let text = squash(&module.text[s.range()]);
+                        (place(s.range()), text, true)
+                    }));
+                }
+            }
+        }
+        let texts = [0, 1].map(|side| {
+            let all = at[side].iter().map(|(_, text, _)| text.as_str());
+            all.collect::<BTreeSet<&str>>()
+        });
+        [0, 1].map(|side| {
+            let snap = snaps[side];
+            let module = match kind {
+                NodeKind::Module => symbol,
+                _ => super::eval::SimEnv::module_of(snap, symbol).unwrap_or(symbol),
+            };
+            let changed = at[side]
+                .iter()
+                .filter(|(_, text, _)| !texts[1 - side].contains(text.as_str()));
+            let names: BTreeSet<&String> = changed
+                .flat_map(|(at, _, inside)| {
+                    let alone = kind == NodeKind::Class && texts[1 - side].is_empty();
+                    snap.enums.changed_by(module, *at, *inside || alone)
+                })
+                .collect();
+            names.into_iter().cloned().collect()
+        })
+    }
+
+    /// The names the changed module or class body `symbol` gives another
+    /// value, as `Readers` knows them, in each version.
+    fn changed_values(&self, symbol: &str, kind: NodeKind) -> [Vec<String>; 2] {
+        let snaps = [self.before, self.after];
+        let bodies = snaps.map(|s| body_of(s, symbol, kind));
+        let in_both = bodies.iter().all(Option::is_some);
+        let bodies = bodies.map(Option::unwrap_or_default);
+        let [old, new] = &bodies;
+        let mut names: BTreeSet<String> = old
+            .names
+            .keys()
+            .chain(new.names.keys())
+            .filter(|n| old.names.get(*n) != new.names.get(*n))
+            .map(|n| format!("{symbol}.{n}"))
+            .collect();
+        // A method of a base class reads it as `self.name`.
+        let bases: BTreeSet<&str> = snaps
+            .iter()
+            .filter(|_| in_both && kind == NodeKind::Class)
+            .filter_map(|s| s.enums.line_of(symbol))
+            .flat_map(|line| line.into_iter().skip(1))
+            .collect();
+        if kind == NodeKind::Class {
+            let of_bases: Vec<String> = names
+                .iter()
+                .filter_map(|n| n.rsplit_once('.'))
+                .flat_map(|(_, n)| bases.iter().map(move |b| format!("{b}.{n}")))
+                .collect();
+            names.extend(of_bases);
+            // Where the class itself is used: its constructor takes the
+            // fields, and an Enum its values.
+            let made_of_body = snaps.iter().any(|s| {
+                s.enums.classes.contains_key(symbol)
+                    || s.enums
+                        .record_def(symbol)
+                        .is_some_and(|r| r.kind != RecordKind::Plain)
+            });
+            if (made_of_body && !names.is_empty()) || old.header != new.header {
+                names.insert(format!("{symbol}()"));
+            }
+        } else {
+            let imported = [self.before, self.after].map(|s| s.enums.imported(symbol));
+            for (name, target) in imported[0] {
+                if imported[1].get(name).is_some_and(|t| t != target) {
+                    names.insert(format!("{symbol}:{name}"));
+                }
+            }
+        }
+        [0, 1].map(|side| {
+            let snap = snaps[side];
+            let module = match kind {
+                NodeKind::Class => super::eval::SimEnv::module_of(snap, symbol).unwrap_or(symbol),
+                _ => symbol,
+            };
+            let mut names = names.clone();
+            let all = [&old.changes, &old.under, &new.changes, &new.under];
+            let all: BTreeSet<&String> = all.into_iter().flat_map(|m| m.keys()).collect();
+            for chain in all {
+                if old.changes.get(chain) == new.changes.get(chain)
+                    && old.under.get(chain) == new.under.get(chain)
+                {
+                    continue;
+                }
+                // A name of the class body, not of the module.
+                if kind == NodeKind::Class && bodies.iter().any(|b| b.bound.contains(chain)) {
+                    names.insert(format!("{symbol}.{chain}"));
+                    let of_bases = bases.iter().map(|b| format!("{b}.{chain}"));
+                    names.extend(of_bases);
+                    continue;
+                }
+                let parts: Vec<&str> = chain.split('.').collect();
+                names.insert(
+                    snap.enums
+                        .resolve(module, &parts)
+                        .unwrap_or_else(|| format!("{module}.{chain}")),
+                );
+            }
+            names.into_iter().collect()
+        })
     }
 
     /// What a changed module or class body sets: each changed name with
@@ -374,26 +617,22 @@ impl<'a> Levels<'a> {
             }
             let full = format!("{symbol}.{name}");
             let shown = |v: Option<&Vec<String>>| v.map(|v| v.join(" / "));
-            let class = (kind == NodeKind::Class).then_some((symbol, name.as_str()));
             let what = match (shown(b), shown(a)) {
                 (Some(b), Some(a)) => {
                     let (b, a) = pair(&b, &a);
-                    format!(
-                        "{b} → {a}; {}",
-                        listed(&self.readers(true, &full, class), "")
-                    )
+                    format!("{b} → {a}; {}", listed(&self.readers(true, &full), ""))
                 }
                 (None, Some(a)) => {
                     format!(
                         "added ({}); {}",
                         short(&a),
-                        listed(&self.readers(true, &full, class), "")
+                        listed(&self.readers(true, &full), "")
                     )
                 }
                 (Some(b), None) => format!(
                     "removed (was {}); {}",
                     short(&b),
-                    listed(&self.readers(false, &full, class), " in the old version")
+                    listed(&self.readers(false, &full), " in the old version")
                 ),
                 (None, None) => continue,
             };
@@ -482,10 +721,9 @@ impl Visitor<'_> for TestVisitor<'_> {
                 };
                 self.body.checks.push(Check { key, text });
             }
-            let mut chains = Chains(Vec::new());
-            chains.visit_expr(&call.func);
-            if let Some(first) = chains.0.into_iter().next() {
-                self.body.calls.push(first);
+            if let (parts, None) = chain(&call.func) {
+                let parts = parts.into_iter().map(str::to_owned);
+                self.body.calls.push(parts.collect());
             }
         }
         walk_expr(self, expr);

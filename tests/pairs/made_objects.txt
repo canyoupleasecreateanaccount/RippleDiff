@@ -1,0 +1,141 @@
+Constructors that turn plain values away, modules imported by an
+outside name, containers of outside objects.
+=== base app.py
+import importlib
+import os
+import sys
+import peewee
+import tool
+from client import Client
+
+
+def _load(name: str):
+    module_name, sep, class_name = tool.name(name).rpartition('.')
+    __import__(module_name)
+    module = sys.modules[module_name]
+    return getattr(module, class_name)
+
+
+def _load2(name: str):
+    return importlib.import_module(tool.name(name)).Backend()
+
+
+class Scene:
+    def __init__(self, a, *args):
+        self._a: "Automator" = a
+        self._a.scenes += [self]
+        self.click = self._a.click
+        self.n = 0
+
+    def go(self, k: int):
+        self.click(k)
+        return self.n + k
+
+
+def _resolve(db):
+    if isinstance(db, peewee.Database):
+        return db
+    raise TypeError('Expected a peewee Database, got %r' % db)
+
+
+class Stats:
+    def __init__(self, db, name: str = "x"):
+        self.db = _resolve(db)
+        self.name = name
+
+    def size(self, k: int):
+        return self.db.execute(k), self.name
+
+
+def scenes(k: int):
+    c = Client()
+    c.items += [k]
+    c.scenes += [Scene(c)]
+    return c.items
+
+
+def drv(k: int):
+    import driver
+    global _drv
+    _drv = driver
+    return _drv.__file__, show()
+
+
+def show():
+    return "driver " + _drv.__file__
+=== head app.py
+import importlib
+import os
+import sys
+import peewee
+import tool
+from client import Client
+
+
+def _load(name: str):
+    module_name, sep, class_name = tool.name(name).rpartition('.')
+    __import__(module_name)
+    module = sys.modules[module_name]
+    out = getattr(module, class_name)
+    return out
+
+
+def _load2(name: str):
+    out = importlib.import_module(tool.name(name)).Backend()
+    return out
+
+
+class Scene:
+    def __init__(self, a, *args):
+        self._a: "Automator" = a
+        self._a.scenes += [self]
+        self.click = self._a.click
+        self.n = 0
+
+    def go(self, k: int):
+        self.click(k)
+        out = self.n + k
+        return out
+
+
+def _resolve(db):
+    if isinstance(db, peewee.Database):
+        return db
+    raise TypeError('Expected a peewee Database, got %r' % db)
+
+
+class Stats:
+    def __init__(self, db, name: str = "x"):
+        self.db = _resolve(db)
+        self.name = name
+
+    def size(self, k: int):
+        out = self.db.execute(k), self.name
+        return out
+
+
+def scenes(k: int):
+    c = Client()
+    c.items += [k]
+    c.scenes += [Scene(c)]
+    out = c.items
+    return out
+
+
+def drv(k: int):
+    import driver
+    global _drv
+    _drv = driver
+    out = _drv.__file__, show()
+    return out
+
+
+def show():
+    out = "driver " + _drv.__file__
+    return out
+=== expect
+app.Scene.go: same
+app.Stats.size: same same_error
+app._load2: same
+app._load: same
+app.drv: same

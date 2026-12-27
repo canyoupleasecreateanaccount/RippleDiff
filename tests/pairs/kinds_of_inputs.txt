@@ -1,0 +1,55 @@
+Kinds of made-up inputs: texts joined with `+`, keys, names of attributes.
+=== base m.py
+class User:
+    def __init__(self, first, last):
+        self.first = first
+        self.last = last
+
+    def full(self):
+        return self.first + " " + self.last
+
+    def rev(self):
+        return " " + self.last + self.first
+
+
+def f(a, b):
+    return a + " " + b
+
+
+def g(a, b, c):
+    return a + b + " " + c
+
+
+def h(a, b):
+    return "x" + a + b
+
+=== head m.py
+class User:
+    def __init__(self, first, last):
+        self.first = first
+        self.last = last
+
+    def full(self):
+        return self.first + "-" + self.last
+
+    def rev(self):
+        return "-" + self.last + self.first
+
+
+def f(a, b):
+    return a + "-" + b
+
+
+def g(a, b, c):
+    return a + b + "-" + c
+
+
+def h(a, b):
+    return "y" + a + b
+
+=== expect
+m.User.full: output_changed
+m.User.rev: output_changed
+m.f: output_changed
+m.g: output_changed
+m.h: output_changed

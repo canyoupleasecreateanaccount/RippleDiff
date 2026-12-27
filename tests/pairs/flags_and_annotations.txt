@@ -1,0 +1,198 @@
+Class attributes from the names of the class body, constructor
+parameters stored through an annotated attribute.
+=== base app.py
+import importlib.util
+
+AVAILABLE = importlib.util.find_spec("torch") is not None
+
+
+def available() -> bool:
+    return bool(AVAILABLE)
+
+
+class Base:
+    def __new__(cls, *args, **kwargs):
+        for name, ok, msg in cls.get_requirements():
+            if not ok:
+                raise ImportError(msg)
+        return super().__new__(cls)
+
+    @classmethod
+    def get_requirements(cls):
+        return [("torch", available(), "no torch")]
+
+
+class Det(Base):
+    def __init__(self, k: int):
+        self.k = k
+        self.n = 1
+
+    def get(self):
+        return self.k
+
+
+class Parser:
+    A = r"\d"
+    B = "x"
+    SPEC = {"a": A + "+", "b": B}
+
+    def names(self):
+        return list(self.SPEC), 1
+
+
+def text(k: int):
+    return Text(k).show()
+
+
+class Text:
+    def __init__(self, k):
+        self.k = k
+
+    def __str__(self):
+        import client
+        return client.pformat(self.k)
+
+    def show(self):
+        return str(self), 1
+
+
+def walk(node, stack):
+    stack.append(node)
+    if not node.children:
+        yield tuple(stack)
+    for c in node.children:
+        yield from walk(c, stack)
+    stack.pop()
+
+
+class Node:
+    def __init__(self, name: str):
+        self.name = name
+        self.children = []
+
+    def paths(self):
+        def traverse(node, stack):
+            stack.append(node.name)
+            if not node.children:
+                yield tuple(stack)
+            for child in node.children:
+                yield from traverse(child, stack)
+            stack.pop()
+
+        return traverse(self, [])
+
+    def dump(self):
+        return ["/".join(p) for p in self.paths()], 1
+
+
+def tree(k: int):
+    a, b, c = Node("a"), Node("b"), Node("c")
+    a.children.append(b)
+    a.children.append(c)
+    return a.dump(), k
+
+
+def fields(k: int):
+    return [x for x in k.__dict__], 1
+=== head app.py
+import importlib.util
+
+AVAILABLE = importlib.util.find_spec("torch") is not None
+
+
+def available() -> bool:
+    return bool(AVAILABLE)
+
+
+class Base:
+    def __new__(cls, *args, **kwargs):
+        for name, ok, msg in cls.get_requirements():
+            if not ok:
+                raise ImportError(msg)
+        return super().__new__(cls)
+
+    @classmethod
+    def get_requirements(cls):
+        return [("torch", available(), "no torch")]
+
+
+class Det(Base):
+    def __init__(self, k: int):
+        self.k = k
+        self.n = 2
+
+    def get(self):
+        return self.k
+
+
+class Parser:
+    A = r"\d"
+    B = "x"
+    SPEC = {"a": A + "+", "b": B}
+
+    def names(self):
+        return list(self.SPEC), 2
+
+
+def text(k: int):
+    return Text(k).show()
+
+
+class Text:
+    def __init__(self, k):
+        self.k = k
+
+    def __str__(self):
+        import client
+        return client.pformat(self.k)
+
+    def show(self):
+        return str(self), 2
+
+
+def walk(node, stack):
+    stack.append(node)
+    if not node.children:
+        yield tuple(stack)
+    for c in node.children:
+        yield from walk(c, stack)
+    stack.pop()
+
+
+class Node:
+    def __init__(self, name: str):
+        self.name = name
+        self.children = []
+
+    def paths(self):
+        def traverse(node, stack):
+            stack.append(node.name)
+            if not node.children:
+                yield tuple(stack)
+            for child in node.children:
+                yield from traverse(child, stack)
+            stack.pop()
+
+        return traverse(self, [])
+
+    def dump(self):
+        return ["/".join(p) for p in self.paths()], 2
+
+
+def tree(k: int):
+    a, b, c = Node("a"), Node("b"), Node("c")
+    a.children.append(b)
+    a.children.append(c)
+    return a.dump(), k
+
+
+def fields(k: int):
+    return [x for x in k.__dict__], 2
+=== expect
+app.Det.__init__: same_error output_changed
+app.Node.dump: output_changed
+app.Parser.names: output_changed
+app.Text.show: output_changed
+app.fields: same_error
+app.text: output_changed
+app.tree: output_changed

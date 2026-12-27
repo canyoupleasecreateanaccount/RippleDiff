@@ -175,11 +175,17 @@ async function waitDone(page) {
   const { ctx, page, blocked, errors } = await open(setsHtml);
   // Several sets: the report opens on the overview.
   const rows = page.locator('[data-testid="change-sets"] tbody tr');
-  assert.equal(await rows.count(), 2);
+  assert.equal(await rows.count(), 3);
   const overview = await page.textContent('[data-testid="change-sets"]');
   assert.match(overview, /m\.price and 1 more/);
   assert.match(overview, /m\.tax/);
   assert.match(overview, /1 run/);
+  // A changed docstring: marked, and the function is not run.
+  await page.click('[data-testid="change-sets"] >> text=m.told');
+  await page.waitForSelector('[data-testid="same-code"]');
+  assert.match(await page.textContent('[data-testid="explore-summary"]'), /1 not run: the code they run is the same.*0 skipped/);
+  await page.goBack();
+  await page.waitForSelector('[data-testid="change-sets"]');
   // Open the tax set: only its change and its scenario are on the page.
   await page.click('[data-testid="change-sets"] >> text=m.tax');
   await page.waitForSelector('[data-testid="changed"]');
@@ -194,11 +200,20 @@ async function waitDone(page) {
   const sets = JSON.parse(readFileSync(join(dirname(setsHtml), 'analysis.json'), 'utf8'));
   assert.match(await page.textContent('[data-testid="explore-summary"]'), /2 of 2 explored function\(s\).*CLI run/);
   assert.match(await page.textContent('[data-testid="explore-table"] thead'), /Same exception type/);
+  assert.match(await page.textContent('[data-testid="explore-table"] thead'), /Confidence of changes/);
   const invoice = sets.explorations.find((ex) => ex.entry === 'm.invoice');
-  const cliCase = invoice.cases.find((c) => c.output_changed);
+  // The page lists changed cases by confidence, highest first (a stable sort).
+  const rank = { high: 3, medium: 2, low: 1 };
+  const cliCase = invoice.cases
+    .filter((c) => c.output_changed)
+    .sort((a, b) => (rank[b.confidence] || 0) - (rank[a.confidence] || 0))[0];
   assert.ok(cliCase, 'the CLI found a changed invoice output');
   await page.click('[data-testid="explore-table"] tr[data-entry="m.invoice"]');
   await page.click('[data-testid="explore-filter-output_changed"]');
+  // Changed cases carry their confidence, highest first.
+  const badges = await page.locator('[data-testid="explore-confidence-badge"]').allTextContents();
+  assert.equal(badges.length, invoice.cases.filter((c) => c.output_changed).length);
+  assert.match(badges[0], /^(high|medium|low) confidence$/);
   await page.locator('[data-testid="explore-open"]').first().click();
   await waitDone(page);
   const replay = await page.evaluate(() => window.__RIPPLEDIFF__.lastRun.run);

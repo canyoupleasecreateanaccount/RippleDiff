@@ -15,6 +15,15 @@ This product includes third-party software:
   ruff_source_file, ruff_text_size; https://github.com/astral-sh/ruff),
   MIT License, Copyright Charles Marsh / Astral Software Inc.
 
+- Parts of the Python standard library that the simulation runs
+  (src/languages/python/library/, mainly _collections_abc.py and
+  _collections_user.py) are derived from CPython 3.13
+  (https://github.com/python/cpython), PSF License Version 2,
+  Copyright (c) 2001-2024 Python Software Foundation; All Rights Reserved.
+  The license is in LICENSES/Python-3.13.txt; the head of those two files
+  says what was changed. They are compiled into the ripplediff executable
+  and into the simulator that report.html embeds.
+
 - report.html embeds a JavaScript bundle built from React, React DOM,
   scheduler, React Flow (@xyflow/react, @xyflow/system), zustand, classcat,
   dagre (@dagrejs/dagre, @dagrejs/graphlib) and d3 modules, under the MIT,

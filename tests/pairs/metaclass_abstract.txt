@@ -1,0 +1,149 @@
+A metaclass that chooses which methods stay abstract, and a registry of a
+metaclass that is not followed (`type(outside)` is its base).
+=== base m.py
+import vendor
+from abc import ABCMeta, abstractmethod
+
+
+def through(other):
+    def mark(f):
+        f.other = other
+        return f
+
+    return mark
+
+
+class Pairs(ABCMeta):
+    def __new__(mcs, name, bases, body):
+        made = super().__new__(mcs, name, bases, body)
+        left = set(made.__abstractmethods__)
+        for method in sorted(left):
+            other = getattr(getattr(made, method), "other", None)
+            if other and other not in left:
+                left.discard(method)
+        made.__abstractmethods__ = frozenset(left)
+        return made
+
+
+class Shape(metaclass=Pairs):
+    @through("name")
+    @abstractmethod
+    def label(self): ...
+
+    @abstractmethod
+    def name(self): ...
+
+
+class Named(Shape):
+    def name(self):
+        return "named"
+
+
+class Bare(Shape):
+    pass
+
+
+def make_named():
+    return Named().name()
+
+
+def make_bare():
+    try:
+        Bare()
+    except TypeError:
+        return "abstract"
+    return "made"
+
+
+class Known(type(vendor.Model)):
+    table = {}
+
+    def __new__(mcs, name, bases, body):
+        made = super().__new__(mcs, name, bases, dict(body))
+        Known.table[name] = made
+        return made
+
+
+class First(metaclass=Known):
+    size = 1
+
+
+def look(name):
+    return Known.table[name]
+
+
+def count():
+    return len(Known.table)
+=== head m.py
+import vendor
+from abc import ABCMeta, abstractmethod
+
+
+def through(other):
+    def mark(f):
+        f.other = other
+        return f
+
+    return mark
+
+
+class Pairs(ABCMeta):
+    def __new__(mcs, name, bases, body):
+        made = super().__new__(mcs, name, bases, body)
+        left = set(made.__abstractmethods__)
+        made.__abstractmethods__ = frozenset(left)
+        return made
+
+
+class Shape(metaclass=Pairs):
+    @through("name")
+    @abstractmethod
+    def label(self): ...
+
+    @abstractmethod
+    def name(self): ...
+
+
+class Named(Shape):
+    def name(self):
+        return "named"
+
+
+class Bare(Shape):
+    pass
+
+
+def make_named():
+    return Named().name()
+
+
+def make_bare():
+    try:
+        Bare()
+    except TypeError:
+        return "abstract"
+    return "made"
+
+
+class Known(type(vendor.Model)):
+    table = {}
+
+    def __new__(mcs, name, bases, body):
+        made = super().__new__(mcs, name, bases, dict(body))
+        Known.table[name.lower()] = made
+        return made
+
+
+class First(metaclass=Known):
+    size = 1
+
+
+def look(name):
+    return Known.table[name]
+
+
+def count():
+    return len(Known.table)
+=== expect
+m.look: outside_changed
+m.count: outside_changed

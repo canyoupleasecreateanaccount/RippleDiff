@@ -1,0 +1,100 @@
+Methods of a class given to `logging.setLoggerClass`.
+=== base m.py
+import logging
+
+
+def limit():
+    return 1
+
+
+class Log(logging.Logger):
+    LEVEL = 25
+
+    def debug(self, msg, *args):
+        super(Log, self).debug("[D] " + msg, *args)
+
+    def info(self, msg, *args):
+        super().info("[I] " + msg, *args)
+
+    def success(self, msg, *args):
+        if self.isEnabledFor(Log.LEVEL):
+            self._log(Log.LEVEL, "[+] " + msg, args)
+
+
+logging.setLoggerClass(Log)
+logger: Log = logging.getLogger("main")
+logger.setLevel(logging.INFO)
+
+
+def a(n):
+    logger.debug("x")
+    return n + limit()
+
+
+def b(n):
+    logger.info("x %s", n)
+    return n + limit()
+
+
+def c(n):
+    logger.success("x")
+    return n + limit()
+
+
+def d(n):
+    own = Log("a")
+    own.debug("x")
+    own.info("y")
+    return n + limit()
+=== head m.py
+import logging
+
+
+def limit():
+    return 2
+
+
+class Log(logging.Logger):
+    LEVEL = 25
+
+    def debug(self, msg, *args):
+        super(Log, self).debug("[D] " + msg, *args)
+
+    def info(self, msg, *args):
+        super().info("[I] " + msg, *args)
+
+    def success(self, msg, *args):
+        if self.isEnabledFor(Log.LEVEL):
+            self._log(Log.LEVEL, "[+] " + msg, args)
+
+
+logging.setLoggerClass(Log)
+logger: Log = logging.getLogger("main")
+logger.setLevel(logging.INFO)
+
+
+def a(n):
+    logger.debug("x")
+    return n + limit()
+
+
+def b(n):
+    logger.info("x %s", n)
+    return n + limit()
+
+
+def c(n):
+    logger.success("x")
+    return n + limit()
+
+
+def d(n):
+    own = Log("a")
+    own.debug("x")
+    own.info("y")
+    return n + limit()
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.d: output_changed

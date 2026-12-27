@@ -1,0 +1,47 @@
+The expression of a `with` is evaluated once.
+=== base m.py
+import foreign
+
+
+def a1(names):
+    ranks = foreign.load(names)
+    return sorted(["a", "b"], key=ranks.__getitem__), limit()
+
+
+def a2(names):
+    ranks = foreign.load(names)
+    return list(map(ranks.__getitem__, ["a", "b"])), limit()
+
+
+def a3(names):
+    get = foreign.load(names).__getitem__
+    return get(1), limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import foreign
+
+
+def a1(names):
+    ranks = foreign.load(names)
+    return sorted(["a", "b"], key=ranks.__getitem__), limit()
+
+
+def a2(names):
+    ranks = foreign.load(names)
+    return list(map(ranks.__getitem__, ["a", "b"])), limit()
+
+
+def a3(names):
+    get = foreign.load(names).__getitem__
+    return get(1), limit()
+
+
+def limit():
+    return 2
+=== expect
+m.a1: output_changed
+m.a2: output_changed
+m.a3: output_changed

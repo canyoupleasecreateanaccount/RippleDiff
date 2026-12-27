@@ -1,8 +1,382 @@
 # Backlog
 
-Ideas and known gaps after v0.8, roughly by priority. Each item says why
-it matters; nothing here is promised. Pilots that found an item are in
-[PILOT.md](PILOT.md).
+Ideas and known gaps after v0.9, the newest sections first. Each item says
+why it matters; nothing here is promised. Numbers in a section are from the
+run it is named after, so older sections describe older builds. What is
+planned for 1.0.0 is in [TODO.md](../TODO.md); pilots that found an item
+are in [PILOT.md](PILOT.md).
+
+## From the work on partial reports
+
+What keeps the reports of the hard pilot commits partial, and what a
+complete report still leaves out (changelog, 0.9.0):
+
+- A function in `pkg/__init__.py` with the name of a module of the package
+  (`def retry` next to `pkg/retry.py`, as in tenacity) is one symbol with it:
+  the changed function counts as a module, and the calls of the module's body
+  as its own.
+- A function of a module's own code that writes a changed value into its
+  argument (`F = lambda d, v: d.update(v=v)` at module level, given to
+  other code) is not followed, and the report does not say so.
+- A function name that a `def` binds first and that is then bound to a
+  lambda, to what a call returns or to a `functools.partial`
+  (`def show(x): ...` and later `show = lambda x: work(x)`): the callers of
+  `show` are not in the report of a change in `work`. Three names in the
+  10,400 files of 120 pilot repositories. A wrapper (`show = traced(show)`)
+  and a second `def` are followed.
+- An operator on an object whose class only code outside the repository
+  passes on: with `rule = functools.partial(pick, 1)(Rule())` the method
+  `__eq__` that `rule == changed` calls is not in the report (what the
+  operator gives is followed). Calls by name (`rule.apply(changed)`) are
+  looked up by where the object came from; operators are only what PyCG
+  finds. Found by the flow fuzzer, one program in 600. The same after
+  `itertools.starmap`, `functools.reduce`, `setattr` with a computed name,
+  `vars(x)`, `ChainMap`, a queue and `operator.call`.
+- What a function of other code by a name in lower case gives is a new
+  object: after `box = lib.wrap(ROWS)`, a write into `box()` or
+  `box.item` is not a write into `ROWS`. An object of a class of other
+  code (`Box(ROWS)`) holds what it gets.
+- An object of other code used as a decorator (`dump = lib.wrap(OPTS)`,
+  `@dump`) after `OPTS` changed: the function it decorates is not a reader
+  of `OPTS`.
+- `hash(x)` and `x` as a key of a dict or an item of a set are not calls of
+  `__hash__` and `__eq__` in the call graph.
+- What a class of other code does with the values `super().__init__(v)`
+  gives it (exceptions, `Thread`, pydantic and other models), `==`, `str()`
+  and an f-string of a whole dataclass, `attrgetter(name)` with a computed
+  name, an operator on what an explicit `x.__getitem__("k")` gives,
+  `methodcaller("m")` when the class has `m = f` for another of its
+  methods.
+- An object of an analyzed class that a function returns to code outside
+  the repository (`return cart` after `cart.total = predict(1)`): the
+  report has the write and the callers of the changed function, not the
+  `return`. With it, every function that returns an object of a changed
+  class would be in the report.
+- A decorator's wrapper is not named among the functions a value goes
+  through when the decorated method is given to other code
+  (`map(cart.add, rows)`); the method and the code around it are.
+- Changed values in an exception (`raise Error(value)`) are a note: the
+  code that catches it is not followed.
+- Ways to set or read a value that are rare: `f.__defaults__`,
+  `sys.modules[__name__].X = v`, `globals()["X"] = v` in one function read
+  in another, a value sent into a generator (`g.send(v)`), a list changed
+  by `rows *= n`, `ChainMap.maps.append`, `setattr` or `list.append` itself
+  given to other code (`map(list.append, tables, rows)`), a private
+  attribute read or set as `x._Item__rate` outside its class.
+- Classes made or changed in rare ways: `type("Item", (), {"run": run})`,
+  `__call__ = run` for a function outside the class, `cached_property(run)`,
+  `property(lru_cache(run))` and `property(attrgetter("rate"))` written as
+  calls, a setter that is a lambda or is set on the class later
+  (`Item.rate = property(None, put)`).
+- The body of a class made inside a function reads the function's names
+  without the flow seeing it.
+- Objects that go everywhere reach the limits of the search: a generic
+  JSON encoder or a decorator that passes `*args` on (wandb, textual),
+  the settings object of a training script (SkyThought, SMPLer-X), a
+  registry of services. A search that kept the objects of different
+  callers apart further than one call would end earlier.
+- Files of Python 2 are not analyzed, so what they do with an object is
+  a gap (matomo, USGS), as is a `--source-root` that does not fit where
+  the imports do not tell the names of the packages (`RD106`).
+- Calls of a library's object whose method has the name of a changed
+  function (`client.send(...)`) when nothing says what `client` is
+  (sendgrid, PyHive).
+- `operator.methodcaller("m", 1)(C(field=v))` with a container class of the
+  repository: what the method gives is not linked to the object.
+
+## From the work on UNKNOWN cases
+
+- Read wrongly: `NAME = functools.partial(...)` in the body of an Enum
+  (3.13: not a member); `ABC.missing` and `Generic.missing` give a value
+  from outside, not an `AttributeError`.
+- Not computed: `functools.update_wrapper` of outside code, two names
+  bound by one statement at module level (`A = B = []`, a value from
+  outside).
+- `from tools import flag` inside a function that runs before `tools` sets
+  the name again, and `package.flag` where `package/__init__.py` imported
+  it before, give the new value; CPython keeps the old one. The same
+  import at the top of the module is right.
+- Objects of classes with a base from outside: `len()`, `x[0]`, `==`, `+`,
+  `<`, unary `-`, `x[0] = v`, `str()`, `repr()`, `hash()`, `int()` and
+  `{**x}` that the class does not define are UNKNOWN. They could go
+  through a value from outside that stands for the object, as loops and
+  inherited attributes do.
+- A changed `__init_subclass__` or metaclass method is not linked to the
+  classes it makes, so what it sets on them is not followed as a change of
+  theirs. Not run: a metaclass that takes class keywords as `**kw`, one that
+  renames the class, one made from `type(X)` of a class from outside. Its
+  special methods `__iter__`, `__len__`, `__contains__`, `__getitem__`,
+  `__str__` and `__repr__` are not used for the class (`len(Registry)`).
+- Classes made by running their metaclass are made again in each run; what
+  they hold could be kept between runs (marshmallow, jinja: up to a third of
+  Explore's time).
+- An abstract method marked by a decorator of the repository that calls
+  `abstractmethod(f)` is not counted by the search for classes that can be
+  built (none in 331 pilot commits).
+- `Box.area(box)` with a property `area` runs the getter; CPython raises
+  `TypeError: 'property' object is not callable`.
+- `User.full == "x"` on a `hybrid_property` read from the class is not
+  linked to the getter or to its `expression`.
+- 17% to 24% of the explored functions fail the same way on every input tried
+  (an attribute no made-up value has, a constructor that turns its arguments
+  away). The error could choose the next inputs, and the report could say
+  so.
+- A callee that stops at something outside the subset ends in UNKNOWN for
+  its caller even when its code is the same in both versions. Its result
+  could be a value from outside named by the function and its arguments:
+  a fifth of the UNKNOWN cases left.
+- A class derived from `dict` with its own `__setattr__` that stores items:
+  a key another module stores that way at import is missing when the object
+  is iterated or measured by `len`.
+- `copy.copy()` of an object of a container class with its own
+  `__getstate__`; the same item popped and added again
+  while an `OrderedDict` is iterated, which CPython notices.
+- A loop over a value from outside has at most one item, also when code of
+  the repository then unpacks or indexes what it made of the items
+  (`a, b = [int(x) for x in text.split(",")]`): the run ends with "not
+  enough values to unpack" where the program would go on. 227 of 57,000
+  cases on 16 pilot commits.
+- `dataclasses.fields(obj)`, `io.StringIO(text).readline` as a value,
+  `exec`, `globals()`, `reversed()` of a value from outside,
+  `list.insert` with an index from outside.
+
+## From the first rounds on UNKNOWN cases for 0.9.0
+
+150 pilot commits with many UNKNOWN cases went from 31,954 to 17,365 of
+them (changelog, 0.9.0). No single cause is large any more: most of
+what is left is by design (results that hold values from outside
+computed from code that changed, versions that ask about different
+outside values or call different outside functions), the rest are many
+small gaps:
+
+- An object whose class has a base from outside (pydantic's
+  `BaseModel`) and an ordinary method that changed: the base may use
+  every method of the class, so a result that holds such an object is
+  UNKNOWN (ollama-python's models, 519 cases).
+- Metaclasses with `__new__` and classes made by calling `type` (h11's
+  `_SentinelBase`, girder, keyring); luigi's `Register` keeps the state of
+  its base outside.
+- A class with a constant bound twice in its body and used as a default
+  (`K = 1; a: int = K; K = 2`), two classes of one name in a function,
+  `Enum.__dict__`.
+- `globals()`, `eval()`, `exec`, `type(name, bases, dict)`, codecs such
+  as `punycode`.
+- A class inside the body of a class defined in a function (cachetools,
+  m2c).
+- The object a method needs cannot be built: huey's `HueyStats` takes
+  only a `peewee.Database` or an object that holds one, and only some of
+  the made-up arguments pass; GUI classes that read widgets made
+  elsewhere (Word-Formatter-Pro); gcsa's `Relative reminder needs ...`.
+- A module-level generator or call that fails at import only because a
+  value from outside is made up (DreamO's `IndexError`, yarl).
+- Coroutine objects left in a result (telegram-mcp's `_call_for`), and
+  asyncio tasks that wait for each other.
+- The step budget ends runs of loops that go on until something outside
+  stops them (`while True: args = self.out_queue.get()` in AlliN,
+  `while not self._stop.is_set()` in huey's `_writer_loop`). One pass of
+  the loop could be compared instead.
+- `title` of a text and `items`, `keys` and `values` of a dict read
+  without a call stay UNKNOWN: a made-up text or dict often stands for
+  an object whose data has that name (`book.title`).
+- An error whose type stays the same but whose status differs
+  (`HTTPException(404)` for `403`) is "same error".
+- What a made-up answer decides is not weighed: a finding that needs
+  many of them is rated like one that needs one question.
+
+## From the final rerun for 0.9.0
+
+The rerun of the 3,821 commits with the code of 0.9.0 (PILOT.md, "Final
+rerun for 0.9.0"): 75.0% complete, 6.6% of the explored cases UNKNOWN.
+Left:
+
+- A function whose changed line no case runs is reported with "same" and
+  "same error" cases only. A note should say that the changed line did
+  not run.
+- Real changes that no case reaches (0.8.0 had findings for these 14):
+  - IvyeaOps' `console_session_list`: the made-up list of sessions is
+    empty in every case that returns, and the others end in
+    `KeyError: 'name'` for a made-up workspace.
+  - hypothesis' `from_dtype` (a dtype class), paramiko's `sign_ssh_data`
+    (`algorithm="ssh-rsa-cert-v01@openssh.com"`), Bert-VITS2's
+    `generate_audio` and `tts_split` (a reference audio), and
+    uni-robot-agent's `_specs`: the cause was not looked for.
+  - UFO's `_is_command_allowed`: `shlex.split` gives one of four made-up
+    lists, none with an allowed command. `shlex.split` of a known text
+    could be computed.
+  - OpenDirector's `adapter_for`: every case ends in the same `KeyError`
+    for a key the function it calls reads (`config['url']`).
+  - LightLLM's `get_state_type`: no made-up `self` passes the assertions
+    of its config class.
+  - claudekit's `batch_process` (every case exits without an API key),
+    http-garden's `from_h2frame`, lol-audio-unpack's
+    `resolve_audio_paths`, Orbital's `build`, AlliN's `gen_ip` (three
+    lists tried, none with `::`).
+- The flow reaches more functions than Explore's budget in 1,158 of 3,767
+  runs. More of them could be shown to run the same code, or a run with
+  many of them could take a larger budget by default.
+- 27,584 of 140,840 functions fail with the same error in every case.
+- Size of the reports: `analysis.json` is over 100 MB in 157 of the 2,350
+  runs whose report was kept (26 of 2,144 in 0.8.0) and over 500 MB in 4,
+  where a browser no longer opens `report.html`. Two thirds are the edges
+  and nodes of both snapshots and their matches. Compress the data in the
+  page, leave out what the page does not show, and cap the callers kept by
+  distance.
+- Memory and time of the static phase: modelscope over 11 GB, 1Cat-vLLM
+  and mlx-vlm over 13 GB with Explore, ludwig over 600 s.
+
+## From the full rerun for 0.9.0
+
+The full rerun of the 3,821 commits before 0.9.0 (PILOT.md, "Full
+rerun for 0.9.0"): 38.9% complete and 23.4% of the explored cases
+UNKNOWN on the 3,768 runs both builds finished; 218 functions with new
+output or error findings and 13 lost, all checked against the code. The
+false ones that rules could tell apart were fixed before the release.
+Left:
+
+- Inputs built from classes in test code. Autovisor's `get_video_attr`
+  got a `page` of the test double `_Page` (tests/test_utils.py), and the
+  commit changed that double, so an unchanged function has a finding. A
+  change of a class from test code is not a change of the function it is
+  passed to; such inputs could be built from one version's class only,
+  or the finding marked as coming from test code.
+- Defaults of outside constructors are not known. DreamO's
+  `DreamOPipeline.__init__` now passes `None, None` to
+  `super().__init__` for `image_encoder` and `feature_extractor`, which
+  are `FluxPipeline`'s own defaults, and the made-up `(init)` arguments
+  differ (medium). A call that passes a parameter's default explicitly
+  could be the same call.
+- An outside function replaced by a local copy. Semantic-VAE's
+  `read_sources` called audiotools' `util.find_audio` (a made-up,
+  non-empty result) and now a word-for-word local copy, which returns
+  `[]` for `ext=[]` (medium). The made-up result and the computed one
+  differ only because one is made up.
+- A difference of type alone is a change (`200` and `HTTPStatus.OK`,
+  equal with `==`), as `1` and `1.0` are: flask-restx's `marshal_with`
+  changed only the type of its default code. The text could say that
+  the values are equal with `==`.
+- The text of a finding on a value from outside names that value, not
+  the items written into it: home-information's `expire_magic_code`
+  (`request.session[k] = None` replaced by `pop`) says
+  `request.session <external> vs (not set)`.
+- Rated low as designed, on made-up values of the wrong kind: cashews
+  (a number for `func_args`), spleeter (argparse choices), insights (a
+  text stub where a dict is read), DeeZy (`enum_class=[]`),
+  connectlife-ha's `async_step_configure_device`. django-extensions'
+  `get_jupyterlab` and `get_notebook` (`options=0`) are gone since a
+  nested function reads the names its enclosing one imports. hydrus' `ResizeNumPyImage` is rated high on text
+  dimensions because only a stub's result is involved; the change is
+  real for numbers too.
+- Questions a round raises on the way down are not all asked:
+  ui-ux-pro-max-skill's `generate_design_system` (three copies) was found
+  on `query=' '` in 0.8.0 and is UNKNOWN now, at an equality of two
+  fields of the same CSV rows two calls deeper.
+- The minor version alone (`sys.version_info[1] < 6`) is a question
+  about the environment, though Python 3.8 or later decides it: yapf's
+  `FormatFiles` has 16 low error changes on a `True` answer, which makes
+  the `_CheckPythonVersion()` the commit removes raise.
+- A made-up dict input lacks keys every producer of it sets:
+  RedditVideoMakerBot's `imagemaker` raises `KeyError: 'thread_title'`
+  in the old version only (low); the change is real (the title image is
+  no longer drawn), but not in what the function returns.
+- Explore samples the cases of a round, so a case that shows a change
+  can be left out: stocking-texture-tool's `export` reached a
+  `TypeError` once when the made-up `os.path.isdir` was true, and is a
+  branch change only in the 0.9.0 build's cases (the error is told by
+  the type, and both versions raise `ValueError` in them).
+- Explore stops rounds at a time limit (`--explore-seconds`), so a
+  loaded machine can end a function's rounds earlier: codex-autoresearch's
+  `status` had 39 changed cases in one run and 10 in another of the same
+  build. `--explore-seconds 0` gives the same results on every run.
+- Arguments of a stubbed call of the analyzed code are not compared (those
+  of a call of outside code are): a stub gives both versions the same value
+  whatever they pass. Princess-connection-farm's `Jiaohuan.goto_menu` now
+  calls `self.goto(HuodongMenu, ...)` instead of
+  `self.goto(HuodongMapBase, ...)` and every case is the same.
+
+## From the full rerun after 0.8.0
+
+The full rerun of the 3,821 commits after this round (PILOT.md, "Full
+rerun after 0.8.0"): 38.5% complete and 25.1% of the explored cases
+UNKNOWN on the 3,769 runs both builds finished, the same findings but 21
+new and 16 lost functions, all checked; 300 commits partial for writes
+with the most places were measured by kind of place.
+
+Done since: the kinds of writes the flow does not follow are named in
+the partial reason; new containers made in a call's argument belong to
+the callee; methods of the analyzed code run on made-up inputs (methods
+that need an object from 14,800 first-cause cases to 5,500); analyses
+shared per snapshot (0.87 times the time); gzipped `--cache-dir`
+entries; directories of runs killed outright removed; `os.O_*` and
+`errno` values; URL inputs for code that splits URLs; what a method
+leaves in `self` compared. Then, for 0.9.0: functions a function
+returns are called (`then_call`); question families, with values one
+version alone compares with; import-time conditions are no branches of
+the functions that read their results; definitions chosen at import by
+the environment; pure `pathlib` paths of known text; literals per
+parameter and from the module constants a parameter is looked up in;
+readers of changed module and class values explored; writes through
+objects of a known class, into the function's own containers and their
+items; an early stop for rounds whose cases all end UNKNOWN for one
+reason; a faster Explore and less memory on large commits;
+`--explore-seconds 0` for the same results on every run. Left:
+
+- Writes. A write into an object is now followed by asking, for each
+  place the object can be named from, what else can hold it
+  ([ADR 0005](adr/0005-object-references.md)); before, 21,800 places on
+  the 300 commits were left. What stays partial: attribute hooks whose
+  code does not show where a value goes (one that only keeps it, changes
+  it or passes it on is followed), code that names attributes by a text it
+  computes (`getattr(obj, name)`, `importlib.import_module(text)`), and
+  searches that reach their limit on large code bases (Tautulli, pipenv,
+  get-physics-done). A class or function taken by its name in a text or
+  a configuration file (`hydra.utils.get_class("pkg.Model")`, Django's
+  `import_string`) is not found: no note says so yet.
+- One place keeps a run partial: 31 of the 199 runs partial only for
+  writes have one place left, 61 at most three. A report could say how
+  much of the changed flow it follows instead of only partial or not.
+- Returned functions: lambdas, bound methods and objects that hold
+  functions (liesel's `Var`) are still not called, nor results that
+  hold an outside value on one side and a list of it on the other.
+- Callees that stop at a branch on an unknown value: the long question
+  chains of python-lsp-server's `m_initialize` (pluggy's results), and
+  `bool(...)` of outside values (22,600 cases).
+- A definition chosen at import by a class attribute computed from the
+  environment (uwsm 5d216ec4's `DebugFlag.debug`) still gives two call
+  targets.
+- `unicodedata` has no model: 350 UNKNOWN cases in 13 runs
+  (`unidata_version`, `normalize`, `category`, `bidirectional`, `name`);
+  ui-ux-pro-max's `generate_design_system` found its added `lang` and
+  `direction` fields with a text of one space and lost them once Explore
+  tried a path-like text first, whose letters reach `unicodedata.name`.
+  The values for ASCII text are fixed and could be computed.
+- Inputs hold the parameters of both versions: a parameter only one
+  version takes goes into the other one's `**kwargs`, so a renamed
+  constructor parameter shows as a different `self.kwargs` (rlm's
+  `PrimeREPL`). The difference is real for those arguments, but no
+  caller passes both names.
+- Memory: the heaviest runs peak at 4 to 7.7 GB (1Cat-vLLM, cinder,
+  PraisonAI), so four at a time on 15 GB are killed; 8 of those 12
+  reach 150 s alone. Since: 1Cat-vLLM 7.97 GB to 7.2 GB (syntax hashes
+  instead of copies of every definition, both call graphs before either
+  flow). Left, on 1Cat-vLLM (58 MB of Python): each snapshot's flow
+  graph holds 928,000 nodes and 1.78 million links, whose ids take
+  550 MB as separate strings (interned, about 0.25 GB less a snapshot);
+  PyCG's peak is 3.1 GB above the parse; and the allocator keeps 1.4 GB
+  more than the heap in use at the peak.
+- `analysis.json` of 1Cat-vLLM is 236 MB: the new version's graph has
+  31,800 nodes and 141,000 edges, and there are 265,000 node matches,
+  since value impacts reach 393 functions and the call targets of their
+  call sites add about 15,000 function nodes. The graph could keep the
+  call targets of call sites on the impact paths only.
+- Module-level values a run reads are computed again in every run
+  (`import_time_value`: 28% of the instructions of a jinja run, whose
+  lexer builds its tables at import). Keeping them per snapshot needs a
+  copy for each run that keeps which names share an object, and values
+  that threads can share.
+- Explore stops a round early when all its cases end UNKNOWN for one
+  reason (SIMULATION.md); a function whose cases are UNKNOWN for a few
+  different reasons, or whose dimensions have many values (pairs of two
+  10-value inputs alone take more than 64 cases), still runs every case.
 
 ## From the rerun after 0.7.0
 
@@ -35,11 +409,8 @@ takes is left out of an input; an input unpacked in a `try` that
 catches `TypeError` is not only given lists; a run stopped by a signal
 removes its copies of the commits. Left, from the full rerun:
 
-- Writes still keep most runs partial (2,062 of the 2,317 partial
-  ones), and a run stays partial while one place is left: 687 of them
-  have more than 50. Following the receiver's class family before the
-  attribute's name alone would narrow writes by name to more than 20
-  reads.
+- Writes kept most runs partial (2,062 of the 2,317 partial ones). Done:
+  see "Writes" above.
 - A callee that stops after receiving a mutable object is still the
   largest cause of UNKNOWN (about 114,000 cases, 88,200 of them at an
   unknown branch in 1,267 runs). The first unknown value behind the stop
@@ -60,11 +431,15 @@ removes its copies of the commits. Left, from the full rerun:
   (typer's enum tutorial was given a number for its enum).
 - Runs take 1.27 times as long as in the rerun after 0.7.0 for the
   median run and 1.16 in all, as cases run further; 48 reach 150 s
-  (39 before). The call graphs kept with `RD_CACHE` need about 6 GB per
-  747 commits and could be compressed.
-- A run the system kills outright (out of memory, `kill -9`) still
-  leaves its copies of the commits in the temporary directory; a run
-  could remove those of runs no longer alive when it starts.
+  (39 before).
+- A `pathlib.Path` built from known text is still a value from outside,
+  so Explore makes up what its parts are: PocketFlow's
+  `get_mdc_description` was given `Path("core_abstraction").name ==
+  "guide.md"` as true, a wrong finding in the hand check of 120.
+  Computing the pure parts of a path (`name`, `stem`, `suffix`, `parts`,
+  `parent`, `/`, `str()`) while file-system methods stay outside would
+  remove such answers, as computing `urlsplit` did for wandb's
+  `api_to_app_url`.
 
 ## From the full rerun for 0.7.0
 
@@ -162,16 +537,8 @@ ONNX models, Azure, a DI framework), in order of value.
 From a second outside review (64 Explore runs on the pull requests of
 one service), whose main risks were outside the Python code:
 
-- Run from a patch file (`--patch change.diff` against a checkout of the
-  base commit), for bots and reviews that have a diff but no head
-  commit.
-- Secrets in the change: flag added lines that look like keys, tokens or
-  passwords (known prefixes, private-key blocks, long random strings) in
-  any file, not only in Python.
-- YAML and Helm: compare Kubernetes manifests and chart values (resource
-  requests and limits, timeouts, replicas, probes, environment
-  variables) and say what changed and by how much; a lowered limit or a
-  removed timeout were the main risks there.
+- `--patch`, secrets in the added lines and the comparison of YAML and Helm
+  values are in 0.8.0.
 - Stub types from typeshed: Explore's stubs return the declared type for
   common standard-library calls now (`Path.read_text` is a `str`,
   `Path.is_file` a `bool`); typeshed would give the return types of the
@@ -182,31 +549,23 @@ one service), whose main risks were outside the Python code:
 100 repositories (51 FastAPI, 28 ML, 21 both), two commits each; the
 numbers are in [PILOT.md](PILOT.md). In order of the runs they affect.
 
-- Readers of a changed module or class value are named in the notes,
-  but only explored when they are in scope for another reason. Add them
-  to Explore (a changed constant run through each function that reads
-  it), as callers of a changed function are.
-- Changed values written to an attribute or item: writes into a
-  container the function made and writes to attributes of `self` in a
-  closed class family are followed now. What stays partial are writes
-  into objects that came from elsewhere (`row.status = v` on a
-  parameter, `self.client.config[k] = v`, `cache[k] = v` on a module
-  global) and `self` attributes of classes with bases, decorators or
-  attribute hooks from elsewhere (an ORM model, a `threading.Thread`, a
-  pydantic model). Following them needs to know which objects the write
-  can reach: the receiver's class from annotations or constructors, and
-  what else holds the object. A weak update through any name made whole
-  objects "changed" and grew one graph from 2.8k to 38k nodes.
-- Names of unresolved calls (`partial` in 76 runs; 26% fewer call sites
-  after narrowing by signature and receiver class; calls in tests,
-  examples, docs and benchmarks and unresolved `self.m()` with a known
-  class are handled now): what is left are calls on receivers with no
-  annotation (`self.client.select(...)`, `model.fit(x)`): duck-typed
-  names the analysis cannot tell apart without the types of attributes.
-  Also left: `obj = cls()` in a classmethod then `obj.m()` (the receiver
-  is an instance of the class or a subclass), pytest fixtures that give
-  an object of a known class, and classes whose base comes through a
-  star import (`from .base import *`), which PyCG does not resolve.
+- Readers of a changed module or class value are named in the notes.
+  Done in 0.9.0: Explore runs them too, as near as the callers of a
+  changed function, with those that get the value by a local import, a
+  default, a decorator or an object made at import. Left: a table or a
+  class attribute that the import of another module sets
+  (`@register("a")` in `handlers.py`, `m.Client.retries = 5`) is one value
+  from outside, as nothing tells whether a run has imported that module;
+  its readers are UNKNOWN when the code that sets it changed. Where the
+  reader's module imports it, directly or not, it could be run.
+- Changed values written to an attribute or item: done, see "Writes"
+  above.
+- Names of unresolved calls (`partial` in 76 runs): the class of the
+  receiver is looked up now, from what is assigned to it anywhere it can
+  come from. An argument of a function that no analyzed code calls
+  counts as an object of at most three classes with a method of that
+  name. Left: pytest fixtures that give an object of a known class, and
+  receivers that come out of a container of mixed objects.
 - More explored functions (new code, framework-typed parameters,
   factory routes) use more of the Explore budget: it stopped
   exploration in 11 runs, 7 before. Give new code a share of its own.
@@ -441,7 +800,7 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   set by custom exception constructors beyond `args`.
 - Aware datetimes and `tzinfo` subclasses (dateutil).
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
-- More of the standard library: `ChainMap`, `fractions.Fraction`,
+- More of the standard library: `fractions.Fraction`,
   `urllib.parse`, `pathlib.Path`, `array`; `sort_keys` with keys of mixed
   kinds (CPython's error text depends on its sort's comparison order).
 - `asyncio` beyond `sleep` and the primitives of one task (`gather`,
@@ -452,6 +811,12 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
   (read as an outside value), `obj.__dict__` beyond lookups by name,
   and a class attribute whose call gives an unknown value (an assignment
   to it is stored as if it were no descriptor).
+- Class bodies: a class defined in both branches of an `if` (its attributes
+  are outside values), names deleted by the body (`del i`, `except E as
+  err`), the same statements in the body of an enum, and a module-level
+  container that a function called by the body changes (`handler =
+  note("made")` where `note` appends to `SEEN`): readers of `SEEN` are not
+  found when the argument changes.
 - Explore builds a str for parameters used as `pathlib.Path` or as a
   dict through an attribute (`self.cfg.get(...)` on a stub result):
   `str.get()/exists()/resolve() with these arguments` in the sixth pilot.

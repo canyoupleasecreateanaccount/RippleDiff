@@ -1,0 +1,147 @@
+One name of a class whose other parts changed: a function that reads only
+`Conf.LIMIT` runs the same code; one that reads a changed name does not.
+=== base m.py
+import logging
+
+log = logging.getLogger("m")
+
+
+def make(x):
+    return [x]
+
+
+def other(x):
+    return [x]
+
+
+class Base:
+    ROOT = "r"
+
+
+class Conf(Base):
+    LIMIT = 3
+    WIDE = 5
+    ITEMS = {"a": 1}
+    MADE = make(1)
+    BUILT = other(1)
+    SUM = LIMIT + 1
+    LATE = 1
+
+    def run(self):
+        return 1
+
+
+Conf.LATE = 2
+
+
+def limit(n):
+    return n + Conf.LIMIT
+
+
+def wide(n):
+    return n + Conf.WIDE
+
+
+def items(k):
+    return Conf.ITEMS[k]
+
+
+def made(n):
+    return Conf.MADE + [n]
+
+
+def built(n):
+    return Conf.BUILT + [n]
+
+
+def summed(n):
+    return Conf.SUM + n
+
+
+def late(n):
+    return Conf.LATE + n
+
+
+def root(n):
+    return Conf.ROOT + n
+
+
+def ask(n):
+    if log.isEnabledFor(10):
+        return n
+    return n + Conf.WIDE
+=== head m.py
+import logging
+
+log = logging.getLogger("m")
+
+
+def make(x):
+    return [x]
+
+
+def other(x):
+    return [x, x]
+
+
+class Base:
+    ROOT = "r"
+
+
+class Conf(Base):
+    LIMIT = 3
+    WIDE = 6
+    ITEMS = {"a": 1}
+    MADE = make(1)
+    BUILT = other(1)
+    SUM = LIMIT + 1
+    LATE = 1
+
+    def run(self):
+        return 2
+
+
+Conf.LATE = 3
+
+
+def limit(n):
+    return n + Conf.LIMIT
+
+
+def wide(n):
+    return n + Conf.WIDE
+
+
+def items(k):
+    return Conf.ITEMS[k]
+
+
+def made(n):
+    return Conf.MADE + [n]
+
+
+def built(n):
+    return Conf.BUILT + [n]
+
+
+def summed(n):
+    return Conf.SUM + n
+
+
+def late(n):
+    return Conf.LATE + n
+
+
+def root(n):
+    return Conf.ROOT + n
+
+
+def ask(n):
+    if log.isEnabledFor(10):
+        return n
+    return n + Conf.WIDE
+=== expect
+m.wide: output_changed
+m.built: output_changed
+m.late: output_changed
+m.ask: same output_changed

@@ -1,0 +1,269 @@
+Names bound in the branches of the import.
+=== base link.py
+import sys
+from os.path import islink as os_islink
+from os.path import lexists as os_lexists
+
+on_win = bool(sys.platform == "win32")
+PYPY = sys.implementation.name == "pypy"
+
+
+def _strict(s):
+    return "strict " + s
+
+
+class Fast:
+    def __init__(self, n):
+        self.n = n
+
+
+if not on_win:
+    from os.path import basename, join
+
+    basename = basename
+    join = join
+else:
+    def win_base(p):
+        return "win"
+
+    def basename(p):
+        return win_base(p)
+
+    join = win_base
+
+if not (on_win and PYPY):
+    islink = os_islink
+    lexists = os_lexists
+    clean = _strict
+    Kind = Fast
+else:
+    def is_reparse_point(path):
+        return False
+
+    def islink(path):
+        return is_reparse_point(path)
+
+    def lexists(path):
+        if islink(path):
+            return True
+        return False
+
+    def clean(s):
+        return "loose " + s
+
+    class Kind:
+        def __init__(self, n):
+            self.n = -n
+
+try:
+    from nowhere_at_all import quick
+except ImportError:
+    def quick(x):
+        return x + 1
+
+if sys.version_info >= (3,):
+    def text(x):
+        return "3" + x
+else:
+    def text(x):
+        return "2" + x
+
+
+class Old:
+    kind = "old"
+
+    def go(self):
+        return "old go"
+
+
+class New(Old):
+    kind = "new"
+
+    def go(self):
+        return "new go"
+
+
+def slow(x):
+    return "slow", x
+
+
+def fast(x):
+    return "fast", x
+
+
+Best = Old
+run = slow
+if sys.version_info >= (3, 8):
+    Best = New
+    run = fast
+
+try:
+    import json as codec
+    from json import dumps
+except ImportError:
+    codec = None
+
+    def dumps(x):
+        return "none"
+
+if on_win:
+    SEP = "\\"
+
+    def only_win():
+        return 1
+else:
+    SEP = "/"
+    from posixpath import normpath
+
+    only_win = None
+
+
+def inner_use():
+    return basename("z/y"), clean("i"), Kind(7).n, run(1), Best().go(), dumps([1]), join("k", "l")
+=== base m.py
+import link
+from link import SEP, Best, Kind, codec, dumps, inner_use, normpath, only_win, run, basename, clean, islink, join, lexists, quick, text
+
+
+def e1():
+    return basename("a/b"), join("a", "b"), limit()
+
+
+def e2():
+    return clean("s"), Kind(4).n, limit()
+
+
+def e3():
+    return link.basename("a/c"), link.clean("t"), link.Kind(5).n, link.join("x", "y"), limit()
+
+
+def e4():
+    return quick(3), text("x"), link.quick(4), link.text("y"), limit()
+
+
+def e7():
+    fs = [basename, clean, link.join]
+    return fs[0]("q/r"), fs[1]("u"), fs[2]("a", "b"), limit()
+
+
+def e8():
+    return Best().go(), Best.kind, link.Best().go(), isinstance(Best(), link.New), limit()
+
+
+def e9():
+    return run(2), link.run(3), list(map(link.run, [1, 2])), list(map(run, [3])), limit()
+
+
+def e10():
+    return dumps({"a": 1}), link.dumps([2]), codec.dumps(3), SEP, only_win is None, limit()
+
+
+def e11():
+    return inner_use(), link.inner_use(), limit()
+
+
+def e12():
+    return normpath("a//b"), link.normpath("a/../b"), limit()
+
+
+def e13():
+    return [f.__name__ for f in (link.clean, clean, link.basename, run, link.run, quick)], limit()
+
+
+def e14():
+    return link.Kind is Kind, Kind.__name__, link.Kind(1).__class__.__name__, link.Best.__name__, limit()
+
+
+def e15():
+    return sorted(["b/2", "a/3"], key=link.basename), sorted(["b", "a"], key=link.clean), limit()
+
+
+def e16():
+    f = link.quick
+    g = link.Kind
+    return f(1), g(3).n, link.join("a", "/b"), limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import link
+from link import SEP, Best, Kind, codec, dumps, inner_use, normpath, only_win, run, basename, clean, islink, join, lexists, quick, text
+
+
+def e1():
+    return basename("a/b"), join("a", "b"), limit()
+
+
+def e2():
+    return clean("s"), Kind(4).n, limit()
+
+
+def e3():
+    return link.basename("a/c"), link.clean("t"), link.Kind(5).n, link.join("x", "y"), limit()
+
+
+def e4():
+    return quick(3), text("x"), link.quick(4), link.text("y"), limit()
+
+
+def e7():
+    fs = [basename, clean, link.join]
+    return fs[0]("q/r"), fs[1]("u"), fs[2]("a", "b"), limit()
+
+
+def e8():
+    return Best().go(), Best.kind, link.Best().go(), isinstance(Best(), link.New), limit()
+
+
+def e9():
+    return run(2), link.run(3), list(map(link.run, [1, 2])), list(map(run, [3])), limit()
+
+
+def e10():
+    return dumps({"a": 1}), link.dumps([2]), codec.dumps(3), SEP, only_win is None, limit()
+
+
+def e11():
+    return inner_use(), link.inner_use(), limit()
+
+
+def e12():
+    return normpath("a//b"), link.normpath("a/../b"), limit()
+
+
+def e13():
+    return [f.__name__ for f in (link.clean, clean, link.basename, run, link.run, quick)], limit()
+
+
+def e14():
+    return link.Kind is Kind, Kind.__name__, link.Kind(1).__class__.__name__, link.Best.__name__, limit()
+
+
+def e15():
+    return sorted(["b/2", "a/3"], key=link.basename), sorted(["b", "a"], key=link.clean), limit()
+
+
+def e16():
+    f = link.quick
+    g = link.Kind
+    return f(1), g(3).n, link.join("a", "/b"), limit()
+
+
+def limit():
+    return 2
+=== expect
+m.e1: output_changed
+m.e2: output_changed
+m.e3: output_changed
+m.e4: output_changed
+m.e7: output_changed
+m.e8: output_changed
+m.e9: output_changed
+m.e10: output_changed
+m.e11: output_changed
+m.e12: output_changed
+m.e13: output_changed
+m.e14: output_changed
+m.e15: output_changed
+m.e16: output_changed

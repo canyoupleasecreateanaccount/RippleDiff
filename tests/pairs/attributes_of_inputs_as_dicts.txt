@@ -1,0 +1,123 @@
+`x.__dict__` and `vars(x)` of inputs made up for classes of the code.
+=== base m.py
+from collections import ChainMap
+from dataclasses import dataclass
+
+
+class Ctx:
+    def __init__(self, a=1, **kw):
+        self.a = a
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+@dataclass(slots=True)
+class Slim:
+    a: int
+
+
+class Base:
+    def __init__(self, g: Ctx, l: Ctx, s: Slim):
+        self.g = g
+        self.l = l
+        self.s = s
+
+    def both(self):
+        return dict(ChainMap(self.l.__dict__, self.g.__dict__))
+
+    @property
+    def one(self):
+        return Ctx(**self.l.__dict__)
+
+    def names(self):
+        return sorted(vars(self.l))
+
+
+def merged(b: Base):
+    return b.both(), limit()
+
+
+def copied(b: Base):
+    return b.one, limit()
+
+
+def named(b: Base):
+    return b.names(), limit()
+
+
+def written(b: Base):
+    b.l.a = 5
+    b.l.__dict__["z"] = 1
+    return b.l.a, b.l.z, b.l.__dict__["a"], limit()
+
+
+def slots(b: Base):
+    return b.s.__dict__, limit()
+
+
+def limit():
+    return 1
+=== head m.py
+from collections import ChainMap
+from dataclasses import dataclass
+
+
+class Ctx:
+    def __init__(self, a=1, **kw):
+        self.a = a
+        for k, v in kw.items():
+            setattr(self, k, v)
+
+
+@dataclass(slots=True)
+class Slim:
+    a: int
+
+
+class Base:
+    def __init__(self, g: Ctx, l: Ctx, s: Slim):
+        self.g = g
+        self.l = l
+        self.s = s
+
+    def both(self):
+        return dict(ChainMap(self.l.__dict__, self.g.__dict__))
+
+    @property
+    def one(self):
+        return Ctx(**self.l.__dict__)
+
+    def names(self):
+        return sorted(vars(self.l))
+
+
+def merged(b: Base):
+    return b.both(), limit()
+
+
+def copied(b: Base):
+    return b.one, limit()
+
+
+def named(b: Base):
+    return b.names(), limit()
+
+
+def written(b: Base):
+    b.l.a = 5
+    b.l.__dict__["z"] = 1
+    return b.l.a, b.l.z, b.l.__dict__["a"], limit()
+
+
+def slots(b: Base):
+    return b.s.__dict__, limit()
+
+
+def limit():
+    return 2
+=== expect
+m.merged: output_changed
+m.copied: output_changed
+m.named: output_changed
+m.written: output_changed
+m.slots: output_changed

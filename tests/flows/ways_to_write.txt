@@ -1,0 +1,879 @@
+Ways to write into an object other code reads.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== attr-item-direct: go
+G = {'v': 0}
+class A:
+    def __init__(self):
+        self.rows = [G]
+    def fill(self):
+        put(self.rows[0])
+def put(row):
+    row['v'] = predict(1)
+def go():
+    A().fill()
+    return G['v']
+=== global-item-direct: go
+G = {'v': 0}
+ROWS = [G]
+def put(row):
+    row['v'] = predict(1)
+def go():
+    put(ROWS[0])
+    return G['v']
+=== attr-item-own: go
+G = {'v': 0}
+class A:
+    def __init__(self):
+        self.rows = [G]
+    def fill(self):
+        self.rows[0]['v'] = predict(1)
+def go():
+    A().fill()
+    return G['v']
+=== global-item-own: go
+G = {'v': 0}
+ROWS = [G]
+def go():
+    ROWS[0]['v'] = predict(1)
+    return G['v']
+=== global-item-late: go
+G = {'v': 0}
+ROWS = []
+def go():
+    ROWS.append(G)
+    ROWS[0]['v'] = predict(1)
+    return G['v']
+=== attr-item-late: go
+G = {'v': 0}
+class A:
+    def __init__(self):
+        self.rows = []
+    def add(self, x):
+        self.rows.append(x)
+    def fill(self):
+        self.rows[0]['v'] = predict(1)
+def go():
+    a = A()
+    a.add(G)
+    a.fill()
+    return G['v']
+=== global-loop: go
+G = {'v': 0}
+ROWS = [G]
+def go():
+    for r in ROWS:
+        r['v'] = predict(1)
+    return G['v']
+=== attr-loop: go
+G = {'v': 0}
+class A:
+    def __init__(self):
+        self.rows = [G]
+    def fill(self):
+        for r in self.rows:
+            r['v'] = predict(1)
+def go():
+    A().fill()
+    return G['v']
+=== global-dict-item: go
+G = {'v': 0}
+ROWS = {'a': G}
+def go():
+    ROWS.get('a')['v'] = predict(1)
+    return G['v']
+=== global-dict-values: go
+G = {'v': 0}
+ROWS = {'a': G}
+def go():
+    for r in ROWS.values():
+        r['v'] = predict(1)
+    return G['v']
+=== local-item: go
+G = {'v': 0}
+def go():
+    rows = [G]
+    rows[0]['v'] = predict(1)
+    return G['v']
+=== local-alias: go
+def go():
+    d = {'v': 0}
+    rows = [d]
+    rows[0]['v'] = predict(1)
+    return d['v']
+=== local-loop: go
+def go():
+    d = {'v': 0}
+    for r in [d]:
+        r['v'] = predict(1)
+    return d['v']
+=== comp-item: go
+def go():
+    d = {'v': 0}
+    rows = [x for x in [d]]
+    rows[0].update(v=predict(1))
+    return d['v']
+=== tuple-item: go
+def go():
+    d, e = {'v': 0}, {'v': 1}
+    pair = (d, e)
+    pair[0]['v'] = predict(1)
+    return d['v']
+=== nested-dict: go
+def go():
+    d = {'v': 0}
+    x = {'a': {'b': d}}
+    x['a']['b']['v'] = predict(1)
+    return d['v']
+=== zip-item: go
+def go():
+    d = {'v': 0}
+    for a, b in zip([d], [1]):
+        a['v'] = predict(1)
+    return d['v']
+=== f1: f9 go
+import functools
+import operator
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+T5 = [f4]
+G6 = dict(v=0)
+def f9(a7, a8):
+    return a7.t1['v']
+def go():
+    def g10(p11):
+        return p11['k'].t1['v']
+    G6.update(v=predict(1))
+    r14 = T5[0](C0(G6), C0(G6))
+    return functools.partial(f9, C0(r14.t1))(G6)
+=== f2: f9 go
+import functools
+import operator
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+T5 = [f4]
+G6 = dict(v=0)
+def f9(a7, a8):
+    return sum(q['v'] for q in [types.SimpleNamespace(o=a7).o.t1])
+def go():
+    G6.update(v=predict(1))
+    r14 = T5[0](C0(G6), C0(G6))
+    return functools.partial(f9, C0(r14.t1))(G6)
+=== f3: f9 go
+import functools
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+T5 = [f4]
+G6 = dict(v=0)
+def f9(a7, a8):
+    return sum(q['v'] for q in [a7.t1])
+def go():
+    G6.update(v=predict(1))
+    r14 = T5[0](C0(G6), C0(G6))
+    return functools.partial(f9, C0(r14.t1))(G6)
+=== f4: f9 go
+import functools
+import operator
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(a3.t1)
+G6 = dict(v=0)
+def f9(a7, a8):
+    return types.SimpleNamespace(o=a7).o.t1['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = f4(C0(G6), C0(G6))
+    return functools.partial(f9, C0(r14.t1))(G6)
+=== f5: f9 go
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(a3.t1)
+G6 = dict(v=0)
+def f9(a7, a8):
+    return types.SimpleNamespace(o=a7).o.t1['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = f4(C0(G6), C0(G6))
+    return f9(C0(r14.t1), G6)
+=== g1: f9 go
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(a3.t1)
+G6 = dict(v=0)
+def f9(a7):
+    return [q['v'] for q in [types.SimpleNamespace(o=a7).o.t1]]
+def go():
+    G6.update(v=predict(1))
+    r14 = f4(C0(G6), C0(G6))
+    return f9(C0(r14.t1))[0]
+=== g2: f9 go
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G6 = dict(v=0)
+def f9(a7):
+    for q in [types.SimpleNamespace(o=a7).o.t1]:
+        return q['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = C0(C0(G6).t1)
+    return f9(C0(r14.t1))
+=== g3: f9 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+class NS:
+    def __init__(self, o):
+        self.o = o
+G6 = dict(v=0)
+def f9(a7):
+    for q in [NS(o=a7).o.t1]:
+        return q['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = C0(C0(G6).t1)
+    return f9(C0(r14.t1))
+=== g4: f9 go
+import types
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+G6 = dict(v=0)
+def f9(a7):
+    for q in [types.SimpleNamespace(o=a7).o.t1]:
+        return q['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = f4(C0(G6), C0(G6))
+    return f9(C0(r14.t1))
+=== g5: f9 go
+import types
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(a3.t1)
+T5 = [f4]
+G6 = dict(v=0)
+def f9(a7):
+    for q in [types.SimpleNamespace(o=a7).o.t1]:
+        return q['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = T5[0](C0(G6), C0(G6))
+    return f9(C0(r14.t1))
+=== g6: f9 go
+import types
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+T5 = [f4]
+G6 = dict(v=0)
+def f9(a7):
+    for q in [types.SimpleNamespace(o=a7).o.t1]:
+        return q['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = T5[0](C0(G6), C0(G6))
+    return f9(C0(r14.t1))
+=== g7: f9 go
+import types
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+T5 = [f4]
+G6 = dict(v=0)
+def f9(a7):
+    q = types.SimpleNamespace(o=a7).o.t1
+    return q['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = T5[0](C0(G6), C0(G6))
+    return f9(C0(r14.t1))
+=== setattr-get: f4 go
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G2 = {'v': 0, 'w': 1}
+G3 = C0({'v': 0})
+def f4():
+    x5 = G3
+    G2['v'] = predict(1)
+    return operator.attrgetter('t1')(x5)['v']
+def go():
+    setattr(G3, 't1', G2)
+    return f4()
+=== setattr-plain: f4 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G2 = {'v': 0, 'w': 1}
+G3 = C0({'v': 0})
+def f4():
+    x5 = G3
+    G2['v'] = predict(1)
+    return x5.t1['v']
+def go():
+    setattr(G3, 't1', G2)
+    return f4()
+=== assign-get: f4 go
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G2 = {'v': 0, 'w': 1}
+G3 = C0({'v': 0})
+def f4():
+    x5 = G3
+    G2['v'] = predict(1)
+    return operator.attrgetter('t1')(x5)['v']
+def go():
+    G3.t1 = G2
+    return f4()
+=== assign-get-null: f4 go
+import operator, contextlib
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G2 = {'v': 0, 'w': 1}
+G3 = C0({'v': 0})
+def f4():
+    x5 = G3
+    with contextlib.nullcontext(1) as w:
+        G2['v'] = predict(1)
+    return operator.attrgetter('t1')(x5)['v']
+def go():
+    G3.t1 = G2
+    return f4()
+=== assign-get-direct: f4 go
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G2 = {'v': 0, 'w': 1}
+G3 = C0({'v': 0})
+def f4():
+    G2['v'] = predict(1)
+    return operator.attrgetter('t1')(G3)['v']
+def go():
+    G3.t1 = G2
+    return f4()
+=== sa1: f4 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G2 = {'v': 0}
+G3 = C0({'v': 0})
+def f4():
+    return G3.t1['v']
+def go():
+    setattr(G3, 't1', G2)
+    G2['v'] = predict(1)
+    return f4()
+=== sa2: f4 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = C0({'v': 0})
+def f4():
+    return G3.t1['v']
+def go():
+    d = {}
+    setattr(G3, 't1', d)
+    d['v'] = predict(1)
+    return f4()
+=== sa3: go
+class C0:
+    pass
+def go():
+    x = C0()
+    setattr(x, 't1', predict(1))
+    return x.t1
+=== sa4: go
+class C0:
+    pass
+def fill(x):
+    setattr(x, 't1', predict(1))
+def go():
+    x = C0()
+    fill(x)
+    return x.t1
+=== sa5: go
+class C0:
+    pass
+G2 = {'v': 0}
+def fill(x):
+    setattr(x, 't1', G2)
+def go():
+    x = C0()
+    fill(x)
+    G2['v'] = predict(1)
+    return x.t1['v']
+=== sa6: go
+class C0:
+    pass
+G2 = {'v': 0}
+def fill(x, n):
+    setattr(x, n, G2)
+def go():
+    x = C0()
+    fill(x, 't1')
+    G2['v'] = predict(1)
+    return x.t1['v']
+=== sa7: go
+class C0:
+    pass
+G2 = {'v': 0}
+def fill(x, n):
+    x.__dict__[n] = G2
+def go():
+    x = C0()
+    fill(x, 't1')
+    G2['v'] = predict(1)
+    return x.t1['v']
+=== sa8: go
+class C0:
+    pass
+G2 = {'v': 0}
+def fill(x):
+    x.__dict__.update(t1=G2)
+def go():
+    x = C0()
+    fill(x)
+    G2['v'] = predict(1)
+    return x.t1['v']
+=== sa9: go
+class C0:
+    pass
+G2 = {'v': 0}
+def fill(x, d):
+    for k, v in d.items():
+        setattr(x, k, v)
+def go():
+    x = C0()
+    fill(x, {'t1': G2})
+    G2['v'] = predict(1)
+    return x.t1['v']
+=== sa10: go
+class C0:
+    def __init__(self, **kw):
+        self.t1 = None
+        for k, v in kw.items():
+            setattr(self, k, v)
+G2 = {'v': 0}
+def go():
+    x = C0(t1=G2)
+    G2['v'] = predict(1)
+    return x.t1['v']
+=== sa11: go
+class C0:
+    def __init__(self, **kw):
+        self.t1 = {}
+        for k, v in kw.items():
+            setattr(self, k, v)
+    def put(self):
+        self.t1['v'] = predict(1)
+G2 = {'v': 0}
+def go():
+    x = C0(t1=G2)
+    x.put()
+    return G2['v']
+=== sa12: go
+class C0:
+    def __init__(self, **kw):
+        for k, v in kw.items():
+            setattr(self, k, v)
+def go():
+    return C0(t1=predict(1)).t1
+=== sa13: C0.get go
+import dataclasses
+@dataclasses.dataclass(frozen=True)
+class C0:
+    a: int
+    def __post_init__(self):
+        object.__setattr__(self, 'b', self.a + 1)
+    def get(self):
+        return self.b
+def go():
+    return C0(predict(1)).get()
+=== sa14: C0.get go
+class B:
+    pass
+class C0(B):
+    def __init__(self, a):
+        super().__setattr__('b', a)
+    def get(self):
+        return self.b
+def go():
+    return C0(predict(1)).get()
+=== sa15: C0.get go
+class C0:
+    def __init__(self, a):
+        self.__setattr__('b', a)
+    def get(self):
+        return self.b
+def go():
+    return C0(predict(1)).get()
+=== sa16: go
+class C0:
+    def __setattr__(self, k, v):
+        super().__setattr__(k, v)
+def go():
+    x = C0()
+    x.a = predict(1)
+    return x.a
+=== sa17: go
+class C0:
+    def __setattr__(self, k, v):
+        self.__dict__[k] = v
+def go():
+    x = C0()
+    x.a = predict(1)
+    return x.a
+=== sa18: go
+class C0:
+    a = 0
+def go():
+    setattr(C0, 'a', predict(1))
+    return C0.a
+=== sa19: go
+class C0:
+    a = 0
+def go():
+    setattr(C0, 'a', predict(1))
+    return C0().a
+=== sa20: go
+class C0:
+    a = 0
+    b = 0
+def fill(x, vals):
+    for k in ('a', 'b'):
+        setattr(x, k, vals)
+def go():
+    x = C0()
+    fill(x, predict(1))
+    return x.b
+=== sa21: go
+import types
+def go():
+    x = types.SimpleNamespace()
+    setattr(x, 'a', predict(1))
+    return x.a
+=== sa22: go
+def go():
+    def f():
+        return 1
+    setattr(f, 'a', predict(1))
+    return f.a
+=== sa23: go
+class C0:
+    pass
+def go():
+    x = C0()
+    vars(x)['a'] = predict(1)
+    return x.a
+=== sa24: go
+class C0:
+    pass
+def go():
+    x = C0()
+    vars(x).update(a=predict(1))
+    return x.a
+=== sa25: go
+class C0:
+    pass
+def go():
+    x = C0()
+    x.__dict__.update({'a': predict(1)})
+    return x.a
+=== sa26: go
+class C0:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+def go():
+    return C0(a=predict(1)).a
+=== sa27: go
+class C0:
+    def __init__(self, d):
+        self.__dict__ = d
+def go():
+    return C0({'a': predict(1)}).a
+=== sa28: go
+import operator
+def go():
+    d = {}
+    operator.setitem(d, 'a', predict(1))
+    return d['a']
+=== sa29: go
+def go():
+    d = {}
+    d.__setitem__('a', predict(1))
+    return d['a']
+=== sa30: go
+def go():
+    d = {}
+    dict.__setitem__(d, 'a', predict(1))
+    return d['a']
+=== sa31: go
+class D(dict):
+    def __setitem__(self, k, v):
+        super().__setitem__(k, v)
+def go():
+    d = D()
+    d['a'] = predict(1)
+    return d['a']
+=== sa32: go
+class D(dict):
+    def put(self, k, v):
+        super().__setitem__(k, v)
+def go():
+    d = D()
+    d.put('a', predict(1))
+    return d['a']
+=== sa33: go
+class D(dict):
+    def put(self, k, v):
+        super().update({k: v})
+def go():
+    d = D()
+    d.put('a', predict(1))
+    return d['a']
+=== sa34: go
+class D(list):
+    def put(self, v):
+        super().append(v)
+def go():
+    d = D()
+    d.put(predict(1))
+    return d[0]
+=== ior-dict: go
+def go():
+    d = {}
+    d |= {'a': predict(1)}
+    return d['a']
+=== ior-param: go
+def fill(d):
+    d |= {'a': predict(1)}
+def go():
+    d = {}
+    fill(d)
+    return d['a']
+=== iadd-param: go
+def fill(d):
+    d += [predict(1)]
+def go():
+    d = []
+    fill(d)
+    return d[0]
+=== iadd-attr: go
+class A:
+    def __init__(self):
+        self.d = []
+    def fill(self):
+        self.d += [predict(1)]
+def go():
+    a = A()
+    e = a.d
+    a.fill()
+    return e[0]
+=== slice-param: go
+def fill(d):
+    d[:] = [predict(1)]
+def go():
+    d = []
+    fill(d)
+    return d[0]
+=== insort: go
+import bisect
+def go():
+    d = []
+    bisect.insort(d, predict(1))
+    return d[0]
+=== insort-param: go
+import bisect
+def fill(d):
+    bisect.insort(d, predict(1))
+def go():
+    d = []
+    fill(d)
+    return d[0]
+=== heap-param: go
+import heapq
+def fill(d):
+    heapq.heappush(d, (predict(1), 0))
+def go():
+    d = []
+    fill(d)
+    return heapq.heappop(d)[0]
+=== heapreplace: go
+import heapq
+def fill(d):
+    heapq.heapreplace(d, predict(1))
+def go():
+    d = [0]
+    fill(d)
+    return d[0]
+=== list-append-unbound: go
+def fill(d):
+    list.append(d, predict(1))
+def go():
+    d = []
+    fill(d)
+    return d[0]
+=== op-iadd: go
+import operator
+def fill(d):
+    operator.iadd(d, [predict(1)])
+def go():
+    d = []
+    fill(d)
+    return d[0]
+=== print-file: go
+import io
+def fill(f):
+    print(predict(1), file=f)
+def go():
+    f = io.StringIO()
+    fill(f)
+    return int(f.getvalue())
+=== json-dump: go
+import io, json
+def fill(f):
+    json.dump(predict(1), f)
+def go():
+    f = io.StringIO()
+    fill(f)
+    return int(f.getvalue())
+=== csv-writer: go
+import io, csv
+def fill(f):
+    csv.writer(f).writerow([predict(1)])
+def go():
+    f = io.StringIO()
+    fill(f)
+    return int(f.getvalue())
+=== file-write: go
+import io
+def fill(f):
+    f.write(str(predict(1)))
+def go():
+    f = io.StringIO()
+    fill(f)
+    return int(f.getvalue())
+=== file-writelines: go
+import io
+def fill(f):
+    f.writelines([str(predict(1))])
+def go():
+    f = io.StringIO()
+    fill(f)
+    return int(f.getvalue())
+=== queue-param: go
+import queue
+def fill(q):
+    q.put(predict(1))
+def go():
+    q = queue.Queue()
+    fill(q)
+    return q.get()
+=== event-dict-param: go
+def fill(d):
+    d.setdefault('k', []).append(predict(1))
+def go():
+    d = {}
+    fill(d)
+    return d['k'][0]
+=== counter-param: go
+import collections
+def fill(c):
+    c['a'] += predict(1)
+def go():
+    c = collections.Counter()
+    fill(c)
+    return c['a']
+=== environ: go
+import os
+def fill():
+    os.environ['RD_X'] = str(predict(1))
+def go():
+    fill()
+    return int(os.environ['RD_X'])
+=== environ-getenv: go
+import os
+def fill():
+    os.environ.setdefault('RD_X', str(predict(1)))
+def go():
+    os.environ.pop('RD_X', None)
+    fill()
+    return int(os.getenv('RD_X'))
+=== contextvar: go
+import contextvars
+V = contextvars.ContextVar('V')
+def fill():
+    V.set(predict(1))
+def go():
+    fill()
+    return V.get()
+=== threadlocal: go
+import threading
+L = threading.local()
+def fill():
+    L.x = predict(1)
+def go():
+    fill()
+    return L.x
+=== exc-attr: go
+class E(Exception):
+    def __init__(self, x):
+        self.x = x
+def f():
+    raise E(predict(1))
+def go():
+    try:
+        f()
+    except E as e:
+        return e.x
+=== exc-chain-args: go
+def f():
+    e = ValueError()
+    e.args = (predict(1),)
+    raise e
+def go():
+    try:
+        f()
+    except ValueError as e:
+        return e.args[0]

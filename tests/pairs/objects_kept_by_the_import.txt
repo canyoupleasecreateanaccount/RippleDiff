@@ -1,0 +1,457 @@
+Objects whose methods the import calls keep the attributes these calls cannot change.
+=== base dep.py
+import functools
+import re
+from dataclasses import dataclass, field
+
+LOG = []
+
+
+class Reg:
+    kinds = []
+
+    def __init__(self, name):
+        self.name = name
+        self.items = {}
+        self.order = []
+        self.last = None
+        self.count = 0
+        self.pat = re.compile(r"\w+")
+
+    def add(self, key):
+        def deco(f):
+            self.items[key] = f
+            return f
+        return deco
+
+    def push(self, x):
+        self.order.append(x)
+
+    def note(self, x):
+        self.last = x
+        self.count += 1
+        return x
+
+    def both(self, x):
+        self.push(x)
+        return self.note(x)
+
+    def peek(self, k, d=None):
+        return self.items.get(k, d)
+
+    def label(self, s):
+        return f"{self.name}:{s}"
+
+    def words(self, s):
+        return self.pat.findall(s) + [self.name.upper()]
+
+    def give(self):
+        return self.order
+
+    def handle(self, f):
+        LOG.append(f)
+        return f
+
+    def kind(self, k):
+        self.kinds.append(k)
+
+    def me(self):
+        return self
+
+    @property
+    def size(self):
+        self.count += 1
+        return len(self.items)
+
+    def read_size(self, f):
+        if self.size:
+            pass
+        return f
+
+    def set_dict(self, f):
+        self.__dict__["last"] = 7
+        return f
+
+    def set_attr(self, f):
+        setattr(self, "last", 8)
+        return f
+
+    def alias(self, f):
+        me = self
+        me.last = 9
+        return f
+
+    def tag(self, s):
+        def deco(f):
+            @functools.wraps(f)
+            def inner(*a):
+                return self.label(s), f(*a)
+            return inner
+        return deco
+
+
+@dataclass
+class Conf:
+    name: str = "c"
+    vals: list = field(default_factory=list)
+
+    def put(self, v):
+        self.vals += [v]
+        return self
+
+    def show(self, s):
+        return self.name + s
+
+
+class Sub(Reg):
+    def note(self, x):
+        self.order = [x]
+        return super().note(x)
+
+    def quiet(self, x):
+        return self.label(x)
+
+
+r1 = Reg("r1")
+r2 = Reg("r2")
+r3 = Reg("r3")
+r4 = Reg("r4")
+r5 = Reg("r5")
+r6 = Reg("r6")
+r7 = Reg("r7")
+r8 = Reg("r8")
+r9 = Reg("r9")
+r10 = Reg("r10")
+r11 = Reg("r11")
+r12 = Reg("r12")
+r13 = Reg("r13")
+s1 = Sub("s1")
+s2 = Sub("s2")
+c1 = Conf()
+c2 = Conf("z")
+=== base m.py
+import dep
+from dep import LOG, Reg, c1, c2, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, s1, s2
+
+
+@r1.add("a")
+def fa(x):
+    return x
+
+
+r2.push(5)
+r3.both(6)
+A4 = r4.label("q")
+W4 = r4.words("a b")
+r5.give().append(3)
+r5.give()
+
+
+@r6.handle
+def f6(x):
+    return x
+
+
+r7.kind("k")
+r8.me().push(1)
+
+
+@r9.read_size
+def f9():
+    return 1
+
+
+@r10.set_dict
+def f10():
+    return 1
+
+
+@r11.set_attr
+def f11():
+    return 1
+
+
+@r12.alias
+def f12():
+    return 1
+
+
+@r13.tag("t")
+def f13(x):
+    return x
+
+
+@dep.r4.tag("u")
+def f14(x):
+    return x
+
+
+s1.note(4)
+Q2 = s2.quiet("w")
+c1.put(1)
+c1.put(2)
+S2 = c2.show("!")
+
+
+def e1():
+    return sorted(r1.items), r1.name, r1.peek("zz", 4), limit()
+
+
+def e2():
+    return r2.order, r2.name, limit()
+
+
+def e3():
+    return r3.order, r3.last, r3.count, r3.name, limit()
+
+
+def e4():
+    return r4.order, r4.items, r4.name, A4, W4, limit()
+
+
+def e5():
+    return r5.order, limit()
+
+
+def e6():
+    return len(LOG), r6.name, r6.items, limit()
+
+
+def e7():
+    return r7.kinds, Reg.kinds, r7.order, limit()
+
+
+def e8():
+    return r8.order, limit()
+
+
+def e9():
+    return r9.count, r9.name, limit()
+
+
+def e10():
+    return r10.last, limit()
+
+
+def e11():
+    return r11.last, limit()
+
+
+def e12():
+    return r12.last, limit()
+
+
+def e13():
+    return f13(2), r13.items, r13.count, limit()
+
+
+def e14():
+    return f14(2), limit()
+
+
+def e15():
+    return s1.order, s1.last, limit()
+
+
+def e16():
+    return s2.order, s2.last, Q2, limit()
+
+
+def e17():
+    return c1.vals, c1.name, limit()
+
+
+def e18():
+    return c2.vals, S2, c2, limit()
+
+
+def e19():
+    return r1.name, r2.name, limit()
+
+
+def e20():
+    r2.push(8)
+    return r2.name, limit()
+
+
+def e21():
+    r4.push(8)
+    return r4.order, limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import dep
+from dep import LOG, Reg, c1, c2, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, s1, s2
+
+
+@r1.add("a")
+def fa(x):
+    return x
+
+
+r2.push(5)
+r3.both(6)
+A4 = r4.label("q")
+W4 = r4.words("a b")
+r5.give().append(3)
+r5.give()
+
+
+@r6.handle
+def f6(x):
+    return x
+
+
+r7.kind("k")
+r8.me().push(1)
+
+
+@r9.read_size
+def f9():
+    return 1
+
+
+@r10.set_dict
+def f10():
+    return 1
+
+
+@r11.set_attr
+def f11():
+    return 1
+
+
+@r12.alias
+def f12():
+    return 1
+
+
+@r13.tag("t")
+def f13(x):
+    return x
+
+
+@dep.r4.tag("u")
+def f14(x):
+    return x
+
+
+s1.note(4)
+Q2 = s2.quiet("w")
+c1.put(1)
+c1.put(2)
+S2 = c2.show("!")
+
+
+def e1():
+    return sorted(r1.items), r1.name, r1.peek("zz", 4), limit()
+
+
+def e2():
+    return r2.order, r2.name, limit()
+
+
+def e3():
+    return r3.order, r3.last, r3.count, r3.name, limit()
+
+
+def e4():
+    return r4.order, r4.items, r4.name, A4, W4, limit()
+
+
+def e5():
+    return r5.order, limit()
+
+
+def e6():
+    return len(LOG), r6.name, r6.items, limit()
+
+
+def e7():
+    return r7.kinds, Reg.kinds, r7.order, limit()
+
+
+def e8():
+    return r8.order, limit()
+
+
+def e9():
+    return r9.count, r9.name, limit()
+
+
+def e10():
+    return r10.last, limit()
+
+
+def e11():
+    return r11.last, limit()
+
+
+def e12():
+    return r12.last, limit()
+
+
+def e13():
+    return f13(2), r13.items, r13.count, limit()
+
+
+def e14():
+    return f14(2), limit()
+
+
+def e15():
+    return s1.order, s1.last, limit()
+
+
+def e16():
+    return s2.order, s2.last, Q2, limit()
+
+
+def e17():
+    return c1.vals, c1.name, limit()
+
+
+def e18():
+    return c2.vals, S2, c2, limit()
+
+
+def e19():
+    return r1.name, r2.name, limit()
+
+
+def e20():
+    r2.push(8)
+    return r2.name, limit()
+
+
+def e21():
+    r4.push(8)
+    return r4.order, limit()
+
+
+def limit():
+    return 2
+=== expect
+m.e1: output_changed
+m.e2: output_changed
+m.e3: output_changed
+m.e4: output_changed
+m.e5: output_changed
+m.e6: output_changed
+m.e7: output_changed
+m.e8: output_changed
+m.e9: output_changed
+m.e10: output_changed
+m.e11: output_changed
+m.e12: output_changed
+m.e13: output_changed
+m.e14: output_changed
+m.e15: output_changed
+m.e16: output_changed
+m.e17: output_changed
+m.e18: output_changed
+m.e19: output_changed
+m.e20: output_changed
+m.e21: output_changed

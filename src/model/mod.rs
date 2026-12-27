@@ -1,4 +1,4 @@
-//! Public report model (`analysis.json`), schema version 0.7.
+//! Public report model (`analysis.json`), schema version 0.9.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.7";
+pub const SCHEMA_VERSION: &str = "0.9";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -132,7 +132,7 @@ pub struct Snapshots {
     pub after: SnapshotGraph,
 }
 
-#[derive(Serialize, Debug, Default)]
+#[derive(Clone, Serialize, Debug, Default)]
 pub struct SnapshotGraph {
     pub sha: String,
     pub nodes: Vec<Node>,
@@ -169,7 +169,7 @@ pub enum EdgeKind {
     ReturnToCall,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Resolution {
     Resolved,
@@ -272,6 +272,10 @@ pub struct ChangedSymbol {
     pub status: ChangeStatus,
     pub before_id: Option<String>,
     pub after_id: Option<String>,
+    /// Only a docstring or an annotation differs, and none of the analyzed
+    /// code reads those: what runs is the same in both versions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_code: bool,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -410,8 +414,33 @@ pub struct Completeness {
     pub reasons: Vec<String>,
     /// Gaps elsewhere in the repository that cannot reach the change.
     pub notes: Vec<String>,
+    /// How much of the changed flow the analysis follows.
+    pub flow: FlowFollowed,
     pub before: Counts,
     pub after: Counts,
+}
+
+/// The functions of the analyzed code (not tests, examples, docs or
+/// benchmarks) that are changed or that the changed values reach, and how
+/// many of them the value flow follows fully: no write of a changed value
+/// it stops at and no construct it does not model. A partial report with
+/// one function of many not followed differs from one with most of them.
+#[derive(Serialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FlowFollowed {
+    pub functions: u64,
+    pub followed: u64,
+}
+
+/// `", the flow follows N of M function(s) fully"` for a partial status
+/// when some functions are followed; empty otherwise.
+pub fn followed_text(flow: &FlowFollowed) -> String {
+    if flow.functions == 0 || flow.followed == flow.functions {
+        return String::new();
+    }
+    format!(
+        ", the value flow follows {} of the {} function(s) the change concerns fully",
+        flow.followed, flow.functions
+    )
 }
 
 /// A Python value as reported: type name and `repr` (a string, so large or
@@ -428,8 +457,8 @@ pub struct TypedValue {
     /// The member symbol of an `enum` value, e.g. `shop.models.Color.RED`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
-    /// A `list`, `tuple`, `dict` or object as scenario JSON text (text keeps
-    /// `1.0` apart from `1`, which a parsed JSON number would not).
+    /// A `list`, `tuple`, `dict`, object or class as scenario JSON text (text
+    /// keeps `1.0` apart from `1`, which a parsed JSON number would not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub json: Option<String>,
 }
@@ -454,6 +483,10 @@ impl TypedValue {
                 Value::Enum(m) => Some(m.symbol()),
                 Value::Object(o) => Some(o.class.clone()),
                 Value::New(n) => Some(n.class.clone()),
+                // The `def` a function value runs (not a lambda or builtin).
+                Value::Func(f) if f.lambda.is_none() && !f.symbol.starts_with("<builtin>.") => {
+                    Some(f.symbol.clone())
+                }
                 _ => None,
             },
             json: match v {
@@ -466,6 +499,7 @@ impl TypedValue {
                 | Value::Date(_)
                 | Value::DateTime(_)
                 | Value::Bytes(_)
+                | Value::Class(_)
                 | Value::TimeDelta(_) => crate::simulation::representable(v)
                     .then(|| crate::simulation::to_json(v).to_string()),
                 _ => None,
@@ -555,11 +589,52 @@ pub struct SideRun {
     /// arguments) of the values it is about.
     #[serde(skip)]
     pub questions: Vec<(String, Vec<String>)>,
+    /// The answers the run made up for questions no stub answers (only
+    /// when exploration asks for them).
+    #[serde(skip)]
+    pub made_answers: Vec<(String, bool)>,
     /// What the answered questions mean, where it is plain (`x == 200`,
     /// `x is None`, `bool(x)`), so exploration can tell whether the
     /// answers of both versions fit one value.
     #[serde(skip)]
     pub facts: Vec<QuestionFact>,
+    /// The conditions the run decided, in order, before it took any value
+    /// given for something outside the analyzed code (a stub's value or a
+    /// question's answer): each node (without the snapshot prefix of its
+    /// id) and its truth value. They follow from the inputs and the code
+    /// alone.
+    #[serde(skip)]
+    pub known_conditions: Vec<(String, bool)>,
+    /// How many of them the constructors of the inputs decided, before the
+    /// run of the entry.
+    #[serde(skip)]
+    pub built_conditions: usize,
+    /// The run took no value given for something outside the analyzed
+    /// code: its outcome follows from the inputs and the code alone.
+    #[serde(skip)]
+    pub assumes_nothing: bool,
+    /// With the answers of this run a module of the analyzed code cannot be
+    /// imported: there is no such run.
+    #[serde(skip)]
+    pub impossible: bool,
+    /// Plain values the run looked up in a container or compared with
+    /// another one (only the first few).
+    #[serde(skip)]
+    pub lookups: Vec<Lookup>,
+    /// The attribute or name of a module that held the `None` the run
+    /// failed on.
+    #[serde(skip)]
+    pub none_place: Option<String>,
+}
+
+/// A plain value looked up in a container (`HANDLERS[kind]`, `kind in
+/// KINDS`), or compared with another one.
+#[derive(Debug, Clone)]
+pub struct Lookup {
+    pub key: crate::languages::python::value::Value,
+    pub found: bool,
+    /// The plain values that are there.
+    pub keys: Vec<crate::languages::python::value::Value>,
 }
 
 /// A plain value that a question compares a value from outside with.
@@ -602,6 +677,28 @@ impl Lit {
         })
     }
 
+    /// Where this value stands to another number or text; `None` for
+    /// values Python does not order.
+    fn order(&self, other: &Lit) -> Option<std::cmp::Ordering> {
+        use Lit::*;
+        let whole = |l: &Lit| match l {
+            Bool(b) => Some(i64::from(*b)),
+            Int(i) => Some(*i),
+            _ => Option::None,
+        };
+        let number = |l: &Lit| match l {
+            Float(f) => Some(*f),
+            l => whole(l).map(|i| i as f64),
+        };
+        if let (Str(a), Str(b)) = (self, other) {
+            return Some(a.cmp(b));
+        }
+        if let (Some(a), Some(b)) = (whole(self), whole(other)) {
+            return Some(a.cmp(&b));
+        }
+        number(self)?.partial_cmp(&number(other)?)
+    }
+
     /// Python's truth value, where it is certain.
     pub fn truthy(&self) -> Option<bool> {
         match self {
@@ -615,6 +712,36 @@ impl Lit {
     }
 }
 
+/// `<`, `<=`, `>` and `>=`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Order {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl Order {
+    /// `a < b` as `b > a`.
+    pub fn turned(self) -> Order {
+        match self {
+            Order::Lt => Order::Gt,
+            Order::Le => Order::Ge,
+            Order::Gt => Order::Lt,
+            Order::Ge => Order::Le,
+        }
+    }
+
+    fn holds(self, of: std::cmp::Ordering) -> bool {
+        match self {
+            Order::Lt => of.is_lt(),
+            Order::Le => of.is_le(),
+            Order::Gt => of.is_gt(),
+            Order::Ge => of.is_ge(),
+        }
+    }
+}
+
 /// What a question asks about a value from outside.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Fact {
@@ -622,6 +749,11 @@ pub enum Fact {
     Eq(Lit),
     /// `bool(x)`.
     Truthy,
+    /// `x < lit` and the like, with a number or a text.
+    Order(Order, Lit),
+    /// `x < y` and the like, `None` for `x == y`, of two values from
+    /// outside; the fact is about the pair.
+    Than(Option<Order>),
 }
 
 /// An answered question with its meaning and answer.
@@ -636,40 +768,190 @@ pub struct QuestionFact {
 
 /// Whether some value answers all `facts` (about one value) as they were
 /// answered: `Some(false)` when they contradict each other (`x == 1` and
-/// `x == 2`, or `x == 0` and `bool(x)`), `None` when it is not certain.
+/// `x == 2`, `x == 0` and `bool(x)`, `x > 3` and `x < 2`), `None` when it is
+/// not certain. A value that was ordered against numbers is taken to be a
+/// number, one ordered against texts a text; NaN is left out.
 pub fn facts_fit(facts: &[&QuestionFact]) -> Option<bool> {
+    if facts.iter().any(|f| matches!(f.fact, Fact::Than(_))) {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        // Two values that can be ordered are less, equal or greater.
+        return Some([Less, Equal, Greater].into_iter().any(|of| {
+            facts.iter().all(|f| match f.fact {
+                Fact::Than(Some(op)) => op.holds(of) == f.answer,
+                Fact::Than(None) => of.is_eq() == f.answer,
+                _ => true,
+            })
+        }));
+    }
     let equal = facts.iter().find_map(|f| match &f.fact {
         Fact::Eq(lit) if f.answer => Some(lit),
         _ => None,
     });
+    if let Some(v) = equal {
+        return answers_hold(v, facts);
+    }
+    let whole = facts.first().is_some_and(|f| is_whole(&f.about));
+    let ordered = facts.iter().find_map(|f| match &f.fact {
+        Fact::Order(_, lit) => Some(lit),
+        _ => None,
+    });
+    let falsy = facts
+        .iter()
+        .any(|f| matches!(f.fact, Fact::Truthy) && !f.answer);
+    if whole || ordered.is_some() {
+        let text = matches!(ordered, Some(Lit::Str(_)));
+        if falsy {
+            let zero = match text {
+                true => Lit::Str(String::new()),
+                false => Lit::Int(0),
+            };
+            return answers_hold(&zero, facts);
+        }
+        return within_bounds(facts, whole, text);
+    }
     // Without an equality that holds, some other value fits: equal to none
     // of the literals, with either truth value. A false value that is not
     // a false literal it was compared with (`not x` but `x != ""`) needs
     // another type than the literal (`0`, `None`, `[]`), which the outside
     // code may never return: not certain.
-    let Some(v) = equal else {
-        let falsy = facts
-            .iter()
-            .any(|f| matches!(f.fact, Fact::Truthy) && !f.answer);
-        let unequal_falsy = facts
-            .iter()
-            .any(|f| matches!(&f.fact, Fact::Eq(lit) if !f.answer && lit.truthy() == Some(false)));
-        return if falsy && unequal_falsy {
-            None
-        } else {
-            Some(true)
-        };
-    };
+    let unequal_falsy = facts
+        .iter()
+        .any(|f| matches!(&f.fact, Fact::Eq(lit) if !f.answer && lit.truthy() == Some(false)));
+    if falsy && unequal_falsy {
+        None
+    } else {
+        Some(true)
+    }
+}
+
+/// Whether the value named so is a whole number from zero up: `len(x)`.
+fn is_whole(about: &str) -> bool {
+    about.starts_with("len(") && about.ends_with(')')
+}
+
+/// Whether `v` answers all `facts` as they were answered.
+fn answers_hold(v: &Lit, facts: &[&QuestionFact]) -> Option<bool> {
     for f in facts {
         let holds = match &f.fact {
             Fact::Eq(lit) => v.equals(lit)?,
             Fact::Truthy => v.truthy()?,
+            Fact::Order(_, Lit::Enum(_)) | Fact::Than(_) => return None,
+            Fact::Order(op, lit) => match (v, v.order(lit)) {
+                (Lit::Enum(_), _) => return None,
+                (_, Some(of)) => op.holds(of),
+                // `None < 5` raises: neither answer is one.
+                (_, None) => return Some(false),
+            },
         };
         if holds != f.answer {
             return Some(false);
         }
     }
     Some(true)
+}
+
+/// The same for a number (`whole`: one like `len(x)`) or a text that equals
+/// none of the literals and is not false: whether the answers about its
+/// order leave room for one.
+fn within_bounds(facts: &[&QuestionFact], whole: bool, text: bool) -> Option<bool> {
+    // The bounds, and whether the bound itself is left out.
+    let mut low: Option<(&Lit, bool)> = None;
+    let mut high: Option<(&Lit, bool)> = None;
+    let mut out: Vec<&Lit> = Vec::new();
+    let zero = Lit::Int(0);
+    if whole {
+        low = Some((&zero, false));
+    }
+    for f in facts {
+        let (op, lit) = match &f.fact {
+            Fact::Order(op, lit) => (*op, lit),
+            Fact::Eq(lit) => {
+                out.push(lit);
+                continue;
+            }
+            Fact::Truthy => {
+                out.push(&zero);
+                continue;
+            }
+            Fact::Than(_) => return None,
+        };
+        if matches!(lit, Lit::Str(_)) != text || lit.order(lit).is_none() {
+            return None;
+        }
+        // `not x < 5` is `x >= 5`.
+        let (up, open) = match (op, f.answer) {
+            (Order::Lt, true) | (Order::Ge, false) => (true, true),
+            (Order::Le, true) | (Order::Gt, false) => (true, false),
+            (Order::Gt, true) | (Order::Le, false) => (false, true),
+            (Order::Ge, true) | (Order::Lt, false) => (false, false),
+        };
+        let bound = if up { &mut high } else { &mut low };
+        let tighter = bound.is_none_or(|(old, old_open)| {
+            let of = lit.order(old);
+            let of = if up { of.map(|o| o.reverse()) } else { of };
+            of.is_some_and(|o| o.is_gt() || (o.is_eq() && open && !old_open))
+        });
+        if tighter {
+            *bound = Some((lit, open));
+        }
+    }
+    let excluded = |v: &Lit| {
+        out.iter()
+            .any(|lit| lit.equals(v) == Some(true) || (**lit == zero && v.truthy() == Some(false)))
+    };
+    if let (Some((l, l_open)), Some((h, h_open))) = (low, high) {
+        let of = l.order(h)?;
+        if of.is_gt() || (of.is_eq() && (l_open || h_open || excluded(l))) {
+            return Some(false);
+        }
+        if of.is_eq() || text {
+            return Some(true);
+        }
+    }
+    if text {
+        return Some(true);
+    }
+    // Between two whole numbers (`x > 3`, `x < 4`) only a fraction fits,
+    // which the outside code may never return.
+    let nearest = |(v, open): (&Lit, bool), up: bool| -> Option<i64> {
+        let step = |i: i64| {
+            if up {
+                i.checked_sub(1)
+            } else {
+                i.checked_add(1)
+            }
+        };
+        match v {
+            Lit::Int(i) if open => step(*i),
+            Lit::Int(i) => Some(*i),
+            Lit::Bool(b) if open => step(i64::from(*b)),
+            Lit::Bool(b) => Some(i64::from(*b)),
+            Lit::Float(f) if f.abs() < 1e15 => {
+                let near = if up { f.floor() } else { f.ceil() } as i64;
+                if open && near as f64 == *f {
+                    step(near)
+                } else {
+                    Some(near)
+                }
+            }
+            _ => None,
+        }
+    };
+    let (Some(l), Some(h)) = (low, high) else {
+        return Some(true);
+    };
+    let (Some(first), Some(last)) = (nearest(l, false), nearest(h, true)) else {
+        return None;
+    };
+    const FEW: i64 = 64;
+    let none_left =
+        last < first || (last - first < FEW && (first..=last).all(|i| excluded(&Lit::Int(i))));
+    match none_left {
+        true if whole => Some(false),
+        true if matches!(l.0, Lit::Float(_)) || matches!(h.0, Lit::Float(_)) => Some(true),
+        true => None,
+        false => Some(true),
+    }
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -708,7 +990,16 @@ pub struct ResultComparison {
     /// Why two returned values could not be compared (not serialized; an
     /// exploration case reports it as its `unknown_reason`).
     #[serde(skip)]
-    pub not_comparable: Option<&'static str>,
+    pub not_comparable: Option<String>,
+    /// How the versions surely use code outside the repository differently,
+    /// where that is why the values could not be compared (not serialized,
+    /// see `ExploreCase::outside_changed`).
+    #[serde(skip)]
+    pub outside_change: Option<String>,
+    /// What the versions did differently outside the repository although
+    /// they gave the same (not serialized, see `ExploreCase::outside_changed`).
+    #[serde(skip)]
+    pub other_deeds: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -723,6 +1014,20 @@ pub struct ScenarioRun {
     pub comparisons: Vec<CellComparison>,
     /// What the results rely on: stubs, defaults, differing stub calls.
     pub assumptions: Vec<String>,
+    /// The versions differ in one order of a set and not in another one.
+    #[serde(skip)]
+    pub by_set_order: bool,
+    /// Only one version raises, and the other called no outside code that
+    /// this one had not called too.
+    #[serde(skip)]
+    pub shared_calls: bool,
+    /// Else the first one only it called, as shown to a reader.
+    #[serde(skip)]
+    pub lone_call: Option<String>,
+    /// The questions the comparison of the results took answers to: is what
+    /// one version got from outside the plain value the other gives.
+    #[serde(skip)]
+    pub settled_by: Vec<String>,
 }
 
 /// Changed symbols whose impact scopes overlap, reviewed together.
@@ -772,6 +1077,14 @@ pub struct CaseResult {
 #[derive(Serialize, Debug, Clone)]
 pub struct ExploreCase {
     pub inputs: BTreeMap<String, TypedValue>,
+    /// What the entry returned was called with these inputs, then what
+    /// that returned with the next ones: `before` and `after` are what the
+    /// last call gave (a factory or decorator and the function it makes).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub then_call: Vec<BTreeMap<String, TypedValue>>,
+    /// The scenario the case ran, for Explore's own use.
+    #[serde(skip)]
+    pub scenario: Option<Box<CaseScenario>>,
     /// Values of `field` dimensions (`order.status`), also part of `inputs`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub fields: BTreeMap<String, TypedValue>,
@@ -797,6 +1110,57 @@ pub struct ExploreCase {
     /// value was answered by a generated stub. The outcome holds only
     /// under the assumptions listed in docs/SIMULATION.md.
     pub external: bool,
+    /// Both versions ran to the end and use code outside the analyzed
+    /// repository, or a function whose result a stub gives, differently:
+    /// another call, other arguments, or a decision about another outside
+    /// value (`difference` says which). What they give or do there depends
+    /// on that code, so nothing else is said about the case.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside_changed: bool,
+    /// What differs when the returned values are equal but the case still
+    /// counts as an output change (an argument the function leaves
+    /// different, such as `self` after `__init__`), or how the versions use
+    /// outside code differently (`outside_changed`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub difference: Option<String>,
+    /// The same outcome, after the versions did something else outside: the
+    /// case becomes `outside_changed` once the rounds are over.
+    #[serde(skip)]
+    pub other_deeds: Option<String>,
+    /// Functions the change reaches that a stub stood in for.
+    #[serde(skip)]
+    pub hidden: Vec<String>,
+    /// How far a changed output or error can be trusted, for cases that
+    /// have one (docs/SIMULATION.md, "Confidence of a finding").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<Confidence>,
+    /// Why the case has its confidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence_reason: Option<String>,
+}
+
+/// The scenario an Explore case ran, as scenario JSON values.
+#[derive(Debug, Clone, Default)]
+pub struct CaseScenario {
+    pub entry: String,
+    pub inputs: BTreeMap<String, serde_json::Value>,
+    pub stubs: BTreeMap<String, serde_json::Value>,
+    pub then_call: Vec<BTreeMap<String, serde_json::Value>>,
+}
+
+/// How far a changed output or error of an Explore case can be trusted.
+/// Of 120 findings of the pilot checked by hand, all high ones, 80% of the
+/// medium ones and 39% of the low ones were real (docs/PILOT.md).
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    /// A made-up value of the wrong kind may have caused it, or only an
+    /// error changed past code outside the repository.
+    Low,
+    Medium,
+    /// No inputs were made up, or the returned value changed without
+    /// relying on code outside the repository.
+    High,
 }
 
 #[derive(Serialize, Debug, Clone, Default)]
@@ -808,9 +1172,21 @@ pub struct ExploreCounts {
     pub branch_changed: u32,
     pub error_changed: u32,
     pub unknown: u32,
+    /// Cases in which the versions use code outside the analyzed
+    /// repository differently (`outside_changed` of a case).
+    pub outside_changed: u32,
     /// Cases that are not unknown and rely on code outside the analyzed
     /// repository (`external` of a case).
     pub external: u32,
+}
+
+/// Which combination of values a case ran on, whether a question held it up
+/// and whether it counts as `same`.
+#[derive(Debug, Clone, Copy)]
+pub struct RanCase {
+    pub combination: usize,
+    pub open: bool,
+    pub same: bool,
 }
 
 /// Automatically generated scenarios for one entry function.
@@ -819,16 +1195,33 @@ pub struct Exploration {
     pub entry: String,
     /// Why the entry was not explored (for example a parameter of an unsupported type).
     pub skipped: Option<String>,
+    /// Skipped because everything a call of the entry runs is the same code
+    /// in both versions: no input can tell them apart.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub same_code: bool,
     /// The entry is new in this change: each case runs the new version
     /// alone, since there is no old one, so nothing is compared. `same`
     /// counts the cases that return a value and `same_error` those that
     /// raise.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub new_code: bool,
+    /// A question about a value from outside the analyzed code held up a
+    /// case.
+    #[serde(skip)]
+    pub open_questions: bool,
+    /// The first cases all stopped on values a next round can give, so the
+    /// others were not run.
+    #[serde(skip)]
+    pub cut_short: bool,
+    /// How each of `cases` came about, while the rounds of the entry run:
+    /// the round that answers the open questions takes the other cases
+    /// over as they are.
+    #[serde(skip)]
+    pub ran: Vec<RanCase>,
     /// What is known about the entry besides its cases: what new code
     /// raises, the old and new values of names a module- or class-level
     /// change sets and the functions that read them, what a changed test
-    /// checks differently.
+    /// checks differently, why Explore stopped before the case limit.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     pub dimensions: Vec<ExploreDimension>,
@@ -843,7 +1236,11 @@ impl Exploration {
         Self {
             entry: entry.to_owned(),
             skipped: Some(reason),
+            same_code: false,
             new_code: false,
+            open_questions: false,
+            cut_short: false,
+            ran: Vec::new(),
             notes: Vec::new(),
             dimensions: Vec::new(),
             combinations: 0,
@@ -965,6 +1362,105 @@ mod fact_tests {
         assert_eq!(
             fit(&[eq(Lit::Enum("m.C.A".into()), true), eq(Lit::Int(1), false)]),
             None
+        );
+    }
+
+    #[test]
+    fn answers_about_the_order_fit_one_number_or_text() {
+        let eq = |v: i64, a: bool| fact(Fact::Eq(Lit::Int(v)), a);
+        let is = |op: Order, v: i64, a: bool| fact(Fact::Order(op, Lit::Int(v)), a);
+        let fit = |facts: &[QuestionFact]| facts_fit(&facts.iter().collect::<Vec<_>>());
+        use Order::*;
+        // `x >= 400` and not `x > 400`: 400. The other way round: nothing.
+        assert_eq!(fit(&[is(Ge, 400, true), is(Gt, 400, false)]), Some(true));
+        assert_eq!(fit(&[is(Ge, 400, false), is(Gt, 400, true)]), Some(false));
+        assert_eq!(
+            fit(&[is(Ge, 400, true), is(Gt, 400, false), eq(400, false)]),
+            Some(false)
+        );
+        assert_eq!(fit(&[is(Gt, 3, true), is(Lt, 9, true)]), Some(true));
+        assert_eq!(fit(&[is(Gt, 9, true), is(Lt, 3, true)]), Some(false));
+        // Only a fraction is above 3 and below 4.
+        assert_eq!(fit(&[is(Gt, 3, true), is(Lt, 4, true)]), None);
+        assert_eq!(
+            fit(&[
+                is(Gt, 3, true),
+                fact(Fact::Order(Lt, Lit::Float(3.5)), true)
+            ]),
+            Some(true)
+        );
+        assert_eq!(fit(&[is(Gt, 3, true), eq(5, true)]), Some(true));
+        assert_eq!(fit(&[is(Gt, 3, true), eq(2, true)]), Some(false));
+        // `None > 3` raises.
+        assert_eq!(
+            fit(&[is(Gt, 3, false), fact(Fact::Eq(Lit::None), true)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[is(Gt, 3, true), fact(Fact::Truthy, false)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[is(Lt, 3, true), fact(Fact::Truthy, false)]),
+            Some(true)
+        );
+        let text = |op: Order, v: &str, a: bool| fact(Fact::Order(op, Lit::Str(v.into())), a);
+        assert_eq!(fit(&[text(Lt, "b", true), text(Gt, "a", true)]), Some(true));
+        assert_eq!(
+            fit(&[text(Lt, "a", true), text(Gt, "b", true)]),
+            Some(false)
+        );
+        // Compared with a number and a text.
+        assert_eq!(fit(&[text(Lt, "a", true), is(Gt, 1, true)]), None);
+    }
+
+    #[test]
+    fn two_values_are_less_equal_or_greater() {
+        let than = |op: Option<Order>, a: bool| fact(Fact::Than(op), a);
+        let fit = |facts: &[QuestionFact]| facts_fit(&facts.iter().collect::<Vec<_>>());
+        let (lt, gt, le) = (Some(Order::Lt), Some(Order::Gt), Some(Order::Le));
+        assert_eq!(fit(&[than(lt, true), than(gt, true)]), Some(false));
+        assert_eq!(fit(&[than(lt, true), than(None, true)]), Some(false));
+        assert_eq!(fit(&[than(lt, false), than(gt, false)]), Some(true));
+        assert_eq!(
+            fit(&[than(lt, false), than(gt, false), than(None, false)]),
+            Some(false)
+        );
+        assert_eq!(fit(&[than(le, true), than(None, false)]), Some(true));
+        assert_eq!(
+            fit(&[than(le, true), than(None, false), than(lt, false)]),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn a_length_is_a_whole_number_from_zero() {
+        let len = |f: Fact, a: bool| QuestionFact {
+            about: "len(load()#1)".into(),
+            ..fact(f, a)
+        };
+        let is = |op: Order, v: i64, a: bool| len(Fact::Order(op, Lit::Int(v)), a);
+        let fit = |facts: &[QuestionFact]| facts_fit(&facts.iter().collect::<Vec<_>>());
+        assert_eq!(
+            fit(&[is(Order::Gt, 0, true), is(Order::Ge, 1, false)]),
+            Some(false)
+        );
+        assert_eq!(fit(&[is(Order::Lt, 0, true)]), Some(false));
+        assert_eq!(
+            fit(&[is(Order::Lt, 1, true), len(Fact::Truthy, true)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[len(Fact::Eq(Lit::Int(0)), false), len(Fact::Truthy, false)]),
+            Some(false)
+        );
+        assert_eq!(
+            fit(&[
+                len(Fact::Eq(Lit::Int(0)), false),
+                len(Fact::Eq(Lit::Int(1)), false),
+                is(Order::Lt, 2, true)
+            ]),
+            Some(false)
         );
     }
 }

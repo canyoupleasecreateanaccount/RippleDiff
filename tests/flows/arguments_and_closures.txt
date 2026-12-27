@@ -1,0 +1,281 @@
+Values given to functions other code calls, closures and defaults.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== partial-scalar: go show
+import functools
+def show(x, y):
+    return x
+def go():
+    return functools.partial(show, predict(1))(2)
+=== partial-kept: go show
+import functools
+def show(x, y):
+    return y
+def go():
+    f = functools.partial(show, 1)
+    return f(predict(1))
+=== partial-kw: go show
+from functools import partial
+def show(x, y=0):
+    return y
+def go():
+    f = partial(show, y=predict(1))
+    return f(1)
+=== partial-obj: go show
+from functools import partial
+def show(d):
+    return d['v']
+def go():
+    d = {'v': predict(1)}
+    f = partial(show, d)
+    return f()
+=== map: go show
+def show(x):
+    return x + 1
+def go():
+    return list(map(show, [predict(1)]))
+=== submit: go show
+from concurrent.futures import ThreadPoolExecutor
+def show(x):
+    return x + 1
+def go():
+    with ThreadPoolExecutor() as ex:
+        f = ex.submit(show, predict(1))
+        return f.result()
+=== thread: show
+import threading
+def show(x):
+    return x + 1
+def go():
+    t = threading.Thread(target=show, args=(predict(1),))
+    t.start()
+=== to-thread: go show
+import asyncio
+def show(x):
+    return x + 1
+async def go():
+    return await asyncio.to_thread(show, predict(1))
+=== executor: go show
+import asyncio
+def show(x):
+    return x + 1
+async def go(loop):
+    return await loop.run_in_executor(None, show, predict(1))
+=== sorted: go show
+def show(x):
+    return x + 1
+def go():
+    return sorted([predict(1), 2], key=show)
+=== reduce: go show
+from functools import reduce
+def show(a, x):
+    return x + a
+def go():
+    return reduce(show, [predict(1), 2], 0)
+=== call-later: show
+def show(x):
+    return x + 1
+def go(loop):
+    loop.call_later(5, show, predict(1))
+=== method-submit: A.go A.show
+class A:
+    def show(self, x):
+        return x + 1
+    def go(self, ex):
+        return ex.submit(self.show, predict(1)).result()
+=== lambda-given: go show
+def show(x):
+    return x + 1
+def go(ex):
+    return ex.submit(lambda: show(predict(1))).result()
+=== own-apply: apply go show
+def show(x):
+    return x + 1
+def apply(f, *a):
+    return f(*a)
+def go():
+    return apply(show, predict(1))
+=== own-apply1: apply go show
+def show(x):
+    return x + 1
+def apply(f, a):
+    return f(a)
+def go():
+    return apply(show, predict(1))
+=== star: go show
+def show(x, y):
+    return x + 1
+def go():
+    return show(*[predict(1), 2])
+=== starstar: go show
+def show(x, y):
+    return x + 1
+def go():
+    return show(**{'x': predict(1), 'y': 2})
+=== genexp: go show
+def show(xs):
+    return sum(q for q in [xs])
+def go():
+    return show(predict(1))
+=== closure: go show show.inner
+def show(x):
+    def inner():
+        return x + 1
+    return inner()
+def go():
+    return show(predict(1))
+=== closure-param: go show show.inner
+def show(x):
+    def inner(y):
+        return x + y
+    return inner(1)
+def go():
+    return show(predict(1))
+=== closure-ret: go show.inner
+def show(x):
+    def inner():
+        return x + 1
+    return inner
+def go():
+    return show(predict(1))()
+=== closure-obj: go show show.inner
+def show(d):
+    def inner():
+        return d['v'] + 1
+    return inner()
+def go():
+    d = {}
+    d['v'] = predict(1)
+    return show(d)
+=== closure-given: go show show.inner
+def show(x, run):
+    def inner():
+        return x + 1
+    return run(inner)
+def go(run):
+    return show(predict(1), run)
+=== callback-attr: A.fire go show
+class A:
+    def __init__(self, cb):
+        self.cb = cb
+    def fire(self, v):
+        return self.cb(v)
+def show(x):
+    return x + 1
+def go():
+    return A(show).fire(predict(1))
+=== ch-map: go
+def go(xs):
+    return list(map(predict, xs))
+=== ch-sorted: go
+def go(xs):
+    return sorted(xs, key=predict)
+=== ch-partial: go
+from functools import partial
+def go(xs):
+    p = partial(predict, 1)
+    return p()
+=== ch-submit: go
+def go(ex):
+    return ex.submit(predict, 1).result()
+=== ch-thread:
+import threading
+def go():
+    threading.Thread(target=predict, args=(1,)).start()
+=== ch-df: go
+def go(df):
+    return df.apply(predict)
+=== ch-own: ap go
+def ap(f):
+    return f(1)
+def go():
+    return ap(predict)
+=== ch-table: go
+OPS = {'a': predict}
+def go(k):
+    return OPS[k](1)
+=== ch-default: go
+def go(f=predict):
+    return f(1)
+=== nested-default: go go.inner
+def go():
+    x = predict(1)
+    def inner(y=x):
+        return y
+    return inner()
+=== lambda-default: go
+def go():
+    x = predict(1)
+    f = lambda y=x: y
+    return f()
+=== deco: deco.w go up
+def deco(f):
+    def w(*a):
+        return f(*a) + 1
+    return w
+@deco
+def go():
+    return predict(1)
+def up():
+    return go()
+=== class-closure: go show.A.get
+def show(x):
+    class A:
+        def get(self):
+            return x
+    return A()
+def go():
+    return show(predict(1)).get()
+=== gen-closure: go show show.g
+def show(x):
+    def g():
+        yield x
+    return list(g())
+def go():
+    return show(predict(1))
+=== async-closure: go show show.g
+async def show(x):
+    async def g():
+        return x
+    return await g()
+async def go():
+    return await show(predict(1))
+=== deep: go show show.a show.a.b
+def show(x):
+    def a():
+        def b():
+            return x
+        return b()
+    return a()
+def go():
+    return show(predict(1))
+=== reassigned: go go.a
+def go():
+    x = 0
+    def a():
+        return x
+    x = predict(1)
+    return a()
+=== loopvar: go go.a
+def go():
+    fs = []
+    for i in [predict(1)]:
+        def a():
+            return i
+        fs.append(a)
+    return fs[0]()
+=== with: go go.a
+def go(o):
+    with o(predict(1)) as z:
+        def a():
+            return z
+        return a()
+=== nonlocal-owner: go go.add
+def go():
+    t = predict(1)
+    def add(v):
+        nonlocal t
+        t += v
+        return t
+    return add(1)

@@ -1,0 +1,1550 @@
+Objects a function gives to code outside the analyzed code, values read back
+through properties, and attributes read by computed names. `predict(n)`, put
+before each case, changes; `=== NAME: ...` gives the functions whose return
+value must be reached.
+
+=== rows-list: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return list(r)
+
+=== rows-sorted: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return sorted(r, key=id)
+
+=== rows-meth: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return r.copy()
+
+=== rows-slice: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return r[:]
+
+=== rows-kw: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return dict(x=r)
+
+=== rows-tup: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return tuple(r)
+
+=== rows-plus: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return r + []
+
+=== rows-or: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return r or []
+
+=== rows-max: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return max(r, key=id)
+
+=== rows-nxt: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return next(iter(r))
+
+=== rows-star: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return [*r]
+
+=== rows-pop: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return r.pop()
+
+=== rows-it: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return r[0]
+
+=== rows-copy: spawn
+import copy
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return copy.copy(r)
+
+=== rows-deep: spawn
+import copy
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return copy.deepcopy(r)
+
+=== rows-iter: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return next(iter([r]))
+
+=== rows-local: spawn
+import copy
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    x = copy.copy(r)
+    return x
+
+=== rows-loc2: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    x = list(r)
+    return x, 1
+
+=== rows-rev: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return list(reversed(r))
+
+=== rows-enum: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return list(enumerate(r))
+
+=== rows-zip: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return list(zip(r, r))
+
+=== rows-chain: spawn
+import itertools
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return list(itertools.chain(r, r))
+
+=== rows-flt: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return list(filter(None, r))
+
+=== rows-ns: spawn
+import types
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return types.SimpleNamespace(o=r)
+
+=== rows-ddict: spawn
+import collections
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return collections.defaultdict(list, x=r)
+
+=== rows-len:
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return len(r)
+
+=== rows-isn:
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return isinstance(r, list)
+
+=== rows-ids:
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return id(r)
+
+=== rows-ty:
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return type(r)
+
+=== rows-bool: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return bool(r)
+
+=== rows-js: spawn
+import json
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return json.dumps(r)
+
+=== rows-str: spawn
+def keep(x):
+    return x
+ROWS = [{'v': 0}]
+def spawn():
+    x = ROWS[0]
+    x["v"] = predict(1)
+    r = ROWS
+    return str(r)
+
+=== p-item: spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    @property
+    def item(self):
+        return self._item
+def spawn():
+    r = Row({'v': 0})
+    r._item['v'] = predict(1)
+    return r.item['v']
+
+=== p-meth: spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    def item(self):
+        return self._item
+def spawn():
+    r = Row({'v': 0})
+    r._item['v'] = predict(1)
+    return r.item()['v']
+
+=== p-attr: Row.item spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    @property
+    def item(self):
+        return self._item
+def spawn():
+    r = Row(0)
+    r._item = predict(1)
+    return r.item
+
+=== p-self: spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    def fill(self):
+        self._item['v'] = predict(1)
+    @property
+    def item(self):
+        return self._item
+def spawn():
+    r = Row({'v': 0})
+    r.fill()
+    return r.item['v']
+
+=== p-hold: spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    @property
+    def item(self):
+        return self._item
+def spawn():
+    d = {'v': 0}
+    r = Row(d)
+    d['v'] = predict(1)
+    return r.item['v']
+
+=== p-two: spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    @property
+    def item(self):
+        return self._item
+def make():
+    return Row({'v': 0})
+def spawn():
+    r = make()
+    r._item['v'] = predict(1)
+    return r.item['v']
+
+=== p-cached: spawn
+import functools
+class Row:
+    def __init__(self, item):
+        self._item = item
+    def fill(self):
+        self._item['v'] = predict(1)
+    @functools.cached_property
+    def item(self):
+        return {'x': self._item}
+def spawn():
+    r = Row({'v': 0})
+    r.fill()
+    return r.item['x']['v']
+
+=== p-loop: Row.rows spawn
+class Row:
+    def __init__(self):
+        self._rows = []
+    def fill(self):
+        self._rows.append(predict(1))
+    @property
+    def rows(self):
+        return self._rows
+def spawn():
+    r = Row()
+    r.fill()
+    t = 0
+    for x in r.rows:
+        t += x
+    return t
+
+=== p-append: spawn
+class Row:
+    def __init__(self):
+        self._rows = []
+    @property
+    def rows(self):
+        return self._rows
+def fill(r):
+    r.rows.append(predict(1))
+def spawn():
+    r = Row()
+    fill(r)
+    return sum(r._rows)
+
+=== p-getattr: spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    def fill(self):
+        self._item['v'] = predict(1)
+    @property
+    def item(self):
+        return self._item
+def spawn():
+    r = Row({'v': 0})
+    r.fill()
+    return getattr(r, 'item')['v']
+
+=== p-given: spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    def fill(self):
+        self._item['v'] = predict(1)
+    @property
+    def item(self):
+        return self._item
+def spawn():
+    r = Row({'v': 0})
+    r.fill()
+    return r.item
+
+=== p-base: spawn use
+class Base:
+    def __init__(self, item):
+        self._item = item
+    @property
+    def item(self):
+        return self._item
+class Row(Base):
+    def fill(self):
+        self._item['v'] = predict(1)
+def spawn():
+    r = Row({'v': 0})
+    r.fill()
+    return use(r)
+def use(r):
+    return r.item['v']
+
+=== p-copy: Row.item spawn
+class Row:
+    def __init__(self, item):
+        self._item = item
+    def fill(self):
+        self._item['v'] = predict(1)
+    @property
+    def item(self):
+        return dict(self._item)
+def spawn():
+    r = Row({'v': 0})
+    r.fill()
+    return r.item['v']
+
+=== mod-got: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return [getattr(G, q) for q in vars(G)]
+
+=== mod-vars: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return vars(G)
+
+=== mod-attr: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return G.t1
+
+=== mod-attr1: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return [G.t1]
+
+=== mod-item: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return G.t1['v']
+
+=== mod-gotv: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return [getattr(G, q)['v'] for q in vars(G)]
+
+=== mod-got1: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return getattr(G, name)
+
+=== mod-copy: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return dict(G.t1)
+
+=== mod-dict: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return G.__dict__
+
+=== mod-lit: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': predict(1)})
+def spawn(name=None):
+    return getattr(G, 't1')
+
+=== mod2-got: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return [getattr(G, q) for q in vars(G)]
+
+=== mod2-vars: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return vars(G)
+
+=== mod2-attr: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return G.t1
+
+=== mod2-attr1: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return [G.t1]
+
+=== mod2-item: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return G.t1['v']
+
+=== mod2-gotv: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return [getattr(G, q)['v'] for q in vars(G)]
+
+=== mod2-got1: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return getattr(G, name)
+
+=== mod2-copy: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return dict(G.t1)
+
+=== mod2-dict: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return G.__dict__
+
+=== mod2-lit: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+D = {'v': predict(1)}
+G = C0(D)
+def spawn(name=None):
+    return getattr(G, 't1')
+
+=== mod3-got: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(predict(1))
+def spawn(name=None):
+    return [getattr(G, q) for q in vars(G)]
+
+=== mod3-vars: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(predict(1))
+def spawn(name=None):
+    return vars(G)
+
+=== mod3-attr: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(predict(1))
+def spawn(name=None):
+    return G.t1
+
+=== mod3-attr1: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(predict(1))
+def spawn(name=None):
+    return [G.t1]
+
+=== mod3-got1: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(predict(1))
+def spawn(name=None):
+    return getattr(G, name)
+
+=== mod3-dict: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(predict(1))
+def spawn(name=None):
+    return G.__dict__
+
+=== mod3-lit: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(predict(1))
+def spawn(name=None):
+    return getattr(G, 't1')
+
+=== late-got: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return [getattr(G, q) for q in vars(G)]
+
+=== late-vars: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return vars(G)
+
+=== late-attr: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return G.t1
+
+=== late-attr1: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return [G.t1]
+
+=== late-item: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return G.t1['v']
+
+=== late-gotv: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return [getattr(G, q)['v'] for q in vars(G)]
+
+=== late-got1: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return getattr(G, name)
+
+=== late-copy: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return dict(G.t1)
+
+=== late-dict: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return G.__dict__
+
+=== late-lit: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0({'v': 0})
+def fill():
+    G.t1['v'] = predict(1)
+def spawn(name=None):
+    return getattr(G, 't1')
+
+=== fn-vars: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def spawn():
+    G = C0(predict(1))
+    return vars(G)
+
+=== fn-got: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def spawn(name):
+    G = C0(predict(1))
+    return getattr(G, name)
+
+=== fn-glob: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(0)
+def fill():
+    G.t1 = predict(1)
+def spawn(name):
+    return getattr(G, name)
+
+=== fn-glob2: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = None
+def fill():
+    global G
+    G = C0(predict(1))
+def spawn(name):
+    return getattr(G, name)
+
+=== fn-glob3: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G = C0(0)
+def fill(o):
+    o.t1 = predict(1)
+def run():
+    fill(G)
+def spawn(name):
+    return getattr(G, name)
+
+=== fn-list: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def spawn(name):
+    rows = [C0(predict(1))]
+    return [getattr(r, name) for r in rows]
+
+=== fn-two: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def make():
+    return C0(predict(1))
+def spawn(name):
+    return getattr(make(), name)
+
+=== set-inst: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+SETTINGS = C0({'v': 0})
+HELD = {'v': 0}
+def load(d):
+    for k, x in d.items():
+        setattr(SETTINGS, k, x)
+def start():
+    load({'t1': HELD})
+def fill():
+    SETTINGS.t1['v'] = predict(1)
+def spawn():
+    return HELD['v']
+
+=== set-inst-low: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+settings = C0({'v': 0})
+HELD = {'v': 0}
+def load(d):
+    for k, x in d.items():
+        setattr(settings, k, x)
+def start():
+    load({'t1': HELD})
+def fill():
+    settings.t1['v'] = predict(1)
+def spawn():
+    return HELD['v']
+
+=== set-val: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+SETTINGS = C0({'v': 0})
+def load(name):
+    setattr(SETTINGS, name, predict(1))
+def spawn():
+    return SETTINGS.t1
+
+=== set-val-low: spawn
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+settings = C0({'v': 0})
+def load(name):
+    setattr(settings, name, predict(1))
+def spawn():
+    return settings.t1
+
+=== cls-both: spawn
+class URL:
+    t1 = 0
+def load():
+    URL.t1 = predict(1)
+def spawn(name):
+    return getattr(URL, name)
+
+=== held-vars: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return vars(item)
+
+=== held-dict: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return item.__dict__
+
+=== held-asdict: spawn
+import dataclasses
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return dataclasses.asdict(item)
+
+=== held-vars-item: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return vars(item)[name]
+
+=== held-dict-get: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return item.__dict__.get(name)
+
+=== held-got-item: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return getattr(item, name)["a"]
+
+=== held-loop: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    out = []
+    for k in name:
+        out.append(getattr(item, k))
+    return out
+
+=== held-comp: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return {k: getattr(item, k) for k in name}
+
+=== held-or: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return getattr(item, name, None) or 0
+
+=== held-local: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    x = getattr(item, name)
+    return x
+
+=== held-arg: keep spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return keep(getattr(item, name))
+
+=== held-fstr: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return f"{getattr(item, name)}"
+
+=== held-gen: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    yield getattr(item, name)
+
+=== held-tuple: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return 1, getattr(item, name)
+
+=== held-items0: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    items = [item]
+    return getattr(items[0], name)
+
+=== held-cond: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return getattr(item if name else None, name)
+
+=== held-got-get: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return getattr(item, name).get("a")
+
+=== held-call: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return getattr(make(item), name)
+
+=== held-map: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return [getattr(i, name) for i in [item]]
+
+=== held-fields: spawn
+import dataclasses
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return [getattr(item, f.name) for f in dataclasses.fields(item)]
+
+=== held-aug: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    t = 0
+    t += getattr(item, name)
+    return t
+
+=== held-with: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return sum(getattr(i, name) for i in [item])
+
+=== held-walrus: spawn
+from dataclasses import dataclass
+@dataclass
+class Item:
+    rows: dict
+    n: int = 0
+def keep(x):
+    return x
+def make(x):
+    return x
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    if (v := getattr(item, name)):
+        return v
+    return 2
+
+=== kept-dict: Layer.__getattr__ spawn
+class Memory:
+    def __init__(self):
+        self.memory = None
+    def write(self, data):
+        self.memory = data
+class Layer:
+    def __init__(self, one):
+        self.storage = one
+    def __getattr__(self, name):
+        return getattr(self.__dict__["storage"], name)
+def fill(storage):
+    rows = {}
+    storage.write(rows)
+    rows["a"] = predict(1)
+def spawn():
+    f = Layer(Memory())
+    fill(f)
+    return f.memory["a"]
+
+=== kept-item: spawn
+class Memory:
+    def __init__(self):
+        self.memory = None
+    def write(self, data):
+        self.memory = data
+class Layer:
+    def __init__(self, one):
+        self.parts = [one]
+    def __getattr__(self, name):
+        return getattr(self.parts[0], name)
+def fill(storage):
+    rows = {}
+    storage.write(rows)
+    rows["a"] = predict(1)
+def spawn():
+    f = Layer(Memory())
+    fill(f)
+    return f.memory["a"]
+
+=== kept-name: spawn
+class Item:
+    def __init__(self, rows):
+        self.rows = rows
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    items = [Item(rows)]
+    fill(rows)
+    kept = [i for i in items if getattr(i, name) is not None]
+    return getattr(kept[0], name)
+
+=== kept-await: spawn
+class Item:
+    def __init__(self, rows):
+        self.rows = rows
+async def near(rows):
+    return Item(rows)
+async def spawn(name):
+    rows = {}
+    item = near(rows)
+    rows["a"] = predict(1)
+    return getattr(await item, name)
+
+=== name-item: spawn
+class Item:
+    def __init__(self, rows):
+        self.rows = rows
+def spawn(name):
+    rows = {}
+    items = [Item(rows)]
+    rows["a"] = predict(1)
+    return getattr(items[0], name)
+
+=== name-plain: spawn
+class Item:
+    def __init__(self, rows):
+        self.rows = rows
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return getattr(item, name)
+
+=== name-attr: spawn
+class Item:
+    def __init__(self, rows):
+        self.rows = rows
+def spawn(name):
+    rows = {}
+    items = [Item(rows)]
+    rows["a"] = predict(1)
+    return items[0].rows
+
+=== name-attr-plain: spawn
+class Item:
+    def __init__(self, rows):
+        self.rows = rows
+def spawn(name):
+    rows = {}
+    item = Item(rows)
+    rows["a"] = predict(1)
+    return item.rows
+
+=== name-got: spawn
+class Item:
+    def __init__(self, rows):
+        self.rows = rows
+def fill(rows):
+    rows["a"] = predict(1)
+def spawn(name):
+    rows = {}
+    items = [Item(rows)]
+    fill(rows)
+    return getattr(items[0], name)
+
+=== sub-any: Fan.__getattr__ spawn
+class Shard:
+    def __init__(self):
+        self.rate = 0
+        self.size = 1
+class Fan:
+    def __init__(self):
+        self.shards = [Shard(), Shard()]
+    def fill(self):
+        for s in self.shards:
+            s.rate = predict(1)
+    def __getattr__(self, name):
+        return getattr(self.shards[0], name)
+def spawn():
+    f = Fan()
+    f.fill()
+    return f.rate
+
+=== sub-dict: Fan.__getattr__ spawn
+class Shard:
+    def __init__(self):
+        self.rate = 0
+class Fan:
+    def __init__(self, one):
+        self.storage = one
+    def fill(self):
+        self.storage.rate = predict(1)
+    def __getattr__(self, name):
+        return getattr(self.__dict__['storage'], name)
+def spawn():
+    f = Fan(Shard())
+    f.fill()
+    return f.rate
+
+=== sub-local: spawn
+class Item:
+    def __init__(self, v):
+        self.rate = predict(v)
+def spawn(name):
+    rows = [Item(1)]
+    return getattr(rows[0], name)

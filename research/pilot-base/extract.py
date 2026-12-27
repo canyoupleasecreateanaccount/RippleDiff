@@ -2,8 +2,8 @@
 
 The summary keeps what the comparisons need: exit code and time, the static
 status and its reasons, per explored function the case counts and the most
-common reasons of UNKNOWN cases, a few cases whose output or error changed,
-and the number of secrets and configuration changes found.
+common reasons of UNKNOWN cases, the best confidence and a few of the cases whose
+output or error changed, and the number of secrets and configuration changes found.
 """
 import collections
 import gzip
@@ -78,6 +78,8 @@ if os.path.exists(path):
             d["unknown_rules"] = rules.most_common(8)
             if e["counts"]["output_changed"] or e["counts"]["error_changed"]:
                 keep = True
+                levels = {k.get("confidence") for k in e["cases"] if k["output_changed"] or k["error_changed"]}
+                d["confidence"] = next((x for x in ("high", "medium", "low") if x in levels), None)
                 d["samples"] = [sample(k) for k in e["cases"] if k["output_changed"] or k["error_changed"]][:3]
         ex.append(d)
     s["explorations"] = ex

@@ -1,0 +1,77 @@
+A module of the analyzed code given on as a value: one whose code changed is named as what the
+versions give differently, one that did not change is the same.
+=== base m.py
+import runner
+
+import changed
+import steady
+
+
+def give_changed(x):
+    limit()
+    return runner.start(changed, x)
+
+
+def give_steady(x):
+    limit()
+    return runner.start(steady, x)
+
+
+def keep(x):
+    limit()
+    return {"app": changed, "n": x}
+
+
+def keep_steady(x):
+    limit()
+    return {"app": steady, "n": x}
+
+
+def limit():
+    return 1
+=== base changed.py
+def go():
+    return 1
+=== base steady.py
+def go():
+    return 1
+=== head m.py
+import runner
+
+import changed
+import steady
+
+
+def give_changed(x):
+    limit()
+    return runner.start(changed, x)
+
+
+def give_steady(x):
+    limit()
+    return runner.start(steady, x)
+
+
+def keep(x):
+    limit()
+    return {"app": changed, "n": x}
+
+
+def keep_steady(x):
+    limit()
+    return {"app": steady, "n": x}
+
+
+def limit():
+    return 2
+=== head changed.py
+def go():
+    return 2
+=== head steady.py
+def go():
+    return 1
+=== expect
+m.give_changed: outside_changed
+m.give_steady: same
+m.keep: outside_changed
+m.keep_steady: same

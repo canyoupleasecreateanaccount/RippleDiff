@@ -5,8 +5,12 @@
 //! made, and an input that raises after its items raises when the result
 //! reaches that point.
 
+use std::rc::Rc;
+
 use super::*;
-use crate::languages::python::value::{ComboKind, DictKind, GenEnd, Lazy, ListKind, ObjectKind};
+use crate::languages::python::value::{
+    ComboKind, DictKind, GenEnd, Lazy, ListKind, Object, ObjectKind,
+};
 use crate::languages::python::watch::Tracked;
 
 /// Pure stdlib functions (full names) the evaluator computes.
@@ -17,18 +21,31 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "os.path.split",
     "os.path.splitext",
     "os.path.normpath",
+    "os.path.normcase",
     "os.path.expanduser",
     "posixpath.expanduser",
     "os.path.isabs",
     "os.path.abspath",
     "posixpath.abspath",
     "os.fspath",
+    "urllib.parse.urlsplit",
+    "urllib.parse.urlparse",
+    "urllib.parse.urlunsplit",
+    "urllib.parse.urlunparse",
+    "urllib.parse.quote",
+    "urllib.parse.quote_plus",
+    "urllib.parse.unquote",
+    "urllib.parse.unquote_plus",
+    "inspect.getmro",
+    "inspect.isabstract",
     "inspect.isclass",
     "inspect.signature",
     "inspect.getfullargspec",
     "inspect.isfunction",
     "inspect.ismethod",
     "inspect.isroutine",
+    "inspect.isdatadescriptor",
+    "inspect.ismethoddescriptor",
     "functools.update_wrapper",
     "inspect.iscoroutinefunction",
     "inspect.isgeneratorfunction",
@@ -65,6 +82,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "copy.deepcopy",
     "json.dumps",
     "json.loads",
+    "ast.literal_eval",
     "dataclasses.replace",
     "dataclasses.asdict",
     "dataclasses.astuple",
@@ -74,7 +92,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
 /// Combinatoric results larger than this are unknown.
 const MAX_COMBINATIONS: usize = 10_000;
 
-fn type_error(msg: impl Into<String>) -> Abort {
+pub(super) fn type_error(msg: impl Into<String>) -> Abort {
     Abort::Raise {
         exc: "TypeError".into(),
         msg: msg.into(),
@@ -109,6 +127,23 @@ fn int_arg(v: &Value, what: &str) -> R<i64> {
 }
 
 impl Interp<'_> {
+    /// An object of a class derived from no type `json` writes is one more
+    /// value it cannot write.
+    fn json_object(&self, done: Result<(), JsonErr>) -> Result<(), JsonErr> {
+        match done {
+            Err(JsonErr::Object(v))
+                if self.bases_known(&v)
+                    && !matches!(self.held(&v), Some((Value::Dict(_) | Value::List(_), _))) =>
+            {
+                Err(JsonErr::Raise(
+                    "TypeError".into(),
+                    format!("Object of type {} is not JSON serializable", v.type_name()),
+                ))
+            }
+            done => done,
+        }
+    }
+
     /// Items of an iterable and how it ends: a generator that raises (or is
     /// unknown) after its items reports that instead of raising now.
     fn items_and_end(&mut self, v: &Value) -> R<Option<(Vec<Value>, GenEnd)>> {
@@ -155,6 +190,29 @@ impl Interp<'_> {
         {
             return Ok(self.unknown(format!("{name}() of an object with an unknown attribute")));
         }
+        let Some(args) = self.path_arguments(name, args)? else {
+            return Ok(None);
+        };
+        if matches!(name, "os.path.abspath" | "posixpath.abspath") && kwargs.is_empty() {
+            return self.absolute_path(name, &args, name);
+        }
+        // These take a `bytearray` as they take `bytes`.
+        let args: Vec<Value> = if [
+            "struct.",
+            "base64.",
+            "binascii.",
+            "hashlib.",
+            "hmac.",
+            "zlib.",
+        ]
+        .iter()
+        .any(|m| name.starts_with(m))
+            || name == "json.loads"
+        {
+            args.into_iter().map(super::bytearrays::frozen).collect()
+        } else {
+            args
+        };
         let kw = |k: &str| kwargs.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let allowed: &[&str] = match name {
             "itertools.product" => &["repeat"],
@@ -173,7 +231,13 @@ impl Interp<'_> {
                 "default",
             ],
             "dataclasses.replace" => &["*"],
-            "copy.deepcopy" => &[],
+            "urllib.parse.urlsplit" | "urllib.parse.urlparse" => &["scheme", "allow_fragments"],
+            "urllib.parse.quote" | "urllib.parse.quote_plus" => &["safe", "encoding", "errors"],
+            "urllib.parse.unquote" | "urllib.parse.unquote_plus" => &["encoding", "errors"],
+            "copy.deepcopy" => &["memo"],
+            // `eval_str` makes text annotations into values; the values of
+            // annotations are not known in either case.
+            "inspect.signature" => &["eval_str"],
             _ => &[],
         };
         if !allowed.contains(&"*")
@@ -191,13 +255,15 @@ impl Interp<'_> {
             )))
         };
         // Without a leading `~` the path comes back as it is; with one it
-        // reads the home directory.
+        // reads the home directory: a value from outside, the same for the
+        // same path.
         if matches!(name, "os.path.expanduser" | "posixpath.expanduser") {
             return Ok(match args.as_slice() {
                 [Value::Str(p)] if !p.starts_with('~') => Some(Value::Str(p.clone())),
-                [Value::Str(_)] => self.unknown(
-                    "os.path.expanduser of a path starting with ~ reads the home directory",
-                ),
+                [p @ Value::Str(_)] => self.external_call(name, &[Some(p.clone())], &[]),
+                [Value::None | Value::Int(_) | Value::Float(_) | Value::Bool(_)] => {
+                    return posix_path("fspath", &args).map(Some);
+                }
                 _ => self.unknown(format!(
                     "{name}() with these arguments is outside the simulation subset"
                 )),
@@ -209,6 +275,12 @@ impl Interp<'_> {
             .or_else(|| (name == "os.fspath").then_some("fspath"))
         {
             return posix_path(func, &args).map(Some);
+        }
+        if let Some(func) = name.strip_prefix("urllib.parse.") {
+            return Ok(match url_call(func, &args, &kwargs)? {
+                Ok(v) => Some(v),
+                Err(why) => self.unknown(why),
+            });
         }
         // `re.escape`: CPython 3.7+ escapes these characters only.
         if name == "re.escape" {
@@ -223,6 +295,8 @@ impl Interp<'_> {
                     }
                     Ok(Some(Value::str(&out)))
                 }
+                // The same text for the same value.
+                [v] if self.is_outside(v) => Ok(self.external_text("re.escape", vec![v.clone()])),
                 _ => {
                     Ok(self
                         .unknown("re.escape() of a non-str value is outside the simulation subset"))
@@ -230,9 +304,13 @@ impl Interp<'_> {
             };
         }
         if matches!(name, "inspect.signature" | "inspect.getfullargspec") {
-            return Ok(self.signature_call(name, &args, &kwargs));
+            return self.signature_call(name, &args, &kwargs, depth);
         }
-        if let Some(pred) = name.strip_prefix("inspect.") {
+        if let Some(pred) = name
+            .strip_prefix("inspect.is")
+            .and(name.strip_prefix("inspect."))
+            .filter(|pred| *pred != "isabstract")
+        {
             let [v] = args.as_slice() else {
                 return Ok(self.unknown(format!(
                     "{name}() with these arguments is outside the simulation subset"
@@ -241,13 +319,12 @@ impl Interp<'_> {
             if let Value::Object(o) = v
                 && value::is_placeholder(&o.class)
             {
-                return Ok(self.unknown(format!("{name}() of an object whose class is not known")));
+                let about = [value::placeholder_label(&o.class).to_owned()];
+                let question = format!("{name}({})", value::question_label(o));
+                return Ok(self.decide(&about, &question).map(Value::Bool));
             }
-            let plain_func = |f: &value::FuncVal| {
-                !f.symbol.starts_with("<builtin>.")
-                    && f.partial.is_empty()
-                    && f.partial_kwargs.is_empty()
-            };
+            let plain_func =
+                |f: &value::FuncVal| !f.symbol.starts_with("<builtin>.") && !f.is_partial();
             // What kind of def a function value runs (`async def`, with
             // `yield`); `None` when it is not a def of the snapshot.
             let def_kind = |f: &value::FuncVal| -> Option<(bool, bool)> {
@@ -260,7 +337,7 @@ impl Interp<'_> {
             let code_flag = |want: (bool, bool)| -> Option<bool> {
                 match v {
                     Value::Func(f) if f.symbol.starts_with("<builtin>.") => Some(false),
-                    Value::Func(f) if !f.partial.is_empty() || !f.partial_kwargs.is_empty() => None,
+                    Value::Func(f) if f.is_partial() => None,
                     Value::Func(f) => def_kind(f).map(|k| k == want),
                     Value::Coro(_) | Value::Gen(_) => Some(false),
                     _ => Some(false),
@@ -280,11 +357,23 @@ impl Interp<'_> {
                     )),
                 });
             }
+            let has = |method: &str| self.has_method(v, method);
             let r = match (pred, v) {
-                // `functools.partial` objects are not routines.
-                ("isroutine", Value::Func(f)) => {
-                    f.partial.is_empty() && f.partial_kwargs.is_empty()
+                ("isdatadescriptor", Value::Object(_)) => has("__set__") || has("__delete__"),
+                // Of `staticmethod` and `classmethod` too.
+                ("ismethoddescriptor" | "isroutine", Value::Object(_)) => {
+                    has("__get__") && !has("__set__") && !has("__delete__")
                 }
+                // Slots and methods of builtin types are.
+                ("ismethoddescriptor", Value::Func(f))
+                    if f.symbol.starts_with("<builtin>.") && f.symbol.matches('.').count() > 1 =>
+                {
+                    return Ok(self.unknown(format!(
+                        "{name}() of this value is outside the simulation subset"
+                    )));
+                }
+                // `functools.partial` objects are not routines.
+                ("isroutine", Value::Func(f)) => !f.is_partial(),
                 ("isclass", v) => matches!(v, Value::Class(_)),
                 ("isfunction", Value::Func(f)) => f.bound.is_none() && plain_func(f),
                 ("ismethod", Value::Func(f)) => f.bound.is_some() && plain_func(f),
@@ -293,6 +382,45 @@ impl Interp<'_> {
             return Ok(Some(Value::Bool(r)));
         }
         match name {
+            "inspect.isabstract" => {
+                let ([v], true) = (args.as_slice(), kwargs.is_empty()) else {
+                    return Ok(self.unknown(
+                        "inspect.isabstract() with these arguments is outside the simulation subset",
+                    ));
+                };
+                let Value::Class(class) = v else {
+                    return Ok(match self.is_outside(v) {
+                        true => self.external_call(name, &[Some(v.clone())], &[]),
+                        false => Some(Value::Bool(false)),
+                    });
+                };
+                if let Some(why) = self.ready_class(class) {
+                    return Ok(self.unknown(why));
+                }
+                let left = self.abstract_names(class);
+                let known = left.filter(|_| self.class_line(class).is_some());
+                Ok(match known {
+                    Some(names) => Some(Value::Bool(!names.is_empty())),
+                    None => self.unknown(format!("inspect.isabstract({class}) is not known")),
+                })
+            }
+            "inspect.getmro" => {
+                let ([class], true) = (args.as_slice(), kwargs.is_empty()) else {
+                    return Ok(self.unknown(
+                        "inspect.getmro() with these arguments is outside the simulation subset",
+                    ));
+                };
+                match self.get_attribute(class, "__mro__", depth)? {
+                    Some(line) => Ok(line),
+                    None => Err(Abort::Raise {
+                        exc: "AttributeError".into(),
+                        msg: format!(
+                            "'{}' object has no attribute '__mro__'",
+                            func_attrs::looked_in(class)
+                        ),
+                    }),
+                }
+            }
             "functools.update_wrapper" => {
                 let ([wrapper, wrapped], true) = (args.as_slice(), kwargs.is_empty()) else {
                     return Ok(self.unknown(
@@ -472,16 +600,16 @@ impl Interp<'_> {
                     let Some(items) = self.all_items(a)? else {
                         return Ok(None);
                     };
-                    pools.push(items);
+                    pools.push(Rc::<[Value]>::from(items));
                 }
-                // The pools are copied `repeat` times before anything else.
+                // Each result has an item for every pool.
                 if repeat.saturating_mul(pools.len().max(1)) > value::MAX_ITEMS {
                     return Ok(self.unknown(format!(
                         "containers with more than {} items are outside the subset",
                         value::MAX_ITEMS
                     )));
                 }
-                let pools: Vec<Vec<Value>> = (0..repeat).flat_map(|_| pools.clone()).collect();
+                let pools: Vec<Rc<[Value]>> = (0..repeat).flat_map(|_| pools.clone()).collect();
                 let total = pools
                     .iter()
                     .try_fold(1usize, |acc, p| acc.checked_mul(p.len()));
@@ -599,7 +727,7 @@ impl Interp<'_> {
                         &name[10..],
                         Lazy::Combo {
                             kind,
-                            pools: vec![pool],
+                            pools: vec![pool.into()],
                             idx: Some(first),
                         },
                     )));
@@ -968,10 +1096,19 @@ impl Interp<'_> {
                 gen_of(out, GenEnd::Done)
             }
             "copy.copy" | "copy.deepcopy" => {
-                let [v] = args.as_slice() else {
-                    return Err(type_error(format!("{}() takes 1 argument", &name[5..])));
-                };
-                self.copy_value(v, name == "copy.deepcopy")
+                let deep = name == "copy.deepcopy";
+                let by_name = kwargs.iter().find(|(k, _)| k == "memo").map(|(_, v)| v);
+                match (args.as_slice(), by_name) {
+                    ([v], None) | ([v], Some(Value::None)) => self.copy_value(v, deep, None),
+                    ([v, Value::None], None) if deep => self.copy_value(v, deep, None),
+                    ([v, Value::Dict(memo)], None) | ([v], Some(Value::Dict(memo))) if deep => {
+                        self.copy_value(v, deep, Some(memo))
+                    }
+                    ([_, _], None) | ([_], Some(_)) if deep => {
+                        Ok(self.unknown("copy.deepcopy() with this memo is outside the subset"))
+                    }
+                    _ => Err(type_error(format!("{}() takes 1 argument", &name[5..]))),
+                }
             }
             "json.dumps" => {
                 let [v] = args.as_slice() else {
@@ -1015,14 +1152,17 @@ impl Interp<'_> {
                     allow_nan: kw("allow_nan").is_none_or(|v| v.truthy()),
                 };
                 let mut out = String::new();
-                let mut done = json_encode(v, &opts, 0, &mut out);
+                let Some(v) = &self.json_plain(v, 0)? else {
+                    return Ok(None);
+                };
+                let mut done = self.json_object(json_encode(v, &opts, 0, &mut out));
                 // `default=f` is called only for what the encoder cannot
                 // write, so it matters only when encoding without it fails.
                 let failed = match &done {
                     Err(JsonErr::Raise(exc, msg)) => {
                         exc == "TypeError" && msg.ends_with("is not JSON serializable")
                     }
-                    Err(JsonErr::Unknown(_)) => true,
+                    Err(_) => true,
                     Ok(()) => false,
                 };
                 if let Some(f) = kw("default").filter(|f| failed && !matches!(f, Value::None)) {
@@ -1042,12 +1182,51 @@ impl Interp<'_> {
                         return Ok(None);
                     };
                     out.clear();
-                    done = json_encode(&w, &opts, 0, &mut out);
+                    done = self.json_object(json_encode(&w, &opts, 0, &mut out));
                 }
+                // An object of a class with a base from outside is written
+                // the way that base says.
+                let by_outside = match &done {
+                    Err(JsonErr::Unknown(_)) => value::holds_outside(v),
+                    Err(JsonErr::Object(Value::Object(o))) => self.outside_base(&o.class).is_some(),
+                    _ => false,
+                };
                 match done {
                     Ok(()) => Ok(Some(Value::str(&out))),
                     Err(JsonErr::Raise(exc, msg)) => Err(Abort::Raise { exc, msg }),
+                    // Text of a value that holds one from outside: not
+                    // known, but the same for the same value.
+                    Err(JsonErr::Unknown(_) | JsonErr::Object(_)) if by_outside => {
+                        let mut pieces = vec![v.clone()];
+                        pieces.extend(
+                            kwargs
+                                .iter()
+                                .map(|(k, v)| Value::tuple(vec![Value::str(k), v.clone()])),
+                        );
+                        self.external_called();
+                        Ok(self.external_text("json.dumps", pieces))
+                    }
                     Err(JsonErr::Unknown(r)) => Ok(self.unknown(r)),
+                    Err(JsonErr::Object(v)) => Ok(self.unknown(format!(
+                        "json.dumps() of {} objects is outside the simulation subset",
+                        v.type_name()
+                    ))),
+                }
+            }
+            // Of a text that is no plain data the error's text is not known.
+            "ast.literal_eval" => {
+                let made = match args.as_slice() {
+                    [Value::Str(text)] => super::literal_text(text),
+                    _ => None,
+                };
+                match made {
+                    Some(v) => Ok(Some(v)),
+                    None => {
+                        let args: Vec<Val> = args.into_iter().map(Some).collect();
+                        let named: Vec<(String, Val)> =
+                            kwargs.into_iter().map(|(k, v)| (k, Some(v))).collect();
+                        Ok(self.external_call("ast.literal_eval", &args, &named))
+                    }
                 }
             }
             "json.loads" => {
@@ -1069,6 +1248,21 @@ impl Interp<'_> {
                     [v @ Value::Object(o)] if value::is_placeholder(&o.class) => {
                         return Ok(self.external_call("json.loads", &[Some(v.clone())], &[]));
                     }
+                    [
+                        v @ (Value::None
+                        | Value::Bool(_)
+                        | Value::Int(_)
+                        | Value::Float(_)
+                        | Value::List(_)
+                        | Value::Tuple(_)
+                        | Value::Dict(_)
+                        | Value::Set(..)),
+                    ] => {
+                        return Err(type_error(format!(
+                            "the JSON object must be str, bytes or bytearray, not {}",
+                            v.type_name()
+                        )));
+                    }
                     _ => {
                         return Ok(self.unknown(
                             "json.loads() of a non-str is outside the simulation subset",
@@ -1080,7 +1274,7 @@ impl Interp<'_> {
                     Ok(v) => Ok(Some(v)),
                     Err(msg) if msg.starts_with("a lone surrogate") => Ok(self.unknown(msg)),
                     Err(msg) => Err(Abort::Raise {
-                        exc: "JSONDecodeError".into(),
+                        exc: "json.decoder.JSONDecodeError".into(),
                         msg,
                     }),
                 }
@@ -1121,6 +1315,20 @@ impl Interp<'_> {
                         "replace() should be called on dataclass instances",
                     ));
                 };
+                // A record from outside: another one, with these fields as
+                // given.
+                if value::is_placeholder(&o.class) {
+                    let given: Vec<(String, Val)> = (kwargs.iter())
+                        .map(|(k, v)| (k.clone(), Some(v.clone())))
+                        .collect();
+                    let made = self.external_call(name, &[Some(obj.clone())], &given);
+                    if let Some(Value::Object(m)) = &made {
+                        for (k, v) in kwargs {
+                            m.attrs.quiet_mut().push((k, v));
+                        }
+                    }
+                    return Ok(made);
+                }
                 let Some(def) = self.snap.enums().record_def(&o.class).cloned() else {
                     return Ok(self.unknown(format!("class {} is not defined", o.class)));
                 };
@@ -1130,28 +1338,61 @@ impl Interp<'_> {
                     ));
                 }
                 if def
-                    .fields
+                    .taken()
                     .iter()
                     .any(|f| matches!(f.default, super::super::enums::FieldDefault::Opaque))
                 {
                     return Ok(self.unknown("replace() on a dataclass with field() options is outside the simulation subset"));
                 }
                 let mut new_kwargs: Vec<(String, Val)> = Vec::new();
-                for field in &def.fields {
+                for field in def.taken() {
+                    if field.no_init && !def.attrs {
+                        if kwargs.iter().any(|(k, _)| *k == field.name) {
+                            return Err(type_error(format!(
+                                "field {} is declared with init=False, it cannot be specified with replace()",
+                                field.name
+                            )));
+                        }
+                        continue;
+                    }
                     let v = match kwargs.iter().find(|(k, _)| *k == field.name) {
                         Some((_, v)) => v.clone(),
-                        None => match o.attrs.borrow().iter().find(|(k, _)| *k == field.name) {
-                            Some((_, v)) => v.clone(),
-                            None => {
-                                return Ok(self.unknown(format!("field {} is not set", field.name)));
+                        None => {
+                            let required = super::super::enums::FieldDefault::Required;
+                            if field.init_only && field.default == required {
+                                return Err(type_error(format!(
+                                    "InitVar '{}' must be specified with replace()",
+                                    field.name
+                                )));
                             }
-                        },
+                            let held = o
+                                .attrs
+                                .borrow()
+                                .iter()
+                                .find(|(k, _)| *k == field.name)
+                                .map(|(_, v)| v.clone());
+                            match held {
+                                Some(v) => v,
+                                // The default, an attribute of the class.
+                                None if field.init_only
+                                    && let Some(Some(v)) =
+                                        self.get_attribute(&args[0], &field.name, depth)? =>
+                                {
+                                    v
+                                }
+                                None => {
+                                    return Ok(
+                                        self.unknown(format!("field {} is not set", field.name))
+                                    );
+                                }
+                            }
+                        }
                     };
                     new_kwargs.push((field.name.clone(), Some(v)));
                 }
                 if let Some((k, _)) = kwargs
                     .iter()
-                    .find(|(k, _)| !def.fields.iter().any(|f| f.name == *k))
+                    .find(|(k, _)| !def.taken().iter().any(|f| f.name == *k))
                 {
                     return Err(type_error(format!(
                         "{}.__init__() got an unexpected keyword argument '{k}'",
@@ -1197,6 +1438,9 @@ impl Interp<'_> {
         if !value::visit(1) {
             return Ok(self.unknown(value::Stop::Items.reason()));
         }
+        let Some(v) = &self.json_plain(v, 0)? else {
+            return Ok(None);
+        };
         let each = |me: &mut Self, items: Vec<Value>| -> R<Option<Vec<Value>>> {
             let mut out = Vec::with_capacity(items.len());
             for x in &items {
@@ -1280,7 +1524,13 @@ impl Interp<'_> {
                     .find(|(k, _)| *k == f)
                     .map(|(_, x)| x.clone())
                 else {
-                    return Ok(self.unknown(format!("field {f} is not set")));
+                    return match o.unknown_reason(&f) {
+                        Some(why) => Ok(self.unknown(why)),
+                        None => Err(Abort::Raise {
+                            exc: "AttributeError".into(),
+                            msg: self.no_attribute(o, &f),
+                        }),
+                    };
                 };
                 let Some(x) = self.as_plain(&x, dict, level + 1)? else {
                     return Ok(None);
@@ -1332,38 +1582,13 @@ impl Interp<'_> {
                 }
                 Ok(Some(Value::dict(out)))
             }
-            other => self.copy_value(other, true),
+            other => self.copy_value(other, true, None),
         }
     }
 
-    /// `copy.copy` / `copy.deepcopy` of values without copy hooks.
-    fn copy_value(&mut self, v: &Value, deep: bool) -> R<Val> {
-        if let Value::Object(o) = v {
-            let hooks = [
-                "__copy__",
-                "__deepcopy__",
-                "__reduce__",
-                "__reduce_ex__",
-                "__getstate__",
-                "__setstate__",
-            ];
-            if hooks.iter().any(|h| has_method(self.snap, v, h)) || o.unresolved {
-                return Ok(self.unknown(format!(
-                    "copying {} (custom copy hooks) is outside the simulation subset",
-                    o.class
-                )));
-            }
-        }
-        if matches!(v, Value::Gen(_) | Value::Coro(_)) {
-            return Err(type_error(format!(
-                "cannot pickle '{}' object",
-                v.type_name()
-            )));
-        }
-        if deep {
-            return Ok(Some(v.deep_copy()));
-        }
-        Ok(Some(match v {
+    /// A new container or object with the same items or attributes.
+    pub(super) fn shallow_copy(&self, v: &Value) -> Value {
+        match v {
             Value::List(l) => Value::list_of(l.kind, l.borrow().clone()),
             Value::Dict(d) => Value::dict_of(d.kind.clone(), d.borrow().clone()),
             Value::Set(s, false) => Value::Set(
@@ -1379,13 +1604,15 @@ impl Interp<'_> {
                 eq: o.eq,
                 order: o.order,
                 fields: o.fields.clone(),
+                unshown: o.unshown.clone(),
+                uncompared: o.uncompared.clone(),
                 attrs: Tracked::new(o.attrs.borrow().clone()),
                 unresolved: o.unresolved,
                 unknown: std::cell::RefCell::new(o.unknown_list()),
                 custom: o.custom,
             })),
             other => other.clone(),
-        }))
+        }
     }
 }
 
@@ -1400,6 +1627,8 @@ struct JsonOpts {
 
 enum JsonErr {
     Raise(String, String),
+    /// An object whose class has methods a rule on values does not see.
+    Object(Value),
     Unknown(String),
 }
 
@@ -1497,7 +1726,7 @@ fn json_encode_at(
         Value::List(l) if l.kind != ListKind::Plain => {
             return Err(JsonErr::Raise(
                 "TypeError".into(),
-                "Object of type deque is not JSON serializable".into(),
+                format!("Object of type {} is not JSON serializable", v.type_name()),
             ));
         }
         Value::List(_) | Value::Tuple(_) => {
@@ -1617,6 +1846,21 @@ fn json_encode_at(
                 value::iterate(v).map_err(|_| JsonErr::Unknown("unreadable tuple".into()))?;
             json_encode_at(&Value::tuple(items), opts, level, out, path)?;
         }
+        Value::Enum(m)
+            if m.kind != value::EnumKind::Plain
+                && let Some(v) = &m.value =>
+        {
+            json_encode_at(v, opts, level, out, path)?;
+        }
+        Value::Object(o) if !value::is_placeholder(&o.class) && !o.custom => {
+            return Err(JsonErr::Raise(
+                "TypeError".into(),
+                format!("Object of type {} is not JSON serializable", v.type_name()),
+            ));
+        }
+        Value::Object(o) if !value::is_placeholder(&o.class) => {
+            return Err(JsonErr::Object(v.clone()));
+        }
         Value::Object(_) | Value::Enum(_) => {
             return Err(JsonErr::Unknown(format!(
                 "json.dumps() of {} objects is outside the simulation subset",
@@ -1687,6 +1931,17 @@ impl<'a> JsonParser<'a> {
         }
     }
 
+    /// After a comma: an error at it when `end` follows.
+    fn no_end(&mut self, end: &str, what: &str) -> Result<(), String> {
+        let comma = self.pos - 1;
+        self.ws();
+        if self.s[self.pos..].starts_with(end) {
+            self.pos = comma;
+            return Err(self.err(&format!("Illegal trailing comma before end of {what}")));
+        }
+        Ok(())
+    }
+
     fn value(&mut self, depth: usize) -> Result<Value, String> {
         if depth > 200 {
             return Err(self.err("Nesting too deep"));
@@ -1725,6 +1980,7 @@ impl<'a> JsonParser<'a> {
                     if !self.eat(",") {
                         return Err(self.err("Expecting ',' delimiter"));
                     }
+                    self.no_end("}", "object")?;
                 }
             }
             '[' => {
@@ -1744,6 +2000,7 @@ impl<'a> JsonParser<'a> {
                     if !self.eat(",") {
                         return Err(self.err("Expecting ',' delimiter"));
                     }
+                    self.no_end("]", "array")?;
                 }
             }
             '"' => Ok(Value::str(&self.string()?)),
@@ -1932,7 +2189,7 @@ fn op_type_name(v: &Value) -> String {
         Value::Dict(d) if matches!(d.kind, DictKind::Ordered | DictKind::Default(_)) => {
             format!("collections.{}", v.type_name())
         }
-        Value::List(l) if l.kind != ListKind::Plain => "collections.deque".into(),
+        Value::List(l) if matches!(l.kind, ListKind::Deque(_)) => "collections.deque".into(),
         other => other.type_name().to_owned(),
     }
 }
@@ -1948,17 +2205,39 @@ fn deque_maxlen(v: &Value) -> Option<Option<usize>> {
     match v {
         Value::List(l) => match l.kind {
             ListKind::Deque(m) => Some(m),
-            ListKind::Plain => None,
+            ListKind::Plain | ListKind::Bytes => None,
         },
         _ => None,
     }
 }
 
 impl Interp<'_> {
+    /// The key and the value `dict()` takes from a pair that is a value
+    /// from outside the analyzed code.
+    pub(super) fn pair_outside(&mut self, item: &Value) -> Option<[Value; 2]> {
+        let Value::Object(o) = item else { return None };
+        if !value::is_external(&o.class) {
+            return None;
+        }
+        Some([self.external_item(o, "0")?, self.external_item(o, "1")?])
+    }
+
     /// Pairs of a mapping or an iterable of pairs (`dict(x)` rules).
     fn pairs_of(&mut self, v: &Value, what: &str) -> R<Option<Vec<(Value, Value)>>> {
         if let Value::Dict(d) = v {
             return Ok(Some(d.borrow().clone()));
+        }
+        if matches!(v, Value::Object(_)) && self.has_method(v, "keys") {
+            let made = Value::dict(Vec::new());
+            let Value::Dict(d) = &made else {
+                unreachable!()
+            };
+            // An OrderedDict asks every object but a plain dict.
+            let merged = match what {
+                "OrderedDict" => self.dict_asked(d, v)?,
+                _ => self.dict_merge(d, v)?,
+            };
+            return Ok(merged.map(|()| d.borrow().clone()));
         }
         let Some(items) = self.all_items(v)? else {
             return Ok(None);
@@ -1973,6 +2252,7 @@ impl Interp<'_> {
                         other.len()
                     )));
                 }
+                None if let Some([k, x]) = self.pair_outside(&item) => out.push((k, x)),
                 None => {
                     return Err(type_error(format!(
                         "cannot convert dictionary update sequence element #{i} to a sequence"
@@ -1980,8 +2260,19 @@ impl Interp<'_> {
                 }
             }
         }
-        let _ = what;
         Ok(Some(out))
+    }
+
+    /// What a Counter holds for `k`; a `KeyError` when nothing.
+    fn count_of(&mut self, d: &std::rc::Rc<value::DictObj>, k: &Value) -> R<Val> {
+        match self.dict_find(d, k) {
+            Ok(Some(at)) => Ok(Some(d.borrow()[at].1.clone())),
+            Ok(None) => Err(Abort::Raise {
+                exc: "KeyError".into(),
+                msg: k.to_string(),
+            }),
+            Err(e) => self.flow(e),
+        }
     }
 
     /// Adds (or subtracts) counts into a Counter: `update`/`subtract`.
@@ -1996,6 +2287,16 @@ impl Interp<'_> {
         match source {
             None | Some(Value::None) => {}
             Some(Value::Dict(m)) => pairs.extend(m.borrow().iter().cloned()),
+            Some(it)
+                if self
+                    .held(it)
+                    .is_some_and(|(h, _)| matches!(h, Value::Dict(_))) =>
+            {
+                match self.pairs_of(it, "Counter")? {
+                    Some(held) => pairs.extend(held),
+                    None => return Ok(None),
+                }
+            }
             Some(it) => {
                 let Some(items) = self.all_items(it)? else {
                     return Ok(None);
@@ -2006,7 +2307,7 @@ impl Interp<'_> {
         pairs.extend(kwargs.iter().map(|(k, v)| (Value::str(k), v.clone())));
         for (k, n) in pairs {
             self.step()?;
-            let old = match self.flow(value::index(&Value::Dict(d.clone()), &k)) {
+            let old = match self.count_of(d, &k) {
                 Ok(v) => v,
                 Err(Abort::Raise { exc, .. }) if exc == "KeyError" => Some(Value::Int(0)),
                 Err(e) => return Err(e),
@@ -2015,7 +2316,7 @@ impl Interp<'_> {
             let Some(new) = self.binop(sign, Some(old), Some(n))? else {
                 return Ok(None);
             };
-            self.must(value::dict_set(d, k, new))?;
+            self.dict_store(d, k, new)?;
         }
         Ok(Some(Value::None))
     }
@@ -2091,7 +2392,7 @@ impl Interp<'_> {
                 let d = Value::dict_of(DictKind::Ordered, Vec::new());
                 if let Value::Dict(cell) = &d {
                     for (k, v) in pairs {
-                        self.must(value::dict_set(cell, k, v))?;
+                        self.dict_store(cell, k, v)?;
                     }
                 }
                 Ok(Some(d))
@@ -2121,7 +2422,7 @@ impl Interp<'_> {
                 let d = Value::dict_of(DictKind::Default(factory), Vec::new());
                 if let Value::Dict(cell) = &d {
                     for (k, v) in pairs {
-                        self.must(value::dict_set(cell, k, v))?;
+                        self.dict_store(cell, k, v)?;
                     }
                 }
                 Ok(Some(d))
@@ -2142,7 +2443,7 @@ impl Interp<'_> {
                     && m.kind != DictKind::Counter
                 {
                     for (k, v) in m.borrow().iter() {
-                        self.must(value::dict_set(cell, k.clone(), v.clone()))?;
+                        self.dict_store(cell, k.clone(), v.clone())?;
                     }
                     let Some(_) = self.count_into(cell, None, &kwargs, ast::Operator::Add)? else {
                         return Ok(None);
@@ -2167,8 +2468,7 @@ impl Interp<'_> {
         key: &Value,
         depth: usize,
     ) -> Option<R<Val>> {
-        if let Some(maxlen) = deque_maxlen(obj) {
-            let _ = maxlen;
+        if deque_maxlen(obj).is_some() {
             let Value::List(l) = obj else { return None };
             let i = match key {
                 Value::Int(i) => *i,
@@ -2195,7 +2495,7 @@ impl Interp<'_> {
         if !matches!(d.kind, DictKind::Default(_) | DictKind::Counter) {
             return None;
         }
-        match value::dict_find(&d.borrow(), key) {
+        match self.dict_find(d, key) {
             Ok(Some(_)) => return None,
             Ok(None) => {}
             Err(_) => return None,
@@ -2241,7 +2541,7 @@ impl Interp<'_> {
                         other => self.call_value(other, Vec::new(), Vec::new(), depth)?,
                     };
                     let Some(v) = v else { return Ok(None) };
-                    self.must(value::dict_set(d, key.clone(), v.clone()))?;
+                    self.dict_store(d, key.clone(), v.clone())?;
                     Ok(Some(v))
                 })()
             }
@@ -2297,7 +2597,7 @@ impl Interp<'_> {
         };
         if let Value::List(l) = obj {
             let ListKind::Deque(maxlen) = l.kind else {
-                unreachable!()
+                return self.byte_array_method(l, method, args, kwargs);
             };
             // Trims from the other end to keep at most `maxlen` items.
             let trim = |items: &mut Vec<Value>, left: bool| {
@@ -2487,7 +2787,7 @@ impl Interp<'_> {
                     ([k], [(n, l)]) if n == "last" => (k, l.truthy()),
                     _ => return Err(type_error("move_to_end() takes 1 or 2 arguments")),
                 };
-                let found = match value::dict_find(&d.borrow(), key) {
+                let found = match self.dict_find(d, key) {
                     Ok(f) => f,
                     Err(e) => return self.flow(e),
                 };
@@ -2554,9 +2854,6 @@ impl Interp<'_> {
         }
     }
 
-    /// `+`, `-`, `|`, `&` of two Counters and `+` of two deques; other
-    /// operators on collections are unknown unless they act as on plain
-    /// lists and dicts (`None`: the generic rules apply).
     /// Augmented assignment that changes a dict in place: `Counter`'s
     /// `__iadd__`, `__isub__`, `__ior__` and `__iand__` take any mapping,
     /// and `d |= x` updates any dict like `d.update(x)`. `None` leaves the
@@ -2589,7 +2886,7 @@ impl Interp<'_> {
                 _ => return None,
             };
             for (k, v) in pairs {
-                if let Err(e) = self.must(value::dict_set(d, k, v)) {
+                if let Err(e) = self.dict_store(d, k, v) {
                     return Some(Err(e));
                 }
             }
@@ -2640,7 +2937,7 @@ impl Interp<'_> {
             }
         };
         let set = |this: &mut Self, k: Value, n: i64| -> Result<(), Abort> {
-            this.must(value::dict_set(d, k, Value::Int(n))).map(|_| ())
+            this.dict_store(d, k, Value::Int(n))
         };
         match op {
             ast::Operator::BitAnd => {
@@ -2696,6 +2993,9 @@ impl Interp<'_> {
         Some(Ok(Some(target.clone())))
     }
 
+    /// `+`, `-`, `|`, `&` of two Counters and `+` of two deques; other
+    /// operators on collections are unknown unless they act as on plain
+    /// lists and dicts (`None`: the generic rules apply).
     pub(super) fn collection_binop(
         &mut self,
         op: ast::Operator,
@@ -2715,6 +3015,11 @@ impl Interp<'_> {
             if !numeric {
                 return Some(Ok(self.unknown(
                     "Counter arithmetic on non-int counts is outside the simulation subset",
+                )));
+            }
+            if a.iter().chain(&b).any(|(k, _)| super::holds_custom(k)) {
+                return Some(Ok(self.unknown(
+                    "Counter arithmetic on keys with their own `__eq__` is outside the simulation subset",
                 )));
             }
             let get = |m: &[(Value, Value)], k: &Value| -> i64 {
@@ -2799,7 +3104,7 @@ impl Interp<'_> {
                         unreachable!()
                     };
                     for (k, v) in y.borrow().clone() {
-                        if let Err(e) = self.must(value::dict_set(cell, k, v)) {
+                        if let Err(e) = self.dict_store(cell, k, v) {
                             return Some(Err(e));
                         }
                     }
@@ -2835,7 +3140,13 @@ impl Interp<'_> {
                         unreachable!()
                     };
                     let base = a.borrow().clone();
-                    let n = (*n).max(0) as usize;
+                    // Nothing times anything is nothing: no loop over a huge
+                    // count.
+                    let n = if base.is_empty() {
+                        0
+                    } else {
+                        (*n).max(0) as usize
+                    };
                     if base.len().saturating_mul(n) > value::MAX_ITEMS {
                         return Some(Ok(self.unknown("too many items for the simulation subset")));
                     }
@@ -2868,13 +3179,12 @@ pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
     let check = |v: &Value| -> R<std::rc::Rc<str>> {
         match v {
             Value::Str(s) => Ok(s.clone()),
+            other if func == "normpath" => Err(type_error(format!(
+                "_path_normpath: path should be string, bytes or os.PathLike, not {}",
+                other.type_name()
+            ))),
             other => Err(type_error(format!(
-                "{}() argument must be str, bytes, or os.PathLike object, not '{}'",
-                if func == "fspath" {
-                    "expected str, bytes or os.PathLike object, not"
-                } else {
-                    func
-                },
+                "expected str, bytes or os.PathLike object, not {}",
                 other.type_name()
             ))),
         }
@@ -2906,14 +3216,19 @@ pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
             };
             let mut path = check(first)?.to_string();
             for b in rest {
-                let b = check(b)?;
+                let Value::Str(b) = b else {
+                    return Err(type_error(format!(
+                        "join() argument must be str, bytes, or os.PathLike object, not '{}'",
+                        b.type_name()
+                    )));
+                };
                 if b.starts_with('/') {
                     path = b.to_string();
                 } else if path.is_empty() || path.ends_with('/') {
-                    path.push_str(&b);
+                    path.push_str(b);
                 } else {
                     path.push('/');
-                    path.push_str(&b);
+                    path.push_str(b);
                 }
             }
             Value::str(&path)
@@ -2925,6 +3240,8 @@ pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
         "basename" => Value::str(&split(&one()?).1),
         "dirname" => Value::str(&split(&one()?).0),
         "isabs" => Value::Bool(one()?.starts_with('/')),
+        // Of a system like the one the paths are for: as they are.
+        "normcase" => Value::Str(one()?),
         "fspath" => match args {
             [Value::Str(s)] => Value::Str(s.clone()),
             [other] => {
@@ -2976,4 +3293,569 @@ pub(super) fn posix_path(func: &str, args: &[Value]) -> R<Value> {
         }
         _ => unreachable!("posix_path: {func}"),
     })
+}
+
+/// `urllib.parse` functions the evaluator computes (CPython 3.13).
+pub const URL_CALLS: &[&str] = &[
+    "urllib.parse.urlsplit",
+    "urllib.parse.urlparse",
+    "urllib.parse.urlunsplit",
+    "urllib.parse.urlunparse",
+    "urllib.parse.quote",
+    "urllib.parse.quote_plus",
+    "urllib.parse.unquote",
+    "urllib.parse.unquote_plus",
+];
+
+const SPLIT_RESULT: &str = "urllib.parse.SplitResult";
+const PARSE_RESULT: &str = "urllib.parse.ParseResult";
+const SPLIT_RESULT_BYTES: &str = "urllib.parse.SplitResultBytes";
+const PARSE_RESULT_BYTES: &str = "urllib.parse.ParseResultBytes";
+
+/// Schemes whose path keeps `;params` apart (`urllib.parse.uses_params`).
+const USES_PARAMS: &[&str] = &[
+    "", "ftp", "hdl", "prospero", "http", "imap", "https", "shttp", "rtsp", "rtsps", "rtspu",
+    "sip", "sips", "mms", "sftp", "tel",
+];
+
+/// Schemes written with `//` before an empty netloc (`urllib.parse.uses_netloc`).
+const USES_NETLOC: &[&str] = &[
+    "",
+    "ftp",
+    "http",
+    "gopher",
+    "nntp",
+    "telnet",
+    "imap",
+    "wais",
+    "file",
+    "mms",
+    "https",
+    "shttp",
+    "snews",
+    "prospero",
+    "rtsp",
+    "rtsps",
+    "rtspu",
+    "rsync",
+    "svn",
+    "svn+ssh",
+    "sftp",
+    "nfs",
+    "git",
+    "git+ssh",
+    "ws",
+    "wss",
+    "itms-services",
+];
+
+/// Whether `class` is a result of `urlsplit` or `urlparse`.
+pub(crate) fn is_url_result(class: &str) -> bool {
+    [
+        SPLIT_RESULT,
+        PARSE_RESULT,
+        SPLIT_RESULT_BYTES,
+        PARSE_RESULT_BYTES,
+    ]
+    .contains(&class)
+}
+
+/// Whether a value passed to a `urllib.parse` function, or an item of a
+/// tuple of URL parts, is a value from outside the analyzed code or a
+/// made-up input: the call is then a value from outside too.
+pub(crate) fn url_arg_outside(v: &Value) -> bool {
+    let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_placeholder(&o.class));
+    outside(v)
+        || match v {
+            Value::Tuple(t) => t.iter().any(outside),
+            Value::List(l) => l.borrow().iter().any(outside),
+            Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
+                o.field_values().is_some_and(|f| f.iter().any(outside))
+            }
+            _ => false,
+        }
+}
+
+fn url_object(class: &str, fields: Vec<(&str, Value)>) -> Value {
+    Value::Object(std::rc::Rc::new(Object {
+        class: class.into(),
+        kind: ObjectKind::NamedTuple,
+        frozen: true,
+        eq: true,
+        order: true,
+        fields: fields.iter().map(|(k, _)| (*k).to_owned()).collect(),
+        unshown: Vec::new(),
+        uncompared: Vec::new(),
+        attrs: Tracked::new(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
+        unresolved: false,
+        unknown: Default::default(),
+        custom: false,
+    }))
+}
+
+/// `quote`, `quote_plus`, `unquote` and `unquote_plus` of a str, with the
+/// default encoding (UTF-8; `unquote` replaces what does not decode), as
+/// CPython computes them. `Err(why)` for a call the evaluator does not
+/// compute.
+fn percent_call(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> Result<Value, String> {
+    let outside = |what: &str| {
+        Err(format!(
+            "urllib.parse.{func}() {what} is outside the simulation subset"
+        ))
+    };
+    let quoting = func.starts_with("quote");
+    // quote(string, safe='/', encoding=None, errors=None)
+    // unquote(string, encoding='utf-8', errors='replace')
+    let names: &[&str] = if quoting {
+        &["string", "safe", "encoding", "errors"]
+    } else {
+        &["string", "encoding", "errors"]
+    };
+    let mut slots: Vec<Option<&Value>> = vec![None; names.len()];
+    if args.len() > names.len() {
+        return outside("with these arguments");
+    }
+    for (i, a) in args.iter().enumerate() {
+        slots[i] = Some(a);
+    }
+    for (k, v) in kwargs {
+        match names.iter().position(|n| n == k) {
+            Some(i) if slots[i].is_none() => slots[i] = Some(v),
+            _ => return outside("with these arguments"),
+        }
+    }
+    // `quote(b"..")` quotes the bytes and `unquote(b"..")` decodes them
+    // (Python 3.9 and later); `unquote_plus` takes only text.
+    let (text, raw): (String, Vec<u8>) = match slots[0] {
+        Some(Value::Str(t)) => (t.to_string(), t.as_bytes().to_vec()),
+        Some(Value::Bytes(b)) if func != "unquote_plus" => {
+            if quoting && !matches!(slots[2], None | Some(Value::None)) {
+                return outside("of bytes with an encoding");
+            }
+            (String::from_utf8_lossy(b).into_owned(), b.to_vec())
+        }
+        _ => return outside("of a value that is not a str"),
+    };
+    let is_bytes = matches!(slots[0], Some(Value::Bytes(_)));
+    let at = |name: &str| names.iter().position(|n| *n == name).and_then(|i| slots[i]);
+    let utf8 = |v: Option<&Value>| match v {
+        None | Some(Value::None) => true,
+        Some(Value::Str(e)) => {
+            matches!(
+                e.to_ascii_lowercase().replace('_', "-").as_str(),
+                "utf-8" | "utf8"
+            )
+        }
+        _ => false,
+    };
+    if !utf8(at("encoding")) {
+        return outside("with another encoding");
+    }
+    if quoting {
+        if !matches!(at("errors"), None | Some(Value::None)) {
+            return outside("with an errors argument");
+        }
+        let plus = func == "quote_plus";
+        let mut safe = match at("safe") {
+            None if plus => String::new(),
+            None => "/".to_owned(),
+            Some(Value::Str(s)) => s.to_string(),
+            Some(_) => return outside("with a safe argument that is not a str"),
+        };
+        if plus && raw.contains(&b' ') {
+            safe.push(' ');
+        }
+        let mut out = String::with_capacity(raw.len());
+        for &b in &raw {
+            if b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'.' | b'-' | b'~')
+                || (b.is_ascii() && safe.as_bytes().contains(&b))
+            {
+                out.push(if plus && b == b' ' { '+' } else { b as char });
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        return Ok(Value::str(&out));
+    }
+    if !matches!(at("errors"), None | Some(Value::None))
+        && !matches!(at("errors"), Some(Value::Str(e)) if &**e == "replace")
+    {
+        return outside("with an errors argument");
+    }
+    let text = if func == "unquote_plus" {
+        text.replace('+', " ")
+    } else {
+        text.to_string()
+    };
+    // Runs of ASCII are percent-decoded and decoded as UTF-8; other
+    // characters stay as they are.
+    let mut out = String::with_capacity(text.len());
+    let mut run: Vec<u8> = Vec::new();
+    let flush = |run: &mut Vec<u8>, out: &mut String| {
+        let mut bytes = Vec::with_capacity(run.len());
+        let mut i = 0;
+        while i < run.len() {
+            let hex = |c: u8| (c as char).to_digit(16);
+            if run[i] == b'%'
+                && i + 2 < run.len()
+                && let (Some(h), Some(l)) = (hex(run[i + 1]), hex(run[i + 2]))
+            {
+                bytes.push((h * 16 + l) as u8);
+                i += 3;
+            } else {
+                bytes.push(run[i]);
+                i += 1;
+            }
+        }
+        out.push_str(&String::from_utf8_lossy(&bytes));
+        run.clear();
+    };
+    if is_bytes {
+        // Bytes are percent-decoded whole, then decoded.
+        let mut run = raw;
+        flush(&mut run, &mut out);
+        return Ok(Value::str(&out));
+    }
+    for c in text.chars() {
+        if c.is_ascii() {
+            run.push(c as u8);
+        } else {
+            flush(&mut run, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut run, &mut out);
+    Ok(Value::str(&out))
+}
+
+/// `urlsplit`, `urlparse`, `urlunsplit` and `urlunparse` of str values, as
+/// CPython 3.13 computes them. `Ok(Err(why))` for a call the evaluator does
+/// not compute.
+fn url_call(func: &str, args: &[Value], kwargs: &[(String, Value)]) -> R<Result<Value, String>> {
+    let outside = |what: &str| {
+        Ok(Err(format!(
+            "urllib.parse.{func}() {what} is outside the simulation subset"
+        )))
+    };
+    if matches!(func, "quote" | "quote_plus" | "unquote" | "unquote_plus") {
+        return Ok(percent_call(func, args, kwargs));
+    }
+    if matches!(func, "urlunsplit" | "urlunparse") {
+        let n = if func == "urlunsplit" { 5 } else { 6 };
+        let [parts] = args else {
+            return outside("with these arguments");
+        };
+        let items: Vec<Value> = match parts {
+            Value::Tuple(t) => t.to_vec(),
+            Value::List(l) => l.borrow().clone(),
+            Value::Object(o) if o.kind == ObjectKind::NamedTuple => match o.field_values() {
+                Some(f) => f,
+                None => return outside("of these parts"),
+            },
+            _ => return outside("of these parts"),
+        };
+        let strs: Option<Vec<&str>> = items
+            .iter()
+            .map(|v| match v {
+                Value::Str(s) => Some(&**s),
+                _ => None,
+            })
+            .collect();
+        let (Some(p), true) = (strs, items.len() == n) else {
+            return outside("of parts that are not str values");
+        };
+        return Ok(Ok(Value::str(&if n == 5 {
+            unsplit(p[0], p[1], p[2], p[3], p[4])
+        } else {
+            unparse(p[0], p[1], p[2], p[3], p[4], p[5])
+        })));
+    }
+    // urlsplit(url, scheme='', allow_fragments=True)
+    let names = ["url", "scheme", "allow_fragments"];
+    let mut slots: [Option<&Value>; 3] = [None; 3];
+    if args.len() > 3 {
+        return outside("with these arguments");
+    }
+    for (i, a) in args.iter().enumerate() {
+        slots[i] = Some(a);
+    }
+    for (k, v) in kwargs {
+        match names.iter().position(|n| n == k) {
+            Some(i) if slots[i].is_none() => slots[i] = Some(v),
+            _ => return outside("with these arguments"),
+        }
+    }
+    let scheme = match slots[1] {
+        None => String::new(),
+        Some(Value::Str(s)) => s.to_string(),
+        Some(_) => return outside("with a scheme that is not a str"),
+    };
+    let url = match slots[0] {
+        Some(Value::Str(s)) => s.to_string(),
+        // The call is cached (`functools.lru_cache`): its arguments are
+        // hashed first.
+        Some(v @ (Value::List(_) | Value::Dict(_) | Value::Set(_, false))) => {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!("unhashable type: '{}'", v.type_name()),
+            });
+        }
+        // `_coerce_args`: a url that is not a str takes no str scheme, and
+        // is decoded as bytes; a false one decodes to ''.
+        Some(Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_))
+            if !scheme.is_empty() =>
+        {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: "Cannot mix str and non-str arguments".into(),
+            });
+        }
+        Some(v @ (Value::Int(_) | Value::Bool(_) | Value::Float(_))) if v.truthy() => {
+            return Err(Abort::Raise {
+                exc: "AttributeError".into(),
+                msg: format!("'{}' object has no attribute 'decode'", v.type_name()),
+            });
+        }
+        Some(
+            v @ (Value::None | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Bytes(_)),
+        ) if !v.truthy() => {
+            let (class, names): (&str, &[&str]) = if func == "urlsplit" {
+                (
+                    SPLIT_RESULT_BYTES,
+                    &["scheme", "netloc", "path", "query", "fragment"],
+                )
+            } else {
+                (
+                    PARSE_RESULT_BYTES,
+                    &["scheme", "netloc", "path", "params", "query", "fragment"],
+                )
+            };
+            return Ok(Ok(url_object(
+                class,
+                names
+                    .iter()
+                    .map(|n| (*n, Value::Bytes(std::rc::Rc::from(&[][..]))))
+                    .collect(),
+            )));
+        }
+        Some(_) => return outside("of a value that is not a str"),
+        None => return outside("without a url"),
+    };
+    let fragments = match slots[2] {
+        None => true,
+        Some(v @ (Value::Bool(_) | Value::Int(_) | Value::None | Value::Str(_))) => v.truthy(),
+        Some(_) => return outside("with this allow_fragments"),
+    };
+    let c0 = |c: char| c <= ' ';
+    let url: String = url
+        .trim_start_matches(c0)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let mut scheme: String = scheme
+        .trim_matches(c0)
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\r' | '\n'))
+        .collect();
+    let mut rest = url.as_str();
+    if let Some(i) = rest.find(':')
+        && i > 0
+        && rest.starts_with(|c: char| c.is_ascii_alphabetic())
+        && rest[..i]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c))
+    {
+        scheme = rest[..i].to_ascii_lowercase();
+        rest = &rest[i + 1..];
+    }
+    let mut netloc = "";
+    if let Some(after) = rest.strip_prefix("//") {
+        let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        netloc = &after[..end];
+        rest = &after[end..];
+        let (open, close) = (netloc.contains('['), netloc.contains(']'));
+        if open != close {
+            return Err(Abort::Raise {
+                exc: "ValueError".into(),
+                msg: "Invalid IPv6 URL".into(),
+            });
+        }
+        if open {
+            return outside("of a bracketed host");
+        }
+    }
+    let mut fragment = "";
+    if fragments && let Some((u, f)) = rest.split_once('#') {
+        rest = u;
+        fragment = f;
+    }
+    let mut query = "";
+    if let Some((u, q)) = rest.split_once('?') {
+        rest = u;
+        query = q;
+    }
+    if !netloc.is_ascii() {
+        // `_checknetloc` normalizes it with NFKC.
+        return outside("of a host that is not ASCII");
+    }
+    if func == "urlsplit" {
+        return Ok(Ok(url_object(
+            SPLIT_RESULT,
+            vec![
+                ("scheme", Value::str(&scheme)),
+                ("netloc", Value::str(netloc)),
+                ("path", Value::str(rest)),
+                ("query", Value::str(query)),
+                ("fragment", Value::str(fragment)),
+            ],
+        )));
+    }
+    let mut params = "";
+    if USES_PARAMS.contains(&scheme.as_str()) && rest.contains(';') {
+        let from = rest.rfind('/').unwrap_or(0);
+        if let Some(i) = rest[from..].find(';').map(|i| i + from) {
+            params = &rest[i + 1..];
+            rest = &rest[..i];
+        }
+    }
+    Ok(Ok(url_object(
+        PARSE_RESULT,
+        vec![
+            ("scheme", Value::str(&scheme)),
+            ("netloc", Value::str(netloc)),
+            ("path", Value::str(rest)),
+            ("params", Value::str(params)),
+            ("query", Value::str(query)),
+            ("fragment", Value::str(fragment)),
+        ],
+    )))
+}
+
+fn unsplit(scheme: &str, netloc: &str, path: &str, query: &str, fragment: &str) -> String {
+    let mut url = path.to_owned();
+    if !netloc.is_empty() {
+        if !url.is_empty() && !url.starts_with('/') {
+            url.insert(0, '/');
+        }
+        url = format!("//{netloc}{url}");
+    } else if url.starts_with("//")
+        || (!scheme.is_empty()
+            && USES_NETLOC.contains(&scheme)
+            && (url.is_empty() || url.starts_with('/')))
+    {
+        url = format!("//{url}");
+    }
+    if !scheme.is_empty() {
+        url = format!("{scheme}:{url}");
+    }
+    if !query.is_empty() {
+        url = format!("{url}?{query}");
+    }
+    if !fragment.is_empty() {
+        url = format!("{url}#{fragment}");
+    }
+    url
+}
+
+fn unparse(
+    scheme: &str,
+    netloc: &str,
+    path: &str,
+    params: &str,
+    query: &str,
+    fragment: &str,
+) -> String {
+    let path = if params.is_empty() {
+        path.to_owned()
+    } else {
+        format!("{path};{params}")
+    };
+    unsplit(scheme, netloc, &path, query, fragment)
+}
+
+/// `hostname`, `port`, `username` and `password` of a `urlsplit` or
+/// `urlparse` result, computed from its netloc as CPython does; `None` for
+/// another attribute or object.
+pub(crate) fn url_result_attr(o: &Object, name: &str) -> Option<R<Result<Value, String>>> {
+    if !is_url_result(&o.class) || !matches!(name, "hostname" | "port" | "username" | "password") {
+        return None;
+    }
+    // An empty bytes result (`urlsplit(None)`) has no netloc parts.
+    if matches!(o.get("netloc"), Some(Value::Bytes(b)) if b.is_empty()) {
+        return Some(Ok(Ok(Value::None)));
+    }
+    let Some(Value::Str(netloc)) = o.get("netloc") else {
+        return Some(Ok(Err(format!(
+            ".{name} of a URL whose netloc is not a str is outside the simulation subset"
+        ))));
+    };
+    if !netloc.is_ascii() || netloc.contains('[') {
+        return Some(Ok(Err(format!(
+            ".{name} of a URL with this host is outside the simulation subset"
+        ))));
+    }
+    let (userinfo, hostinfo) = match netloc.rsplit_once('@') {
+        Some((u, h)) => (Some(u), h),
+        None => (None, &*netloc),
+    };
+    let (host, port) = match hostinfo.split_once(':') {
+        Some((h, p)) => (h, (!p.is_empty()).then_some(p)),
+        None => (hostinfo, None),
+    };
+    Some(Ok(Ok(match name {
+        "username" => userinfo.map_or(Value::None, |u| {
+            Value::str(u.split_once(':').map_or(u, |(n, _)| n))
+        }),
+        "password" => userinfo
+            .and_then(|u| u.split_once(':'))
+            .map_or(Value::None, |(_, p)| Value::str(p)),
+        "hostname" if host.is_empty() => Value::None,
+        "hostname" => Value::str(&host.to_ascii_lowercase()),
+        _ => match port {
+            None => Value::None,
+            Some(p) if !p.bytes().all(|b| b.is_ascii_digit()) => {
+                return Some(Err(Abort::Raise {
+                    exc: "ValueError".into(),
+                    msg: format!(
+                        "Port could not be cast to integer value as {}",
+                        value::str_repr(p)
+                    ),
+                }));
+            }
+            Some(p) => match p.trim_start_matches('0').len() <= 5
+                && p.parse::<i64>().is_ok_and(|n| n <= 65535)
+            {
+                true => Value::Int(p.parse::<i64>().unwrap_or(0)),
+                false => {
+                    return Some(Err(Abort::Raise {
+                        exc: "ValueError".into(),
+                        msg: "Port out of range 0-65535".into(),
+                    }));
+                }
+            },
+        },
+    })))
+}
+
+/// `geturl()` of a `urlsplit` or `urlparse` result.
+pub(crate) fn url_result_geturl(o: &Object) -> Option<Value> {
+    let f = o.field_values()?;
+    if f.iter()
+        .all(|v| matches!(v, Value::Bytes(b) if b.is_empty()))
+    {
+        return Some(Value::Bytes(std::rc::Rc::from(&[][..])));
+    }
+    let s: Option<Vec<&str>> = f
+        .iter()
+        .map(|v| match v {
+            Value::Str(s) => Some(&**s),
+            _ => None,
+        })
+        .collect();
+    match (o.class.as_str(), s?.as_slice()) {
+        (SPLIT_RESULT, [a, b, c, d, e]) => Some(Value::str(&unsplit(a, b, c, d, e))),
+        (PARSE_RESULT, [a, b, c, d, e, g]) => Some(Value::str(&unparse(a, b, c, d, e, g))),
+        _ => None,
+    }
 }

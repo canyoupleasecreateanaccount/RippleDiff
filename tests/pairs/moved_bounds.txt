@@ -1,0 +1,186 @@
+A bound, a text of a dispatch and a constant of a class change: the values on the
+moved side are tried for parameters, attributes and constructor arguments, also in
+callers.
+=== base m.py
+class Box:
+    def __init__(self, label, size):
+        self.label = label
+        self.size = size
+
+    def show(self):
+        return 1 if self.size > 3 else 2
+
+    def both(self):
+        return self.label.upper() if self.size > 3 else 2
+
+
+class Typed:
+    def __init__(self, size: int):
+        self.size = size
+
+    def show(self):
+        return 1 if self.size > 3 else 2
+
+
+class Priv:
+    def __init__(self, size=None):
+        self._size = size or 0
+
+    def show(self):
+        return 1 if self._size > 3 else 2
+
+
+def plain(size):
+    return 1 if size > 3 else 2
+
+
+def held(box):
+    return 1 if box.size > 3 else 2
+
+
+def text(box: Typed):
+    return 1 if box.size > 3 else 2
+
+
+class Mode:
+    def __init__(self, mode, level=1):
+        self.mode = mode
+        self.level = level
+
+    def pick(self):
+        if self.mode in ("a", "b", "c", "d", "e"):
+            return 1
+        if self.level == 7:
+            return 5
+        return 2
+
+    def deep(self):
+        return self.pick()
+
+
+def far(m: Mode):
+    return m.pick()
+
+
+def items(xs: list[int]):
+    return [x for x in xs if x > 3]
+
+
+class Shop:
+    LIMIT = 30
+
+    def __init__(self, name):
+        self.name = name
+        self.box = Box(name, 1)
+
+    def allowed(self, n):
+        return n < self.LIMIT
+
+    def buy(self, n: int):
+        if self.allowed(n):
+            return "ok"
+        return "no"
+
+    def show(self, size):
+        self.box.size = size
+        return self.box.show()
+
+=== head m.py
+class Box:
+    def __init__(self, label, size):
+        self.label = label
+        self.size = size
+
+    def show(self):
+        return 1 if self.size > 4 else 2
+
+    def both(self):
+        return self.label.upper() if self.size > 4 else 2
+
+
+class Typed:
+    def __init__(self, size: int):
+        self.size = size
+
+    def show(self):
+        return 1 if self.size > 4 else 2
+
+
+class Priv:
+    def __init__(self, size=None):
+        self._size = size or 0
+
+    def show(self):
+        return 1 if self._size > 4 else 2
+
+
+def plain(size):
+    return 1 if size > 4 else 2
+
+
+def held(box):
+    return 1 if box.size > 4 else 2
+
+
+def text(box: Typed):
+    return 1 if box.size > 4 else 2
+
+
+class Mode:
+    def __init__(self, mode, level=1):
+        self.mode = mode
+        self.level = level
+
+    def pick(self):
+        if self.mode in ("a", "b", "c", "d", "e", "f"):
+            return 1
+        if self.level == 7:
+            return 5
+        return 2
+
+    def deep(self):
+        return self.pick()
+
+
+def far(m: Mode):
+    return m.pick()
+
+
+def items(xs: list[int]):
+    return [x for x in xs if x > 4]
+
+
+class Shop:
+    LIMIT = 50
+
+    def __init__(self, name):
+        self.name = name
+        self.box = Box(name, 1)
+
+    def allowed(self, n):
+        return n < self.LIMIT
+
+    def buy(self, n: int):
+        if self.allowed(n):
+            return "ok"
+        return "no"
+
+    def show(self, size):
+        self.box.size = size
+        return self.box.show()
+
+=== expect
+m.Box.both: same output_changed branch_changed
+m.Box.show: same output_changed
+m.Mode.deep: same output_changed branch_changed
+m.Mode.pick: same output_changed branch_changed
+m.Priv.show: same output_changed
+m.Shop.allowed: same output_changed
+m.Shop.buy: same output_changed branch_changed
+m.Shop.show: same output_changed
+m.Typed.show: same output_changed
+m.far: same output_changed branch_changed
+m.held: same output_changed
+m.items: same output_changed
+m.plain: same output_changed
+m.text: same output_changed

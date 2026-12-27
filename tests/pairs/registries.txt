@@ -1,0 +1,143 @@
+A registry whose classes get another constructor when they are registered; it sets attributes under computed names.
+=== base m.py
+import functools
+import inspect
+
+from toolkit import Session
+
+
+KINDS = {}
+
+
+def keeps_arguments(init):
+    names = [n for n in inspect.signature(init).parameters if n != "self"]
+
+    @functools.wraps(init)
+    def made(self, *args, **kwargs):
+        for name, value in list(zip(names, args)) + list(kwargs.items()):
+            setattr(self, name, value)
+        return init(self, *args, **kwargs)
+
+    return made
+
+
+class Kind:
+    @classmethod
+    def named(cls, name):
+        def keep(sub):
+            if not hasattr(sub.__init__, "__wrapped__"):
+                sub.__init__ = keeps_arguments(sub.__init__)
+            KINDS[name] = sub
+            return sub
+
+        return keep
+
+
+@Kind.named("web")
+@Kind.named("http")
+class Web(Kind):
+    def __init__(self, url, tries=1):
+        self.session = Session(url)
+        self.check()
+
+    def check(self):
+        self.ok = True
+
+    def label(self, x):
+        return self.url, x
+
+    def left(self, n):
+        return self.tries - n
+
+    def send(self, x):
+        return self.session.post(x), 1
+
+
+class Plain(Kind):
+    def __init__(self, url):
+        self.session = Session(url)
+
+    def send(self, x):
+        return self.session, x
+
+
+def make(name, url):
+    return KINDS[name](url).url
+
+
+def make_web(url):
+    return make("web", url), 1
+=== head m.py
+import functools
+import inspect
+
+from toolkit import Session
+
+
+KINDS = {}
+
+
+def keeps_arguments(init):
+    names = [n for n in inspect.signature(init).parameters if n != "self"]
+
+    @functools.wraps(init)
+    def made(self, *args, **kwargs):
+        for name, value in list(zip(names, args)) + list(kwargs.items()):
+            setattr(self, name, value)
+        return init(self, *args, **kwargs)
+
+    return made
+
+
+class Kind:
+    @classmethod
+    def named(cls, name):
+        def keep(sub):
+            if not hasattr(sub.__init__, "__wrapped__"):
+                sub.__init__ = keeps_arguments(sub.__init__)
+            KINDS[name] = sub
+            return sub
+
+        return keep
+
+
+@Kind.named("web")
+@Kind.named("http")
+class Web(Kind):
+    def __init__(self, url, tries=1):
+        self.session = Session(url)
+        self.check()
+
+    def check(self):
+        self.ok = True
+
+    def label(self, x):
+        return self.url, x, 1
+
+    def left(self, n):
+        return self.tries - n - 1
+
+    def send(self, x):
+        return self.session.post(x), 2
+
+
+class Plain(Kind):
+    def __init__(self, url):
+        self.session = Session(url)
+
+    def send(self, x):
+        return self.session, x, 1
+
+
+def make(name, url):
+    return KINDS[name](url).url
+
+
+def make_web(url):
+    return make("web", url), 2
+=== expect
+m.Web.label: output_changed
+m.Web.left: output_changed
+m.Web.send: output_changed
+m.Plain.send: output_changed
+m.make_web: output_changed

@@ -1,0 +1,243 @@
+Inputs whose class one version cannot build.
+=== base m.py
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from typing import Any
+import foreign
+
+
+class Store:
+    keep = True
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.RLock()
+        self._depth = 0
+        self.db = sqlite3.connect(path)
+        self.db.commit()
+
+    @contextmanager
+    def tx(self):
+        with self._lock:
+            outer = self._depth == 0
+            if outer and not self.db.in_transaction:
+                self.db.execute("begin immediate")
+            self._depth += 1
+            try:
+                yield self.db
+                if outer:
+                    self.db.commit()
+            except BaseException:
+                if outer:
+                    self.db.rollback()
+                raise
+            finally:
+                self._depth -= 1
+
+    def event(self, db: Any, type_: str, **data: Any) -> None:
+        db.execute("insert", (type_, json.dumps(data, default=str)))
+
+    def _replace(self, db: Any, table: str, columns, rows) -> None:
+        columns = tuple(columns)
+        db.executemany(f"insert into {table} ({', '.join(columns)})", rows)
+
+    def save(self, doc: dict, n: int):
+        with self.tx() as db:
+            db.execute("delete", (doc["id"],))
+            self._replace(db, "docs", ("id", "n"), [(doc["id"], limit(n))])
+            self.event(db, "saved", id=doc["id"])
+        return limit(n)
+
+
+class Runtime:
+    store: Store
+
+    def __init__(self, store):
+        self.store = store
+
+
+def current() -> Runtime:
+    return foreign.current()
+
+
+def d01(n):
+    st = Store("x.db")
+    st.save({"id": "a"}, n)
+    return limit(n)
+
+
+def d02(n):
+    rt = current()
+    rt.store.save({"id": "a"}, n)
+    return limit(n)
+
+
+def d03(n, store: Store):
+    store.save({"id": "a"}, n)
+    return limit(n)
+
+
+def d04(n, rt: Runtime):
+    with rt.store.tx() as db:
+        rt.store._replace(db, "docs", ("id", "n"), [("x", limit(n))])
+        db.executemany("x", [])
+    return limit(n)
+
+
+class App:
+    store: Store
+    name: str
+
+
+def d05(n):
+    app: App = foreign.app()
+    with app.store.tx() as db:
+        db.execute("x", limit(n))
+    return limit(n)
+
+
+def d06(n, app: App):
+    with app.store.tx() as db:
+        db.execute("x", (n,))
+    app.store.save({"id": "a"}, n)
+    return limit(n)
+
+
+def d07(n):
+    with foreign.make(n).open() as db:
+        db.execute("x", (n,))
+    with foreign.make(n).open(), foreign.make(2).open():
+        n += 1
+    return limit(n)
+
+
+def limit(n):
+    return n + 1
+=== head m.py
+import json
+import sqlite3
+import threading
+from contextlib import contextmanager
+from typing import Any
+import foreign
+
+
+class Store:
+    keep = True
+
+    def __init__(self, path):
+        self.path = path
+        self._lock = threading.RLock()
+        self._depth = 0
+        self.db = sqlite3.connect(path)
+        self.db.commit()
+
+    @contextmanager
+    def tx(self):
+        with self._lock:
+            outer = self._depth == 0
+            if outer and not self.db.in_transaction:
+                self.db.execute("begin immediate")
+            self._depth += 1
+            try:
+                yield self.db
+                if outer:
+                    self.db.commit()
+            except BaseException:
+                if outer:
+                    self.db.rollback()
+                raise
+            finally:
+                self._depth -= 1
+
+    def event(self, db: Any, type_: str, **data: Any) -> None:
+        db.execute("insert", (type_, json.dumps(data, default=str)))
+
+    def _replace(self, db: Any, table: str, columns, rows) -> None:
+        columns = tuple(columns)
+        db.executemany(f"insert into {table} ({', '.join(columns)})", rows)
+
+    def save(self, doc: dict, n: int):
+        with self.tx() as db:
+            db.execute("delete", (doc["id"],))
+            self._replace(db, "docs", ("id", "n"), [(doc["id"], limit(n))])
+            self.event(db, "saved", id=doc["id"])
+        return limit(n)
+
+
+class Runtime:
+    store: Store
+
+    def __init__(self, store):
+        self.store = store
+
+
+def current() -> Runtime:
+    return foreign.current()
+
+
+def d01(n):
+    st = Store("x.db")
+    st.save({"id": "a"}, n)
+    return limit(n)
+
+
+def d02(n):
+    rt = current()
+    rt.store.save({"id": "a"}, n)
+    return limit(n)
+
+
+def d03(n, store: Store):
+    store.save({"id": "a"}, n)
+    return limit(n)
+
+
+def d04(n, rt: Runtime):
+    with rt.store.tx() as db:
+        rt.store._replace(db, "docs", ("id", "n"), [("x", limit(n))])
+        db.executemany("x", [])
+    return limit(n)
+
+
+class App:
+    store: Store
+    name: str
+
+
+def d05(n):
+    app: App = foreign.app()
+    with app.store.tx() as db:
+        db.execute("x", limit(n))
+    return limit(n)
+
+
+def d06(n, app: App):
+    with app.store.tx() as db:
+        db.execute("x", (n,))
+    app.store.save({"id": "a"}, n)
+    return limit(n)
+
+
+def d07(n):
+    with foreign.make(n).open() as db:
+        db.execute("x", (n,))
+    with foreign.make(n).open(), foreign.make(2).open():
+        n += 1
+    return limit(n)
+
+
+def limit(n):
+    return n + 2
+=== expect
+m.Store._replace: same
+m.Store.save: same_error output_changed
+m.d01: output_changed
+m.d02: output_changed
+m.d03: output_changed
+m.d04: output_changed
+m.d05: output_changed
+m.d06: output_changed
+m.d07: output_changed

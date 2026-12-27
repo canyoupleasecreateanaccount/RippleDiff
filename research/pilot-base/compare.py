@@ -1,22 +1,38 @@
-"""compare.py NAME=DIR ... [--groups] [--partial]: compare runs of run.sh.
+"""compare.py NAME=RUN ... [--groups] [--partial] [--findings]: compare runs.
 
-Each DIR is the `res` directory of a run. Prints Markdown tables: every
-commit, each pilot group (--groups), and the commits every run finished.
-With --partial, also what made the reports partial.
+Each RUN is the `res` directory of a run of run.sh or a file keep.py wrote
+(results/*.jsonl.xz). Prints Markdown tables: every commit, each pilot group
+(--groups), and the commits every run finished. With --partial, also what
+made the reports partial. With --findings, the functions with a changed
+output or error in the first run and none in the last, with what the last
+run says about them.
 """
 import collections
 import glob
 import json
+import lzma
 import os
 import statistics
 import sys
 
-KEYS = ["same", "same_error", "output_changed", "branch_changed", "error_changed", "unknown", "external"]
+KEYS = ["same", "same_error", "output_changed", "branch_changed", "error_changed", "outside_changed", "unknown", "external"]
 sets = []
+
+
+def kept(path):
+    """The runs of a file keep.py wrote, by id."""
+    with lzma.open(path, "rt", encoding="utf-8") as f:
+        rs = [json.loads(line) for line in f]
+    return {"%s-%s" % (r["repo"].replace("/", "__"), r["sha"][:8]): r for r in rs}
+
+
 for a in sys.argv[1:]:
     if a.startswith("--"):
         continue
     name, d = a.split("=", 1)
+    if os.path.isfile(d):
+        sets.append((name, kept(d)))
+        continue
     rs = {}
     for f in glob.glob(os.path.join(d, "*.json")):
         try:
@@ -47,6 +63,7 @@ def metrics(rs, ids):
         if r.get("static"):
             m["st_" + r["static"]] += 1
         m["secrets"] += r.get("secrets", 0)
+        m["has_secrets"] += "secrets" in r
         m["config"] += sum((r.get("config_changes") or {}).values())
         ex = r.get("explorations") or []
         if not any("counts" in e for e in ex):
@@ -96,7 +113,7 @@ ROWS = [
     ("error_changed", lambda m: m["error_changed"]),
     ("runs with findings", lambda m: m["find_runs"]),
     ("runs without exploration", lambda m: m["noexp"]),
-    ("secrets found", lambda m: m["secrets"]),
+    ("secrets found", lambda m: m["secrets"] if m["has_secrets"] else "not kept"),
     ("configuration changes", lambda m: m["config"]),
 ]
 
@@ -162,3 +179,28 @@ common = {
 table(f"Commits every run finished ({len(common)})", common)
 if "--partial" in sys.argv:
     partial({rid for rid in everything if all(rs.get(rid, {}).get("static") for _, rs in sets)})
+
+
+def findings(r):
+    """The explored functions of a run, and those with a finding."""
+    ex = {e["entry"]: e for e in r.get("explorations") or [] if "counts" in e and not e.get("new_code")}
+    return ex, {n for n, e in ex.items() if e["counts"].get("output_changed") or e["counts"].get("error_changed")}
+
+
+if "--findings" in sys.argv:
+    (old, first), (new, last) = sets[0], sets[-1]
+    lost, gained, both = [], 0, 0
+    for rid in sorted(common):
+        _, a = findings(first[rid])
+        ex, b = findings(last[rid])
+        both += len(a & b)
+        gained += len(b - a)
+        for n in sorted(a - b):
+            c = ex[n]["counts"] if n in ex else {}
+            lost.append((rid, n, ", ".join(f"{k} {c[k]}" for k in KEYS if c.get(k)) or "not run"))
+    print(f"\n#### Functions with findings, {old} to {new}\n")
+    print(f"in both {both}, only in {new} {gained}, only in {old} {len(lost)}\n")
+    if lost:
+        print(f"| Commit | Function | In {new} |\n|---|---|---|")
+    for row in lost:
+        print("| %s | `%s` | %s |" % row)

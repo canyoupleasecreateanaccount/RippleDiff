@@ -1,0 +1,167 @@
+Functions that read what a change sets at import are run, also those that
+get it by a local import, `getattr`, a default value, a decorator, a table
+or an object made at import, and inputs around the constant are tried.
+=== base conf.py
+LIMIT = 3
+
+
+class Settings:
+    depth = 3
+
+
+class Client:
+    def __init__(self):
+        self.retries = 3
+
+    def tries(self):
+        return self.retries
+
+
+class Row:
+    def __init__(self, n: int):
+        self.n = n
+        self.size = n + 3
+
+
+def scale(x):
+    return x * 3
+
+
+CLIENT = Client()
+TABLE = {"a": LIMIT}
+SCALED = scale(5)
+OTHER = 7
+=== head conf.py
+LIMIT = 4
+
+
+class Settings:
+    depth = 4
+
+
+class Client:
+    def __init__(self):
+        self.retries = 4
+
+    def tries(self):
+        return self.retries
+
+
+class Row:
+    def __init__(self, n: int):
+        self.n = n
+        self.size = n + 4
+
+
+def scale(x):
+    return x * 4
+
+
+CLIENT = Client()
+TABLE = {"a": LIMIT}
+SCALED = scale(5)
+OTHER = 7
+=== base deco.py
+import functools
+
+
+def times(f):
+    @functools.wraps(f)
+    def run(*args):
+        return f(*args) * 3
+
+    return run
+=== head deco.py
+import functools
+
+
+def times(f):
+    @functools.wraps(f)
+    def run(*args):
+        return f(*args) * 4
+
+    return run
+=== base m.py
+import conf
+from conf import CLIENT, LIMIT as MOST, SCALED, TABLE
+from deco import times
+
+
+def by_module(x: int):
+    return x > conf.LIMIT
+
+
+def by_alias(x: int):
+    return x > MOST
+
+
+def local_module(x: int):
+    import conf as c
+
+    return x > c.LIMIT
+
+
+def local_name(x: int):
+    from conf import LIMIT
+
+    return x > LIMIT
+
+
+def by_getattr(x: int):
+    return x > getattr(conf, "LIMIT")
+
+
+def of_table(x: int):
+    return x + TABLE["a"]
+
+
+def of_class(x: int):
+    return x + conf.Settings().depth
+
+
+def of_object(x: int):
+    return x + CLIENT.tries()
+
+
+def of_attribute(x: int):
+    return x + conf.CLIENT.retries
+
+
+def of_call(x: int):
+    return x + SCALED
+
+
+def as_default(x: int, y=MOST):
+    return x + y
+
+
+def calls_reader(x: int):
+    return as_default(x)
+
+
+@times
+def decorated(x: int):
+    return x
+
+
+def made(n: int):
+    return conf.Row(n).size
+
+
+def other(x: int):
+    return x > conf.OTHER
+=== expect
+m.by_module: same output_changed
+m.by_alias: same output_changed
+m.local_module: same output_changed
+m.local_name: same output_changed
+m.by_getattr: same output_changed
+m.of_table: output_changed
+m.of_class: output_changed
+m.of_object: output_changed
+m.of_attribute: output_changed
+m.of_call: output_changed
+m.as_default: same output_changed
+m.calls_reader: output_changed
+m.decorated: same output_changed
+m.made: output_changed

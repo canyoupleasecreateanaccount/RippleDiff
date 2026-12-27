@@ -1,0 +1,118 @@
+Callers of `cached_property`, `hybrid_property`, `reify` and own descriptors whose
+function changed.
+=== base m.py
+from functools import cached_property
+
+
+class Box:
+    @cached_property
+    def area(self):
+        return 2
+
+    def own(self):
+        return self.area + 1
+
+
+class Sub(Box):
+    def more(self):
+        return self.area + 2
+
+    def up(self):
+        return super().area
+
+
+class Holder:
+    def __init__(self):
+        self.box = Box()
+
+    def held(self):
+        return self.box.area
+
+
+def known():
+    return Box().area
+
+
+def param(b):
+    return b.area
+
+
+def noted(b: Box):
+    return b.area
+
+
+def user():
+    return param(Box())
+
+
+def items():
+    return [b.area for b in [Box(), Sub()]]
+
+
+def dyn():
+    return getattr(Box(), "area")
+
+=== head m.py
+from functools import cached_property
+
+
+class Box:
+    @cached_property
+    def area(self):
+        return 4
+
+    def own(self):
+        return self.area + 1
+
+
+class Sub(Box):
+    def more(self):
+        return self.area + 2
+
+    def up(self):
+        return super().area
+
+
+class Holder:
+    def __init__(self):
+        self.box = Box()
+
+    def held(self):
+        return self.box.area
+
+
+def known():
+    return Box().area
+
+
+def param(b):
+    return b.area
+
+
+def noted(b: Box):
+    return b.area
+
+
+def user():
+    return param(Box())
+
+
+def items():
+    return [b.area for b in [Box(), Sub()]]
+
+
+def dyn():
+    return getattr(Box(), "area")
+
+=== expect
+m.Box.area: output_changed
+m.Box.own: output_changed
+m.Holder.held: output_changed
+m.Sub.more: output_changed
+m.Sub.up: output_changed
+m.dyn: output_changed
+m.items: output_changed
+m.known: output_changed
+m.noted: output_changed
+m.param: same_code
+m.user: output_changed

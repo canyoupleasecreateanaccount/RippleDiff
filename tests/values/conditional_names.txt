@@ -1,0 +1,110 @@
+Names a module binds in the branch that runs when it is imported (on Linux).
+=== file app/__init__.py
+=== file app/flags.py
+import sys
+
+ISWINDOWS = sys.platform == "win32"
+ISOSX = sys.platform == "darwin"
+ISLINUX = sys.platform == "linux"
+PYPY = hasattr(sys, "pypy_version_info") and sys.version_info[0] > 2
+=== file app/plat.py
+from app.flags import ISLINUX, ISOSX, ISWINDOWS
+
+if ISWINDOWS:
+    FOLDER = "C:\\"
+elif ISOSX:
+    FOLDER = "/x"
+elif ISLINUX:
+    FOLDER = "/"
+else:
+    FOLDER = "/y"
+=== file app/mac/__init__.py
+=== file app/mac/clip.py
+def read(n):
+    return n + 1000
+
+
+def empty():
+    return False
+=== file app/clip.py
+import sys
+
+if sys.platform == "darwin":
+    from .mac.clip import read, empty
+else:
+    def read(n):
+        return n + 3000
+
+    def empty():
+        return True
+=== file app/sigs.py
+from .flags import PYPY
+
+
+def check(n):
+    return n + 1
+
+
+if PYPY:
+    check_orig = check
+
+    def check(n):
+        if n > 1000:
+            return -1
+        return check_orig(n)
+
+
+def use(n):
+    return check(n) + NNN
+=== file app/main.py
+from . import clip, plat
+from .clip import read
+from .plat import FOLDER
+
+
+def fast(n):
+    return n + NNN
+
+
+def slow(n):
+    return n - NNN
+
+
+MODE = "fast"
+
+if MODE == "fast":
+    run = fast
+else:
+    run = slow
+
+
+def through_module(n):
+    return plat.FOLDER, n + NNN
+
+
+def imported(n):
+    return FOLDER, n + NNN
+
+
+def functions(n):
+    return read(n) + NNN, clip.empty(), clip.read(1)
+
+
+def named(n):
+    return run(n)
+=== values
+app.sigs.use(1)
+  before: 3
+  after: 4
+app.main.through_module(1)
+  before: ('/', 2)
+  after: ('/', 3)
+app.main.imported(1)
+  before: ('/', 2)
+  after: ('/', 3)
+app.main.functions(1)
+  before: (3002, True, 3001)
+  after: (3003, True, 3001)
+app.main.named(1)
+  before: 2
+  after: 3

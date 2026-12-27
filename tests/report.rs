@@ -93,16 +93,18 @@ fn injection_report(dir: &Path) -> PathBuf {
     out
 }
 
-/// Two independent change sets (price+label share a caller; tax is separate),
-/// with a scenario for the tax set and CLI exploration.
+/// Three independent change sets (price+label share a caller; tax is separate;
+/// only the docstring of `told` changes), with a scenario for the tax set and
+/// CLI exploration.
 fn change_sets_report(dir: &Path) -> PathBuf {
     let repo = dir.join("sets");
     std::fs::create_dir_all(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
-    let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    if t > 5:\n        return t\n    return 0\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n";
+    let before = "def price(x):\n    return x + 1\n\n\ndef order(x):\n    p = price(x)\n    return p\n\n\ndef tax(x):\n    return x * 2\n\n\ndef invoice(x):\n    t = tax(x)\n    if t > 5:\n        return t\n    return 0\n\n\ndef label(x):\n    return x\n\n\ndef page(x):\n    return price(x) + label(x)\n\n\ndef told(x):\n    \"\"\"One.\"\"\"\n    return x * 7\n";
     let after = before
         .replace("x + 1", "x + 2")
         .replace("x * 2", "x * 3")
+        .replace("One.", "Two.")
         .replace(
             "    return x\n\n\ndef page",
             "    return x + 0\n\n\ndef page",

@@ -1,0 +1,125 @@
+Computed attributes of objects not all classes of which are known, and what
+functions handed to other code (`map`, `partial`) get.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== computed-attr-of-mapped-lambda: main.held
+class Box:
+    def __init__(self, rows):
+        self.rows = rows
+RATES = {'v': 0}
+BOXES = list(map(lambda q: q, [Box(RATES)]))
+def main():
+    getattr(BOXES[0], str('rows'))['v'] = predict(1)
+    def held():
+        return RATES['v']
+    held()
+=== computed-attr-of-mapped-function: main.held same
+class Box:
+    def __init__(self, rows):
+        self.rows = rows
+def same(q):
+    return q
+RATES = {'v': 0}
+BOXES = list(map(same, [Box(RATES)]))
+def main():
+    getattr(BOXES[0], str('rows'))['v'] = predict(1)
+    def held():
+        return RATES['v']
+    held()
+=== computed-attr-of-maybe-outside: held
+import json
+RATES = {'v': 0}
+class Box:
+    def __init__(self):
+        self.rows = RATES
+def put(o, name):
+    getattr(o, name)['v'] = predict(1)
+def held():
+    return RATES['v']
+def main():
+    put([Box(), json.loads('1')][0], 'rows')
+    held()
+=== computed-setattr-of-maybe-outside: held
+import json
+class Box:
+    def __init__(self):
+        self.rows = None
+def put(o, name, v):
+    setattr(o, name, v)
+def held(o):
+    return o.rows
+def main():
+    o = [Box(), json.loads('1')][0]
+    put(o, 'rows', predict(1))
+    held(o)
+=== computed-setattr-then-item: held
+import json
+RATES = {'v': 0}
+class Box:
+    def __init__(self):
+        self.rows = None
+def put(o, name, v):
+    setattr(o, name, v)
+def held(o):
+    return o.rows['v']
+def main():
+    o = [Box(), json.loads('1')][0]
+    put(o, 'rows', RATES)
+    RATES['v'] = predict(1)
+    held(o)
+=== partial-append-object: main.held
+import functools
+class Box:
+    def __init__(self, first, rows):
+        self.rows = rows
+RATES = {'v': 0}
+BOXES = [Box(1, dict.fromkeys(['k'], RATES))]
+def main():
+    getattr(BOXES[:1][0], str('rows'))['k']['v'] = predict(1)
+    def held():
+        return RATES['v']
+    held()
+    functools.partial(BOXES.append, Box(RATES, BOXES[0].rows))()
+=== partial-append-mapped-object: main.held
+import functools
+class Box:
+    def __init__(self, first, rows):
+        self.rows = rows
+class Rates:
+    base = {'v': 0}
+RATES = Rates.base
+BOXES = list(map(lambda q: q, [Box(1, dict.fromkeys(['k'], RATES))]))
+def main():
+    getattr(BOXES[:1][0], str('rows'))['k']['v'] = predict(1)
+    def held():
+        return Rates.base['v']
+    held()
+    functools.partial(BOXES.append, Box(Rates.base, BOXES[0].rows))()
+=== partial-gives-lists-whole: go first
+import functools
+def first(rows):
+    return rows[0]
+def go():
+    rows = [0]
+    f = functools.partial(first, rows)
+    rows[0] = predict(1)
+    return f()
+=== partialmethod-two-given: go
+from functools import partialmethod
+def paint(self, kind, size, rows):
+    rows.append(predict(kind))
+class Gen:
+    sql = partialmethod(paint, 1, 2)
+def go():
+    rows = []
+    Gen().sql(rows)
+    return rows
+=== map-does-not-give-the-function: go
+def other(q):
+    return q
+def same(q):
+    return 1
+def go():
+    same.rate = predict(1)
+    return [same.rate, list(map(same, [other]))]

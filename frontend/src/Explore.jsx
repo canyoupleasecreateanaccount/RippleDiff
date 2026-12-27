@@ -8,13 +8,17 @@ import { check, editorValue, specToJson } from './values.js';
 // `ripplediff analyze --explore` are shown until the reviewer reruns.
 
 const MAX_ROWS = 200;
+// Starts the note about stubs that stand in for functions the change reaches (src/simulation/explore.rs).
+const HIDDEN_CHANGE = 'a stub gave the result of a function the change reaches';
 const CASE_LIMITS = [64, 256, 1024];
 const FLAGS = [
   ['changed', 'any change'],
+  ['high', 'high confidence'],
   ['output_changed', 'output changed'],
   ['branch_changed', 'branch changed'],
   ['error_changed', 'error changed'],
   ['same_error', 'same exception type'],
+  ['outside_changed', 'outside code used differently'],
   ['unknown', 'unknown'],
   ['external', 'relies on outside code'],
   ['all', 'all cases'],
@@ -43,6 +47,16 @@ function isTestOrExample(symbol) {
   return symbol.split('.').some((p) => NON_PRODUCT.has(p) || p.startsWith('test_') || p.endsWith('_test') || p.endsWith('_tests'));
 }
 
+// Confidence of a changed case (see docs/SIMULATION.md, "Confidence of a
+// finding"): changed cases are listed high first.
+const CONFIDENCE_RANK = { high: 3, medium: 2, low: 1 };
+
+function confidenceCounts(ex) {
+  const n = { high: 0, medium: 0, low: 0 };
+  for (const c of ex.cases) if (c.confidence) n[c.confidence] += 1;
+  return ['high', 'medium', 'low'].filter((k) => n[k]).map((k) => `${n[k]} ${k}`).join(', ');
+}
+
 function changedCase(c) {
   return c.output_changed || c.branch_changed || c.error_changed;
 }
@@ -61,6 +75,7 @@ function matches(filter, c) {
   if (filter === 'all') return true;
   if (filter === 'changed') return changedCase(c);
   if (filter === 'same_error') return sameError(c);
+  if (filter === 'high') return c.confidence === 'high';
   return c[filter];
 }
 
@@ -70,6 +85,12 @@ function valueLabel(v) {
 
 function pairs(map) {
   return Object.entries(map).map(([k, v]) => `${k}=${valueLabel(v)}`).join(', ');
+}
+
+/** The inputs of a case, then the calls of what it returned (`f(x)(y)`). */
+function callText(c) {
+  const then = (c.then_call || []).map((m) => ` → result(${pairs(m)})`).join('');
+  return `${pairs(c.inputs)}${then}`;
 }
 
 /** Values that trigger a change: for each dimension, how many of the cases
@@ -157,14 +178,21 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
     for (const [k, v] of Object.entries(c.inputs)) inputs[k] = editorValue(v);
     const stubs = {};
     for (const [k, v] of Object.entries(c.stubs)) stubs[k] = editorValue(v);
-    onOpenCase({ id: `${ex.entry.split('.').pop()}-case-${i + 1}`, entry: ex.entry, inputs, stubs });
+    const thenCall = (c.then_call || []).map((m) => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, editorValue(v)])));
+    onOpenCase({ id: `${ex.entry.split('.').pop()}-case-${i + 1}`, entry: ex.entry, inputs, stubs, then_call: thenCall });
   };
 
   const rows = [...results.values()];
   const skippedCount = rows.filter((ex) => ex.skipped).length;
+  const sameCodeCount = rows.filter((ex) => ex.same_code).length;
   const withChanges = rows.filter((ex) => !ex.new_code && ex.cases.some(changedCase));
   const current = selected && results.get(selected);
-  const shown = current ? current.cases.map((c, i) => [c, i]).filter(([c]) => matches(filter, c)) : [];
+  const shown = current
+    ? current.cases
+      .map((c, i) => [c, i])
+      .filter(([c]) => matches(filter, c))
+      .sort(([a], [b]) => (CONFIDENCE_RANK[b.confidence] || 0) - (CONFIDENCE_RANK[a.confidence] || 0))
+    : [];
 
   return (
     <section className="rd-explore" aria-label="Explore all functions">
@@ -191,7 +219,8 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
             numbers the code compares against and their neighbours (10 → 9, 10, 11), strings it compares against, defaults, Enum members, None for Optional.</li>
           <li>Calls the simulator cannot run (network, files, missing objects) become stubs: Explore tries a few return values
             for them: values the function returns literally, values of its return annotation, then None and boundary numbers.
-            A stub is never placed on a function the change edits, so it cannot hide the change.</li>
+            A stub is never placed on a function the change edits. When it stands in for one that calls such a function,
+            the function’s “Cases” cell says so: what the change does there is not seen.</li>
           <li>Each input and stub is a dimension. When there are more combinations than the case limit,
             Explore uses a deterministic sample within the budget. “64 of 2400” means 64 cases out of 2400 combinations. Raise
             “Cases per function” to run more.</li>
@@ -204,11 +233,12 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
           <p role="status" data-testid="explore-summary">
             {withChanges.length} of {rows.length - skippedCount} explored function(s) behaved differently for at least one case
             {embedded.size > 0 && results === embedded ? ' (results from the CLI run)' : ''}.
-            {' '}{skippedCount} skipped.
+            {sameCodeCount > 0 && ` ${sameCodeCount} not run: the code they run is the same in both versions.`}
+            {' '}{skippedCount - sameCodeCount} skipped.
           </p>
           <table className="rd-table" data-testid="explore-table">
             <thead>
-              <tr><th>Function</th><th>Cases</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Same exception type</th><th>Unknown</th></tr>
+              <tr><th>Function</th><th>Cases</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Outside code used differently</th><th>Same exception type</th><th>Unknown</th><th>Confidence of changes</th></tr>
             </thead>
             <tbody>
               {rows.map((ex) => (
@@ -216,33 +246,36 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                   onClick={() => setSelected(ex.entry)} onKeyDown={(e) => e.key === 'Enter' && setSelected(ex.entry)} data-entry={ex.entry}>
                   <td title={ex.entry}>{shortSymbol(ex.entry)}</td>
                   {ex.skipped ? (
-                    <td colSpan={7} className="rd-muted">
-                      skipped: {ex.skipped}
+                    <td colSpan={9} className="rd-muted">
+                      {ex.same_code ? 'not run' : 'skipped'}: {ex.skipped}
                       {(ex.notes || []).map((n) => <div key={n} data-testid="explore-note">{n}</div>)}
                     </td>
                   ) : ex.new_code ? (
-                    <td colSpan={7} data-testid="explore-new-code">
+                    <td colSpan={9} data-testid="explore-new-code">
                       new code, run alone (nothing to compare): returns a value in {ex.counts.same}, raises in {ex.counts.same_error},
                       unknown in {ex.counts.unknown} of {ex.cases.length}
                       {(ex.notes || []).slice(1).map((n) => <div key={n} className="rd-muted">{n}</div>)}
                     </td>
                   ) : (
                     <>
-                      <td title={ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run'}>
+                      <td title={[ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run', ...(ex.notes || [])].join('\n')}>
                         {ex.cases.length}{ex.combinations > ex.cases.length ? ` of ${ex.combinations}` : ''}
+                        {(ex.notes || []).filter((n) => n.startsWith(HIDDEN_CHANGE)).map((n) => <div key={n} className="rd-muted" data-testid="explore-hidden">{n}</div>)}
                       </td>
                       <td>{sameCount(ex)}</td>
                       <td className={ex.counts.output_changed ? 'rd-hot' : ''}>{ex.counts.output_changed}</td>
                       <td className={ex.counts.branch_changed ? 'rd-hot' : ''}>{ex.counts.branch_changed}</td>
                       <td className={ex.counts.error_changed ? 'rd-hot' : ''}>{ex.counts.error_changed}</td>
+                      <td data-testid="explore-outside">{ex.counts.outside_changed ?? 0}</td>
                       <td>{ex.counts.same_error ?? ex.cases.filter(sameError).length}</td>
                       <td>{ex.counts.unknown}</td>
+                      <td data-testid="explore-confidence">{confidenceCounts(ex)}</td>
                     </>
                   )}
                 </tr>
               ))}
               {[...errors.entries()].map(([entry, err]) => (
-                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={7} className="rd-error">{err}</td></tr>
+                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={9} className="rd-error">{err}</td></tr>
               ))}
             </tbody>
           </table>
@@ -274,7 +307,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
               {shown.slice(0, MAX_ROWS).map(([c, i]) => (
                 <tr key={i}>
                   <td>{i + 1}</td>
-                  <td>{pairs(c.inputs)}</td>
+                  <td>{callText(c)}</td>
                   <td>{pairs(c.stubs)}</td>
                   <td>{shownResults(c)[0]}</td>
                   <td>{shownResults(c)[1]}</td>
@@ -282,6 +315,21 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                     {c.output_changed && <span className="rd-badge b-output">output</span>}
                     {c.branch_changed && <span className="rd-badge b-branch">branch</span>}
                     {c.error_changed && <span className="rd-badge b-removed">error</span>}
+                    {c.outside_changed && (
+                      <span
+                        className="rd-badge b-branch"
+                        title="Both versions ran to the end and use code outside the analyzed repository, or a function whose result a stub gives, differently. What they give or do there depends on that code, so it is not compared."
+                        data-testid="explore-outside-badge"
+                      >
+                        outside code used differently
+                      </span>
+                    )}
+                    {c.confidence && (
+                      <span className={`rd-badge b-conf-${c.confidence}`} title={c.confidence_reason || undefined} data-testid="explore-confidence-badge">
+                        {c.confidence} confidence
+                      </span>
+                    )}
+                    {c.difference && <div className="rd-muted">{c.difference}</div>}
                     {sameError(c) && <span className="rd-badge b-unknown">same exception type</span>}
                     {c.unknown && (
                       <span className="rd-badge b-unknown" title={c.unknown_reason || undefined} data-testid="explore-unknown">

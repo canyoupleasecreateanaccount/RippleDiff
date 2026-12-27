@@ -1,0 +1,186 @@
+Values from outside that `isinstance` or a pattern says are objects of a class of the analyzed code: its changed members run.
+=== base m.py
+import ext
+
+
+def limit():
+    return 1
+
+
+class Box:
+    def __init__(self, k: int):
+        self.k = k
+
+    @property
+    def size(self):
+        return self.k + limit()
+
+    def total(self):
+        return self.k + limit()
+
+    def plain(self):
+        return self.k
+
+
+def p1(k: int):
+    x = ext.get(k)
+    if isinstance(x, Box):
+        return x.size
+    return 0
+
+
+def p2(k: int):
+    x = ext.get(k)
+    if isinstance(x, Box):
+        return x.total()
+    return 0
+
+
+def p3(k: int):
+    x: Box = ext.get(k)
+    return x.total()
+
+
+def p4(k: int):
+    x = ext.get(k)
+    if isinstance(x, Box):
+        return x.plain()
+    return 0
+
+
+def p5(k: int):
+    x = ext.get(k)
+    match x:
+        case Box(size=1):
+            return 1
+    return 0
+
+
+def p6(x: Box):
+    return x.total()
+
+
+def p7(x: Box):
+    match x:
+        case Box(size=3):
+            return 1
+    return 0
+
+
+def p8(k: int):
+    match ext.get(k):
+        case 1:
+            return limit()
+        case Box(k=2):
+            return 5
+    return 0
+
+
+def p9(k: int):
+    x = ext.get(k)
+    if isinstance(x, Box):
+        return getattr(x, "size")
+    return 0
+
+
+def p10(k: int):
+    limit()
+    x = ext.get(k)
+    return x.total() if isinstance(x, Box) and k > 100 else x.plain()
+=== head m.py
+import ext
+
+
+def limit():
+    return 2
+
+
+class Box:
+    def __init__(self, k: int):
+        self.k = k
+
+    @property
+    def size(self):
+        return self.k + limit()
+
+    def total(self):
+        return self.k + limit()
+
+    def plain(self):
+        return self.k
+
+
+def p1(k: int):
+    x = ext.get(k)
+    if isinstance(x, Box):
+        return x.size
+    return 0
+
+
+def p2(k: int):
+    x = ext.get(k)
+    if isinstance(x, Box):
+        return x.total()
+    return 0
+
+
+def p3(k: int):
+    x: Box = ext.get(k)
+    return x.total()
+
+
+def p4(k: int):
+    x = ext.get(k)
+    if isinstance(x, Box):
+        return x.plain()
+    return 0
+
+
+def p5(k: int):
+    x = ext.get(k)
+    match x:
+        case Box(size=1):
+            return 1
+    return 0
+
+
+def p6(x: Box):
+    return x.total()
+
+
+def p7(x: Box):
+    match x:
+        case Box(size=3):
+            return 1
+    return 0
+
+
+def p8(k: int):
+    match ext.get(k):
+        case 1:
+            return limit()
+        case Box(k=2):
+            return 5
+    return 0
+
+
+def p9(k: int):
+    x = ext.get(k)
+    if isinstance(x, Box):
+        return getattr(x, "size")
+    return 0
+
+
+def p10(k: int):
+    limit()
+    x = ext.get(k)
+    return x.total() if isinstance(x, Box) and k > 100 else x.plain()
+=== expect
+m.p1: same output_changed
+m.p2: same output_changed
+m.p3: same
+m.p6: output_changed
+m.p7: same outside_changed
+m.p8: same output_changed
+m.p9: same output_changed
+m.p10: same output_changed

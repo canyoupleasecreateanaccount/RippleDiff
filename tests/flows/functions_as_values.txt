@@ -1,0 +1,1207 @@
+Functions and methods kept in objects and tables, and calls told apart.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== nt-fromkeys: f6 go
+from typing import NamedTuple
+class C0(NamedTuple):
+    t1: object
+    t2: object
+G3 = dict(v=0)
+G4 = C0(dict.fromkeys(['k'], G3), G3)
+def f6():
+    return G4.t1['k'].get('v')
+def f8():
+    G4.t2['v'] = predict(1)
+def go():
+    f8()
+    return f6()
+=== plain-fromkeys: go
+G3 = dict(v=0)
+G4 = dict.fromkeys(['k'], G3)
+def f8():
+    G3['v'] = predict(1)
+def go():
+    f8()
+    return G4['k'].get('v')
+=== nt-dict: f6 go
+from typing import NamedTuple
+class C0(NamedTuple):
+    t1: object
+    t2: object
+G3 = dict(v=0)
+G4 = C0(dict(k=G3), G3)
+def f6():
+    return G4.t1['k'].get('v')
+def f8():
+    G4.t2['v'] = predict(1)
+def go():
+    f8()
+    return f6()
+=== nt-item-self: C1.m4 f16 go
+import operator
+from typing import NamedTuple
+class C1(NamedTuple):
+    t3: object
+    def m4(self):
+        return operator.itemgetter('k')(self[0])['v']
+G6 = dict(v=0)
+def f16(a15):
+    return a15.m4()
+def go():
+    G6.update(v=predict(1))
+    return f16(C1(t3=dict(k=G6)))
+=== nt-item-self2: C1.m4 go
+from typing import NamedTuple
+class C1(NamedTuple):
+    t3: object
+    def m4(self):
+        return self[0]['k']['v']
+G6 = dict(v=0)
+def go():
+    G6.update(v=predict(1))
+    return C1(t3=dict(k=G6)).m4()
+=== partial-made: C1.m10 go
+import functools
+class C0:
+    def __init__(self, t1, t2):
+        self.t2 = t2
+class C1:
+    def __init__(self, t7):
+        self.t7 = t7
+    def m10(self, a9):
+        return a9['v']
+G17 = dict(v=0)
+def f21(a20):
+    return C1(t7=a20)
+def go():
+    y = functools.partial(f21, C0(G17, G17))()
+    G17['v'] = predict(1)
+    return y.m10(y.t7.t2)
+=== partial-made2: C1.m10 go
+class C0:
+    def __init__(self, t1, t2):
+        self.t2 = t2
+class C1:
+    def __init__(self, t7):
+        self.t7 = t7
+    def m10(self, a9):
+        return a9['v']
+G17 = dict(v=0)
+def f21(a20):
+    return C1(t7=a20)
+def go():
+    y = f21(C0(G17, G17))
+    G17['v'] = predict(1)
+    return y.m10(y.t7.t2)
+=== class-method-arg: go
+import copy
+from dataclasses import dataclass
+@dataclass
+class C0:
+    t1: object
+    def m4(self):
+        copy.copy(self).t1['v'] = predict(1)
+def go():
+    x = {'k': {'v': 0}}
+    C0.m4(C0(list(x.items())[0][1]))
+    return x['k']['v']
+=== class-method-arg2: go
+from dataclasses import dataclass
+@dataclass
+class C0:
+    t1: object
+    def m4(self):
+        self.t1['v'] = predict(1)
+def go():
+    x = {'k': {'v': 0}}
+    C0.m4(C0(x['k']))
+    return x['k']['v']
+=== part-late: C1.m4
+import functools
+import operator
+import typing
+class C1(typing.NamedTuple):
+    t3: object
+    def m4(self):
+        return operator.itemgetter('k')(self[0])['v']
+G6 = dict(v=0)
+def f16(a14, a15):
+    y18 = a15.m4()
+def go():
+    G6.update(v=predict(1))
+    c19 = G6
+    functools.partial(f16, 1)(C1(t3=dict(k=c19)))
+=== part-late2: C1.m4 f16 go
+import functools
+import typing
+class C1(typing.NamedTuple):
+    t3: object
+    def m4(self):
+        return self[0]['v']
+G6 = dict(v=0)
+def f16(a14, a15):
+    return a15.m4()
+def go():
+    G6.update(v=predict(1))
+    return functools.partial(f16, 1)(C1(t3=G6))
+=== part-late3: C1.m4 f16 go
+import functools
+class C1:
+    def __init__(self, t3):
+        self.t3 = t3
+    def m4(self):
+        return self.t3['v']
+G6 = dict(v=0)
+def f16(a14, a15):
+    return a15.m4()
+def go():
+    G6.update(v=predict(1))
+    return functools.partial(f16, 1)(C1(t3=G6))
+=== direct: C1.m4 f16 go
+import typing
+class C1(typing.NamedTuple):
+    t3: object
+    def m4(self):
+        return self[0]['v']
+G6 = dict(v=0)
+def f16(a14, a15):
+    return a15.m4()
+def go():
+    G6.update(v=predict(1))
+    return f16(1, C1(t3=G6))
+=== meth-of-made: C1.m10 go
+import functools
+class C1:
+    def m10(self, a9):
+        return a9['v']
+G17 = dict(v=0)
+def f21(a20):
+    return C1()
+def go():
+    y = functools.partial(f21, 1)()
+    G17['v'] = predict(1)
+    return y.m10(G17)
+=== meth-of-made2: C1.m10 go
+class C1:
+    def m10(self, a9):
+        return a9['v']
+G17 = dict(v=0)
+T = {'k': C1()}
+def go():
+    y = T['k']
+    G17['v'] = predict(1)
+    return y.m10(G17)
+=== meth-of-made3: C1.m10 go
+class C1:
+    def m10(self, a9):
+        return a9['v']
+class C2:
+    def __init__(self):
+        self.x = C1()
+G17 = dict(v=0)
+def get(h):
+    return h[0].x
+def go():
+    y = get([C2()])
+    G17['v'] = predict(1)
+    return y.m10(G17)
+=== func-of-made3: go m10
+def m10(a9):
+    return a9['v']
+class C2:
+    def __init__(self):
+        self.x = m10
+G17 = dict(v=0)
+def get(h):
+    return h[0].x
+def go():
+    y = get([C2()])
+    G17['v'] = predict(1)
+    return y(G17)
+=== getattr-call: C0.m2 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m2(self):
+        return self.t1['v']
+def go():
+    c20 = dict(v=0)
+    c20['v'] = predict(1)
+    return getattr(C0(c20), 'm2')()
+=== getattr-call2: C0.m2 go
+class C0:
+    def m2(self):
+        return predict(1)
+def go():
+    return getattr(C0(), 'm2')()
+=== getattr-call3: C0.m2 go
+class C0:
+    def m2(self, x):
+        return x + 1
+T = [C0()]
+def go():
+    f = getattr(T[0], 'm2')
+    return f(predict(1))
+=== getattr-given: go m2 run
+def m2(x):
+    return x + 1
+class C0:
+    pass
+def run(c):
+    return getattr(c, 'm')(predict(1))
+def go():
+    c = C0()
+    setattr(c, 'm', m2)
+    return run(c)
+=== reduce-item: f5 go
+import functools
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0})]
+def f5():
+    return functools.reduce(lambda p, q: p, G3).t1['v']
+G10 = {'v': 0}
+def f13():
+    G10['v'] = predict(1)
+def go():
+    G3[0].t1 = G10
+    f13()
+    return f5()
+=== reduce-item2: f5 go
+import functools
+G10 = {'v': 0}
+G3 = [G10]
+def f5():
+    return functools.reduce(lambda p, q: p, G3)['v']
+def f13():
+    G10['v'] = predict(1)
+def go():
+    f13()
+    return f5()
+=== list-item-attr: f5 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0})]
+G10 = {'v': 0}
+def f5():
+    return G3[0].t1['v']
+def f13():
+    G10['v'] = predict(1)
+def go():
+    list(G3)[0].t1 = G10
+    f13()
+    return f5()
+=== alias-global: f5 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0})]
+G10 = {'v': 0}
+G12 = G10
+def f5():
+    return G3[0].t1['v']
+def f13():
+    G12['v'] = predict(1)
+def go():
+    G3[0].t1 = G10
+    f13()
+    return f5()
+=== partial-late-attr: C0.m4 go
+import functools
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m4(self, a2):
+        return a2['v']
+G13 = {'v': 0}
+def f22(a21):
+    return C0(G13)
+def go():
+    y = functools.partial(f22, 1)()
+    G13.update(v=predict(1))
+    return C0(1).m4(y.t1)
+=== ns-attr: C0.m4 go
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m4(self, a2):
+        return a2['v']
+G13 = {'v': 0}
+def go():
+    y = C0(G13)
+    G13.update(v=predict(1))
+    return C0(1).m4(types.SimpleNamespace(o=y).o.t1)
+=== ns-partial-attr: C0.m4 go
+import functools
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m4(self, a2):
+        return a2['v']
+G13 = {'v': 0}
+def f22(a21):
+    return C0(G13)
+def go():
+    y = functools.partial(f22, 1)()
+    G13.update(v=predict(1))
+    return C0(1).m4(types.SimpleNamespace(o=y).o.t1)
+=== setdefault-arg: C0.m4 go
+import collections
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m4(self, a2):
+        return a2['v']
+G13 = {'v': 0}
+def go():
+    x = [collections.defaultdict(dict, k=G13)] + []
+    G13.update(v=predict(1))
+    return C0(x[0].setdefault('k', None)).m4(G13)
+=== nt-getattr-call: C0.m2 go
+import typing
+class C0(typing.NamedTuple):
+    t1: object
+    def m2(self):
+        return self.t1['v']
+def go():
+    c20 = dict(v=0)
+    c20['v'] = predict(1)
+    return getattr(C0(t1=c20), 'm2')()
+=== nt-getattr-call-pos: C0.m2 go
+import typing
+class C0(typing.NamedTuple):
+    t1: object
+    def m2(self):
+        return self.t1['v']
+def go():
+    c20 = dict(v=0)
+    c20['v'] = predict(1)
+    return getattr(C0(c20), 'm2')()
+=== nt-call: C0.m2 go
+import typing
+class C0(typing.NamedTuple):
+    t1: object
+    def m2(self):
+        return self.t1['v']
+def go():
+    c20 = dict(v=0)
+    c20['v'] = predict(1)
+    return C0(t1=c20).m2()
+=== r303596a: f5 go
+import functools
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0, 'w': 1})]
+G4 = next(zip(G3, [0]))[0].t1
+def f5():
+    return functools.reduce(lambda p, q: p, G3).t1['v']
+G10 = {'v': 0}
+G12 = G10
+def f13():
+    G12['v'] = predict(1)
+def go():
+    list(G3)[0].t1 = G10
+    f13()
+    return f5()
+=== r303007a: C0.m4 go
+import collections
+import functools
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m4(self, a2, a3):
+        return a2['v']
+G12 = {'v': 0}
+G13 = G12
+def f22(a21):
+    return C0(G13)
+def go():
+    y25 = functools.partial(f22, C0(dict(v=0)))()
+    x26 = [collections.defaultdict(dict, k=G13)] + []
+    G13.update(v=predict(1))
+    return C0(x26[0].setdefault('k', None)).m4(types.SimpleNamespace(o=y25).o.t1, y25)
+=== r303007b: C0.m4 go
+import functools
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m4(self, a2, a3):
+        x6 = C0(self.t1)
+        return a2['v']
+G13 = {'v': 0}
+def f22(a21):
+    return C0(G13)
+def go():
+    y25 = functools.partial(f22, C0(dict(v=0)))()
+    G13.update(v=predict(1))
+    return C0(1).m4(y25.t1, y25)
+=== r303007c: C0.m4 go
+import functools
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m4(self, a2):
+        return a2['v']
+G13 = {'v': 0}
+def f22(a21):
+    return C0(G13)
+def go():
+    y25 = f22(C0(dict(v=0)))
+    G13.update(v=predict(1))
+    return C0(1).m4(y25.t1)
+=== a1: f5 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0, 'w': 1})]
+G4 = G3[0].t1
+G10 = {'v': 0}
+def f5():
+    return G3[0].t1['v']
+def go():
+    G3[0].t1 = G10
+    G10['v'] = predict(1)
+    return f5()
+=== a2: f5 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0, 'w': 1})]
+G4 = G3[0].t1
+G10 = {'v': 0}
+def f5():
+    return list(G3)[0].t1['v']
+def go():
+    G3[0].t1 = G10
+    G10['v'] = predict(1)
+    return f5()
+=== a3: f5 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0, 'w': 1})]
+G4 = G3[0].t1
+G10 = {'v': 0}
+def f5():
+    return G3[0].t1['v']
+def go():
+    list(G3)[0].t1 = G10
+    G10['v'] = predict(1)
+    return f5()
+=== a4: f5 go
+import functools
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0, 'w': 1})]
+G4 = G3[0].t1
+G10 = {'v': 0}
+def f5():
+    return functools.reduce(lambda p, q: p, G3).t1['v']
+def go():
+    G3[0].t1 = G10
+    G10['v'] = predict(1)
+    return f5()
+=== a5: f5 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0, 'w': 1})]
+G10 = {'v': 0}
+def f5():
+    return G3[0].t1['v']
+def go():
+    G3[0].t1 = G10
+    G10['v'] = predict(1)
+    return f5()
+=== a6: f5 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G3 = [C0({'v': 0, 'w': 1})]
+G4 = G3[0].t1
+G10 = {'v': 0}
+def f5():
+    return G3[0].t1['v']
+def go():
+    G3[0].t1 = G10
+    x = predict(1)
+    G10['v'] = x
+    return f5()
+=== bound-name: C0.m2 go
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m2(self):
+        return self.t1['v']
+def go():
+    f = C0({'v': predict(1)}).m2
+    return f()
+=== bound-nt-name: C0.m2 go
+import typing
+class C0(typing.NamedTuple):
+    t1: object
+    def m2(self):
+        return self.t1['v']
+def go():
+    f = C0({'v': predict(1)}).m2
+    return f()
+=== bound-handed: C0.m2 go run
+import typing
+class C0(typing.NamedTuple):
+    t1: object
+    def m2(self):
+        return self.t1['v']
+def run(f):
+    return f()
+def go():
+    return run(C0({'v': predict(1)}).m2)
+=== bound-dc: C0.m2 go
+from dataclasses import dataclass
+@dataclass
+class C0:
+    t1: object
+    def m2(self, k):
+        return self.t1[k]
+def go():
+    x = C0({'v': predict(1)})
+    f = x.m2
+    return f('v')
+=== bound-table: C0.m2 go
+from dataclasses import dataclass
+@dataclass
+class C0:
+    t1: object
+    def m2(self, k):
+        return self.t1[k]
+def go():
+    x = C0({'v': predict(1)})
+    t = {'a': x.m2}
+    return t['a']('v')
+=== bound-self: C0.m2 C0.run go
+class C0:
+    def __init__(self):
+        self.t1 = {}
+    def m2(self, k):
+        return self.t1[k]
+    def run(self):
+        self.t1['v'] = predict(1)
+        f = self.m2
+        return f('v')
+def go():
+    return C0().run()
+=== ctx-id: go same
+def same(x):
+    return x
+def clean():
+    return same(1)
+def go():
+    clean()
+    return same(predict(1))
+=== ctx-nest: go inner outer
+def inner(x):
+    return x
+def outer(x):
+    return inner(x)
+def clean():
+    return outer(1)
+def go():
+    clean()
+    return outer(predict(1))
+=== ctx-late: first g go h second
+def g(x):
+    return h(x)
+def h(x):
+    return x
+def first():
+    return g(predict(1))
+def second():
+    return h(predict(1))
+def third():
+    return h(5)
+def go():
+    second()
+    third()
+    return first()
+=== ctx-state: clean go read
+S = {}
+def put(x):
+    S['a'] = x
+def read():
+    return S['a']
+def clean():
+    return read()
+def go():
+    put(predict(1))
+    return clean()
+=== ctx-rec: down go
+def down(n, x):
+    if n == 0:
+        return x
+    return down(n - 1, x)
+def clean():
+    return down(3, 1)
+def go():
+    clean()
+    return down(3, predict(1))
+=== ctx-partial: go two
+import functools
+def two(a, b):
+    return a
+def go():
+    f = functools.partial(two, predict(1))
+    return f(2)
+=== ctx-gen: gen go
+def gen(x):
+    yield x
+def go():
+    return list(gen(predict(1)))[0]
+=== ctx-fill: go
+def fill(d, x):
+    d['k'] = x
+def clean():
+    d = {}
+    fill(d, 1)
+    return d['k']
+def go():
+    clean()
+    d = {}
+    fill(d, predict(1))
+    return d['k']
+=== ctx-self: A.get A.give go
+class A:
+    def __init__(self, x):
+        self.x = x
+    def get(self):
+        return self.x
+    def give(self, y):
+        return y
+def clean(a):
+    return a.give(1)
+def go():
+    a = A(predict(1))
+    clean(a)
+    return a.give(a.get())
+=== ctx-with: cm go
+import contextlib
+@contextlib.contextmanager
+def cm(x):
+    yield x
+def go():
+    with cm(predict(1)) as y:
+        return y
+=== ctx-two: go mid pick
+def pick(a, b):
+    return b
+def mid(x, y):
+    return pick(y, x)
+def go():
+    return mid(predict(1), 0)
+=== ctx-partial-fill: go
+import functools
+def fill(d, x):
+    d['k'] = x
+def go():
+    d = {}
+    functools.partial(fill, d)(predict(1))
+    return d['k']
+=== ctx-fill-deep: go
+def fill(d, x):
+    d['k'] = x
+def mid(d, x):
+    fill(d, x)
+def clean():
+    d = {}
+    mid(d, 1)
+    return d['k']
+def go():
+    clean()
+    d = {}
+    mid(d, predict(1))
+    return d['k']
+=== ctx-fill-own: go one
+def fill(d):
+    d['k'] = predict(1)
+def one():
+    d = {}
+    fill(d)
+    return d['k']
+def go():
+    one()
+    d = {}
+    fill(d)
+    return d['k']
+=== ctx-fill-append: go
+def fill(rows, x):
+    rows.append(x)
+def clean():
+    d = []
+    fill(d, 1)
+    return d[0]
+def go():
+    clean()
+    d = []
+    fill(d, predict(1))
+    return d[0]
+=== ctx-fill-return: fill go
+def fill(d, x):
+    d['k'] = x
+    return d
+def clean():
+    return fill({}, 1)['k']
+def go():
+    clean()
+    return fill({}, predict(1))['k']
+=== ctx-deep4: a b c d go
+def a(x):
+    return x
+def b(x):
+    return a(x)
+def c(x):
+    return b(x)
+def d(x):
+    return c(x)
+def clean():
+    return d(1)
+def go():
+    clean()
+    return d(predict(1))
+=== ctx-fill-deep4: go
+def a(o, x):
+    o['k'] = x
+def b(o, x):
+    a(o, x)
+def c(o, x):
+    b(o, x)
+def d(o, x):
+    c(o, x)
+def clean():
+    o = {}
+    d(o, 1)
+    return o['k']
+def go():
+    clean()
+    o = {}
+    d(o, predict(1))
+    return o['k']
+=== ctx-deep-mix: a b c d go
+def a(o, x):
+    o['k'] = x
+    return x
+def b(o, x):
+    y = a(o, x)
+    z = y + 0
+    return z
+def c(o, x):
+    w = b(o, x)
+    return w
+def d(o, x):
+    c(o, x)
+    return o['k']
+def go():
+    o = {}
+    return d(o, predict(1))
+=== copy-list-objs: f12 go
+import copy
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+G8 = [{'v': 0}]
+def f12(a10):
+    a10['v'] = predict(1)
+    return next(iter(G8))['v']
+def go():
+    x19 = [C0(t1=G8[0])]
+    return f12(copy.copy(x19)[0].t1)
+=== list-of-list: f12 go
+G8 = list([{'v': 0}])
+def f12(a10):
+    a10['v'] = predict(1)
+    return next(iter(G8))['v']
+def go():
+    return f12(G8[0])
+=== map-two: f12 go
+G8 = [{'v': 0}]
+def f12(a10, a11):
+    a10['v'] = predict(1)
+    return G8[0]['v']
+def go():
+    return next(map(f12, [G8[0]], [1]))
+=== map-two-x: f12 go
+import copy
+G8 = [{'v': 0}]
+def f12(a10, a11):
+    a10['v'] = predict(1)
+    return G8[0]['v']
+def go():
+    x19 = [G8[0]]
+    return next(map(f12, [copy.copy(x19)[0]], [x19]))
+=== map-attr: f12 go
+import dataclasses
+@dataclasses.dataclass
+class C0:
+    t1: object
+G8 = [{'v': 0}]
+def f12(a10, a11):
+    a10['v'] = predict(1)
+    return G8[0]['v']
+def go():
+    x19 = [C0(t1=G8[0])]
+    return next(map(f12, [x19[0].t1], [x19]))
+=== ns-read: f9 go
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G6 = dict(v=0)
+def f9(a7):
+    return types.SimpleNamespace(o=a7).o.t1['v']
+def go():
+    G6.update(v=predict(1))
+    return f9(C0(G6))
+=== sum-q: f9 go
+G6 = dict(v=0)
+def f9(a7):
+    return sum(q['v'] for q in [a7])
+def go():
+    G6.update(v=predict(1))
+    return f9(G6)
+=== ns-sum: f9 go
+import types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G6 = dict(v=0)
+def f9(a7):
+    return sum(q['v'] for q in [types.SimpleNamespace(o=a7).o.t1])
+def go():
+    G6.update(v=predict(1))
+    return f9(C0(G6))
+=== getter-ret: f9 go
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+G6 = dict(v=0)
+def f9(a7):
+    return a7.t1['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = f4(C0(G6), C0(G6))
+    return f9(C0(r14.t1))
+=== getter-table: f9 go
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+T5 = [f4]
+G6 = dict(v=0)
+def f9(a7):
+    return a7.t1['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = T5[0](C0(G6), C0(G6))
+    return f9(C0(r14.t1))
+=== getter-partial: f9 go
+import functools
+import operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+G6 = dict(v=0)
+def f9(a7, a8):
+    return a7.t1['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = f4(C0(G6), C0(G6))
+    return functools.partial(f9, C0(r14.t1))(G6)
+=== mc-copy: C1.m15 go
+import copy, operator
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+class C1:
+    def __init__(self, t8):
+        self.t8 = t8
+    def m15(self, a13, a14):
+        return a13.get('v')
+G23 = {'v': 0}
+def f29(a28):
+    G23.update(v=predict(1))
+def go():
+    x32 = dict(k=C0(G23))
+    f29(G23)
+    return operator.methodcaller('m15', copy.copy(x32)['k'].t1, G23)(C1(1))
+=== mc-plain: C1.m15 go
+import operator
+class C1:
+    def __init__(self, t8):
+        self.t8 = t8
+    def m15(self, a13, a14):
+        return a13.get('v')
+G23 = {'v': 0}
+def go():
+    G23.update(v=predict(1))
+    return operator.methodcaller('m15', G23, 1)(C1(1))
+=== mc-lambda: C1.m15 go
+import copy, operator, types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+class C1:
+    def __init__(self, t8):
+        self.t8 = t8
+    def m15(self, a13, a14):
+        return a13.get('v')
+G23 = {'v': 0}
+def f29(a28):
+    G23.update(v=predict(1))
+def go():
+    x32 = dict(k=C0(G23))
+    (lambda q: f29(q))(G23)
+    return operator.methodcaller('m15', types.SimpleNamespace(o=copy.copy(x32)['k']).o.t1, G23)(C1({q: dict(v=0) for q in 'k'}))
+=== map-one: f12 go
+G8 = [{'v': 0}]
+def f12(a10):
+    a10['v'] = predict(1)
+    return G8[0]['v']
+def go():
+    return next(map(f12, [G8[0]]))
+=== map-one-list: f12 go
+G8 = [{'v': 0}]
+def f12(a10):
+    a10['v'] = predict(1)
+    return G8[0]['v']
+def go():
+    return list(map(f12, [G8[0]]))[0]
+=== map-one-global: f12 go
+G8 = [{'v': 0}]
+def f12(a10):
+    a10['v'] = predict(1)
+    return G8[0]['v']
+def go():
+    return next(map(f12, G8))
+=== map-late: go
+G8 = [{'v': 0}]
+def f12(a10, a11):
+    a10['v'] = predict(1)
+def go():
+    next(map(f12, [G8[0]], [1]))
+    return G8[0]['v']
+=== mc-noarg: C1.m15 go
+import operator
+G23 = {'v': 0}
+class C1:
+    def m15(self):
+        return G23.get('v')
+def go():
+    G23.update(v=predict(1))
+    return operator.methodcaller('m15')(C1())
+=== mc-arg: C1.m15 go
+import operator
+class C1:
+    def m15(self, a):
+        return a.get('v')
+def go():
+    return operator.methodcaller('m15', {'v': predict(1)})(C1())
+=== mc-arg-global: C1.m15 go
+import operator
+G23 = {'v': 0}
+class C1:
+    def m15(self, a):
+        return a.get('v')
+def go():
+    G23['v'] = predict(1)
+    return operator.methodcaller('m15', G23)(C1())
+=== mc-call-attr: C1.m15 go
+import operator
+G23 = {'v': 0}
+class C1:
+    def m15(self, a):
+        return a.get('v')
+def go():
+    G23['v'] = predict(1)
+    f = operator.methodcaller('m15', G23)
+    return f(C1())
+=== partial-global: g go
+import functools
+G23 = {'v': 0}
+def g(a, b):
+    return a.get('v')
+def go():
+    G23['v'] = predict(1)
+    return functools.partial(g, G23)(1)
+=== starmap-global: g go
+import itertools
+G23 = {'v': 0}
+def g(a, b):
+    return a.get('v')
+def go():
+    G23['v'] = predict(1)
+    return list(itertools.starmap(g, [(G23, 1)]))[0]
+=== table-partial: f9 go
+import functools, operator, types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+def f4(a2, a3):
+    return C0(operator.attrgetter('t1')(a3))
+T5 = [f4]
+G6 = dict(v=0)
+def f9(a7, a8):
+    return a7.t1['v']
+def go():
+    G6.update(v=predict(1))
+    r14 = T5[0](C0(G6), C0(G6))
+    return functools.partial(f9, C0(r14.t1))(G6)
+=== ns-partial: f9 go
+import functools, types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G6 = dict(v=0)
+def f9(a7, a8):
+    return sum(q['v'] for q in [types.SimpleNamespace(o=a7).o.t1])
+def go():
+    G6.update(v=predict(1))
+    r14 = C0(G6)
+    return functools.partial(f9, C0(r14.t1))(G6)
+=== ns-partial-one: f9 go
+import functools, types
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G6 = dict(v=0)
+def f9(a7, a8):
+    return types.SimpleNamespace(o=a7).o.t1['v']
+def go():
+    G6.update(v=predict(1))
+    return functools.partial(f9, C0(G6))(G6)
+=== mc-var-direct: C1.m15 go
+import operator
+class C1:
+    def m15(self, a):
+        return a.get('v')
+def go():
+    f = operator.methodcaller('m15', {'v': predict(1)})
+    return f(C1())
+=== mc-self: C1.m15 go
+import operator
+class C1:
+    def __init__(self, x):
+        self.x = x
+    def m15(self):
+        return self.x
+def go():
+    return operator.methodcaller('m15')(C1(predict(1)))
+=== mc-map: C1.m15 go
+from operator import methodcaller
+class C1:
+    def __init__(self, x):
+        self.x = x
+    def m15(self):
+        return self.x
+def go():
+    return list(map(methodcaller('m15'), [C1(predict(1))]))[0]
+=== mc-kw: C1.m15 go
+from operator import methodcaller
+class C1:
+    def m15(self, *, a=0):
+        return a
+def go():
+    return methodcaller('m15', a=predict(1))(C1())
+=== mc-write: go
+from operator import methodcaller
+class C1:
+    def m15(self, d):
+        d['v'] = predict(1)
+def go():
+    d = {}
+    methodcaller('m15', d)(C1())
+    return d['v']
+=== map-attr-item: go
+G = {'v': 0}
+class A:
+    def __init__(self):
+        self.rows = [G]
+    def fill(self):
+        list(map(put, self.rows))
+def put(row):
+    row['v'] = predict(1)
+def go():
+    A().fill()
+    return G['v']
+=== map-global-item: go
+G = {'v': 0}
+ROWS = [G]
+def put(row):
+    row['v'] = predict(1)
+def go():
+    list(map(put, ROWS))
+    return G['v']
+=== thread-args: go
+import threading
+G = [{'v': 0}]
+def put(row):
+    row['v'] = predict(1)
+def go():
+    t = threading.Thread(target=put, args=(G[0],))
+    t.start()
+    t.join()
+    return G[0]['v']
+=== thread-args-own: go
+import threading
+def put(row):
+    row['v'] = predict(1)
+def go():
+    d = {}
+    t = threading.Thread(target=put, args=(d,))
+    t.start()
+    t.join()
+    return d['v']
+=== submit-own: go
+from concurrent.futures import ThreadPoolExecutor
+def put(row):
+    row['v'] = predict(1)
+def go():
+    d = {}
+    with ThreadPoolExecutor() as pool:
+        pool.submit(put, d).result()
+    return d['v']
+=== map-local-rows: go
+def put(row):
+    row['v'] = predict(1)
+def go():
+    rows = [{'v': 0} for _ in range(2)]
+    list(map(put, rows))
+    return rows[0]['v']
+=== map-local-one: go
+def put(row):
+    row['v'] = predict(1)
+def go():
+    d = {'v': 0}
+    list(map(put, [d]))
+    return d['v']
+=== map-param: go
+def put(row):
+    row['v'] = predict(1)
+def all(rows):
+    list(map(put, rows))
+def go():
+    d = {'v': 0}
+    all([d])
+    return d['v']

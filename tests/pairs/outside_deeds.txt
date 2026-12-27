@@ -1,0 +1,119 @@
+What the versions do outside the repository differently shows although
+the result is the same: a call whose result nothing uses, or one a stub
+answers. The same call after one more read is the same call.
+=== base m.py
+import json
+import random
+import subprocess
+
+import requests
+
+
+def post(n: int):
+    requests.post("https://a.example/api", json={"n": n + 1})
+
+
+def answer(n: int):
+    r = requests.post("https://a.example/api", json={"n": n + 1})
+    return r.status_code == 200
+
+
+def one_more(n: int):
+    requests.get("a")
+    return n
+
+
+def order(n: int):
+    requests.get("a")
+    requests.get("b")
+    return n
+
+
+def command(name: str):
+    subprocess.run(["tool", name], check=True)
+    return True
+
+
+def save(path: str, n: int):
+    with open(path, "w") as f:
+        f.write(json.dumps({"n": n, "v": 1}))
+
+
+def alike(n: int):
+    m = n + 1
+    requests.post("https://a.example/api", json={"n": m})
+    return m
+
+
+def computed(name: str):
+    data = requests.get(name).json()
+    requests.post("https://a.example/api", json=data["b"])
+    return True
+
+
+def rolled(n: int):
+    return random.randint(0, n + 1) > 3
+=== head m.py
+import json
+import random
+import subprocess
+
+import requests
+
+
+def post(n: int):
+    requests.post("https://a.example/api", json={"n": n + 2})
+
+
+def answer(n: int):
+    r = requests.post("https://a.example/api", json={"n": n + 2})
+    return r.status_code == 200
+
+
+def one_more(n: int):
+    requests.get("a")
+    requests.get("b")
+    return n
+
+
+def order(n: int):
+    requests.get("b")
+    requests.get("a")
+    return n
+
+
+def command(name: str):
+    subprocess.run(["tool", "-v", name], check=True)
+    return True
+
+
+def save(path: str, n: int):
+    with open(path, "w") as f:
+        f.write(json.dumps({"n": n, "v": 2}))
+
+
+def alike(n: int):
+    m = n + 1
+    requests.post("https://a.example/api", json={"n": 1 + n})
+    return m
+
+
+def computed(name: str):
+    data = requests.get(name).json()
+    data.get("a")
+    requests.post("https://a.example/api", json=data["b"])
+    return True
+
+
+def rolled(n: int):
+    return random.randint(0, n + 2) > 3
+=== expect
+m.post: outside_changed
+m.answer: outside_changed
+m.one_more: outside_changed
+m.order: outside_changed
+m.command: outside_changed
+m.save: outside_changed
+m.alike: same
+m.computed: same
+m.rolled: outside_changed

@@ -1,0 +1,74 @@
+Dataclass fields without a value are not there until they are set.
+=== base m.py
+def c02(value):
+    if value in (None, "a", "b"):
+        return 5, limit()
+    return value.x, limit()
+
+
+def limit():
+    return 1
+
+
+class Plain:
+    def __init__(self, n, conn):
+        self.n = n
+        self.x = conn.cursor()
+
+
+def c3(value: Plain):
+    if value in (None, "a") or value == "x":
+        return 5, limit()
+    return value.x, limit()
+
+
+NAMES = ["a", "b"]
+
+
+def c4(value):
+    if value not in NAMES:
+        return value.y, limit()
+    return 1, limit()
+
+
+def c5(value: Plain, other: Plain):
+    return value == other, value in [other], value == None, limit()
+=== head m.py
+def c02(value):
+    if value in (None, "a", "b"):
+        return 5, limit()
+    return value.x, limit()
+
+
+def limit():
+    return 2
+
+
+class Plain:
+    def __init__(self, n, conn):
+        self.n = n
+        self.x = conn.cursor()
+
+
+def c3(value: Plain):
+    if value in (None, "a") or value == "x":
+        return 5, limit()
+    return value.x, limit()
+
+
+NAMES = ["a", "b"]
+
+
+def c4(value):
+    if value not in NAMES:
+        return value.y, limit()
+    return 1, limit()
+
+
+def c5(value: Plain, other: Plain):
+    return value == other, value in [other], value == None, limit()
+=== expect
+m.c02: output_changed
+m.c3: output_changed
+m.c4: output_changed
+m.c5: output_changed

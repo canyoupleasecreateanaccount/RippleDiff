@@ -13,13 +13,13 @@
 //! attribute of it, and so on. Only the syntax is read, so the answer is
 //! conservative: any doubt lowers the depth.
 
-use std::collections::{HashMap, HashSet};
+use crate::fast::{HashMap, HashSet};
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprContext, Operator, Stmt, StmtFunctionDef};
-use ruff_text_size::Ranged;
+use ruff_text_size::{Ranged, TextRange};
 
-use super::flow::{fresh_kind, is_literal, local_names};
+use super::flow::{adder, attributes_of, fresh_kind, is_literal, local_names, sets};
 
 /// No depth: every object reached is new.
 const ALL: usize = usize::MAX;
@@ -37,6 +37,10 @@ pub struct Sharing {
     /// keep a reference to (`row = d[k]`, `f(d[k])`). A write into such an
     /// object is seen through that reference too, even before the write.
     pub refs: HashMap<String, usize>,
+    /// The same for the references `for` loops over the name keep in
+    /// their targets (`for row in rows`), with the loops (by the offset of
+    /// the target).
+    pub loop_refs: HashMap<String, (usize, std::collections::BTreeSet<u32>)>,
 }
 
 impl Sharing {
@@ -51,6 +55,19 @@ impl Sharing {
     pub fn local_ok(&self, name: &str, depth: usize) -> bool {
         self.names.get(name).is_none_or(|d| *d > depth)
             && self.refs.get(name).is_none_or(|d| *d > depth)
+            && self.loop_refs.get(name).is_none_or(|(d, _)| *d > depth)
+    }
+
+    /// The same for a write through the target of the one loop over the
+    /// name (`for row in rows: row[k] = v`): that reference is the one
+    /// written through.
+    pub fn loop_item_ok(&self, name: &str, depth: usize) -> bool {
+        self.names.get(name).is_none_or(|d| *d > depth)
+            && self.refs.get(name).is_none_or(|d| *d > depth)
+            && self
+                .loop_refs
+                .get(name)
+                .is_none_or(|(d, loops)| *d > depth || loops.len() <= 1)
     }
 
     /// Scan the statements of module bodies (module-level names are
@@ -77,6 +94,12 @@ impl Sharing {
                 s.visit_stmt(stmt);
             }
         });
+        // What `*args` and `**kwargs` hold is the caller's.
+        let packs = def.parameters.vararg.iter().chain(&def.parameters.kwarg);
+        for p in packs {
+            let depth = scan.out.names.entry(p.name.id.to_string()).or_insert(1);
+            *depth = (*depth).min(1);
+        }
         scan.out
     }
 }
@@ -87,6 +110,32 @@ enum Root {
     Attr(String),
     /// A name of the scope scanned.
     Name(String),
+}
+
+/// How deep in one root the objects of a name are: whether they are the
+/// root itself, and the least depth below it. A mark or a reference at some
+/// depth holds for all below, so `node = node.parent` need not keep them all.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Depths {
+    itself: bool,
+    below: Option<usize>,
+}
+
+impl Depths {
+    /// Adds a depth; whether that says something new.
+    fn add(&mut self, depth: usize) -> bool {
+        let old = *self;
+        if depth == 0 {
+            self.itself = true;
+        } else {
+            self.below = Some(self.below.map_or(depth, |d| d.min(depth)));
+        }
+        *self != old
+    }
+
+    fn all(self) -> impl Iterator<Item = usize> {
+        self.itself.then_some(0).into_iter().chain(self.below)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -110,15 +159,15 @@ impl Scope {
         Scope {
             kind: Kind::Module,
             id: 0,
-            locals: HashSet::new(),
-            globals: HashSet::new(),
-            nonlocals: HashSet::new(),
+            locals: HashSet::default(),
+            globals: HashSet::default(),
+            nonlocals: HashSet::default(),
         }
     }
 
     fn function(def: &StmtFunctionDef) -> Scope {
-        let mut globals = HashSet::new();
-        let mut nonlocals = HashSet::new();
+        let mut globals = HashSet::default();
+        let mut nonlocals = HashSet::default();
         declared(&def.body, &mut globals, &mut nonlocals);
         Scope {
             kind: Kind::Function,
@@ -130,7 +179,7 @@ impl Scope {
     }
 
     fn class(c: &ruff_python_ast::StmtClassDef) -> Scope {
-        let mut locals = HashSet::new();
+        let mut locals = HashSet::default();
         for s in &c.body {
             match s {
                 Stmt::Assign(a) => {
@@ -153,8 +202,8 @@ impl Scope {
             kind: Kind::Class,
             id: c.range().start().to_u32() + 1,
             locals,
-            globals: HashSet::new(),
-            nonlocals: HashSet::new(),
+            globals: HashSet::default(),
+            nonlocals: HashSet::default(),
         }
     }
 }
@@ -302,14 +351,21 @@ const COPYING: &[&str] = &[
     "next",
 ];
 
+/// Whether a call by this name keeps no reference to its arguments.
+pub(super) fn keeps_nothing(name: &str) -> bool {
+    PURE.contains(&name) || COPYING.contains(&name)
+}
+
 /// How deep a value is new: 0 when the value itself may be held elsewhere,
 /// 1 when it is a new container whose items may be, `ALL` when every
 /// object in it is new (a literal, an empty container).
 pub fn fresh_depth(e: &Expr) -> usize {
-    if is_literal(e) {
+    if is_literal(e) || scalar(e) {
         return ALL;
     }
     match e {
+        // `sum(rows, [])` makes a new list of the rows' items.
+        Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "sum") => 1,
         Expr::List(_)
         | Expr::Tuple(_)
         | Expr::Set(_)
@@ -343,7 +399,7 @@ pub fn fresh_depth(e: &Expr) -> usize {
                     .arguments
                     .keywords
                     .iter()
-                    .map(|k| fresh_depth(&k.value))
+                    .map(given_depth)
                     .min()
                     .unwrap_or(ALL)
                     .saturating_add(1),
@@ -393,6 +449,83 @@ pub fn fresh_depth(e: &Expr) -> usize {
     }
 }
 
+/// Builtins that give a number, a string or a bool.
+const SCALAR_CALLS: &[&str] = &[
+    "len",
+    "round",
+    "int",
+    "float",
+    "bool",
+    "str",
+    "repr",
+    "abs",
+    "hash",
+    "id",
+    "ord",
+    "chr",
+    "format",
+    "ascii",
+    "isinstance",
+    "issubclass",
+    "callable",
+    "hasattr",
+    "any",
+    "all",
+];
+
+/// Methods of strings and dates that give a string, a number or a bool.
+const SCALAR_METHODS: &[&str] = &[
+    "join",
+    "format",
+    "strip",
+    "lstrip",
+    "rstrip",
+    "lower",
+    "upper",
+    "title",
+    "capitalize",
+    "casefold",
+    "startswith",
+    "endswith",
+    "isdigit",
+    "isalpha",
+    "isalnum",
+    "isspace",
+    "encode",
+    "decode",
+    "hexdigest",
+    "isoformat",
+    "strftime",
+    "total_seconds",
+];
+
+/// A value that is a number, a string or a bool whatever its operands
+/// are (or a new array of numbers): no code can put objects in it.
+fn scalar(e: &Expr) -> bool {
+    use ruff_python_ast::UnaryOp;
+    match e {
+        Expr::Compare(_) | Expr::FString(_) => true,
+        Expr::UnaryOp(u) => u.op == UnaryOp::Not || scalar(&u.operand),
+        // `a and b` gives one of them.
+        Expr::BoolOp(b) => b.values.iter().all(|v| is_literal(v) || scalar(v)),
+        Expr::BinOp(b) => match b.op {
+            // `[x] + items`, `a | b` (dicts), `[row] * n` hold the operands'
+            // items.
+            Operator::Add => [&b.left, &b.right].iter().any(|o| {
+                matches!(o.as_ref(), Expr::StringLiteral(_) | Expr::NumberLiteral(_)) || scalar(o)
+            }),
+            Operator::BitOr | Operator::Mult => false,
+            _ => true,
+        },
+        Expr::Call(c) => match c.func.as_ref() {
+            Expr::Name(n) => SCALAR_CALLS.contains(&n.id.as_str()),
+            Expr::Attribute(a) => SCALAR_METHODS.contains(&a.attr.as_str()),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 /// How deep the items of a display or comprehension are new (`ALL` for a
 /// literal, whose items are new or immutable).
 fn items_depth(e: &Expr) -> usize {
@@ -403,7 +536,11 @@ fn items_depth(e: &Expr) -> usize {
         Expr::Dict(d) => d
             .items
             .iter()
-            .map(|i| fresh_depth(&i.value))
+            .map(|i| match i.key {
+                Some(_) => fresh_depth(&i.value),
+                // `{**row}`
+                None => items_depth(&i.value),
+            })
             .min()
             .unwrap_or(ALL),
         Expr::ListComp(c) => fresh_depth(&c.elt),
@@ -415,17 +552,40 @@ fn items_depth(e: &Expr) -> usize {
     }
 }
 
+/// The same for the keywords of `dict(a=x, **more)`.
+fn given_depth(k: &ruff_python_ast::Keyword) -> usize {
+    match k.arg {
+        Some(_) => fresh_depth(&k.value),
+        None => items_depth(&k.value),
+    }
+}
+
+/// How deep the values of pairs are new (`[("a", {})]`).
+fn pairs_depth(pairs: &[Expr]) -> usize {
+    pairs.iter().map(pair_depth).min().unwrap_or(ALL)
+}
+
+/// The same for one pair, or an item that may be one.
+fn pair_depth(pair: &Expr) -> usize {
+    items_depth(pair).min(fresh_depth(pair))
+}
+
 struct Scan {
     scopes: Vec<Scope>,
     /// Index of the scope whose names are recorded.
     target: usize,
     /// (scope id, name) -> what the name may hold an object of, and how
     /// deep in it (`row = self.rows[k]`: `rows`, 1).
-    aliases: HashMap<(u32, String), Vec<(Root, usize)>>,
+    aliases: HashMap<(u32, String), HashMap<Root, Depths>>,
     /// Aliases were added in this pass.
     grew: bool,
     /// Record depths (the last pass); earlier passes only find aliases.
     record: bool,
+    /// The target offset of the `for` loop whose aliases are being made.
+    loop_target: Option<u32>,
+    /// The method of the call being read (`rows.append` in
+    /// `rows.append(row)`).
+    called: Option<TextRange>,
     out: Sharing,
 }
 
@@ -434,9 +594,11 @@ impl Scan {
         Scan {
             scopes: Vec::new(),
             target,
-            aliases: HashMap::new(),
+            aliases: HashMap::default(),
             grew: false,
             record: false,
+            loop_target: None,
+            called: None,
             out: Sharing::default(),
         }
     }
@@ -519,7 +681,9 @@ impl Scan {
                     out.push((r, depth));
                 }
                 if let Some(rs) = self.aliases.get(&self.alias_key(n.id.as_str())) {
-                    out.extend(rs.iter().map(|(r, d)| (r.clone(), d + depth)));
+                    for (r, depths) in rs {
+                        out.extend(depths.all().map(|d| (r.clone(), d + depth)));
+                    }
                 }
             }
             // The value itself may be what the expression gives.
@@ -554,6 +718,16 @@ impl Scan {
             return;
         }
         if let Root::Name(n) = root {
+            if let Some(at) = self.loop_target {
+                let (d, loops) = self
+                    .out
+                    .loop_refs
+                    .entry(n.clone())
+                    .or_insert((depth, Default::default()));
+                *d = (*d).min(depth);
+                loops.insert(at);
+                return;
+            }
             let d = self.out.refs.entry(n.clone()).or_insert(depth);
             *d = (*d).min(depth);
         }
@@ -604,24 +778,30 @@ impl Scan {
         }
         let key = self.alias_key(name);
         let entry = self.aliases.entry(key).or_default();
-        for r in rs {
-            if !entry.contains(&r) {
-                entry.push(r);
-                self.grew = true;
-            }
+        for (r, d) in rs {
+            self.grew |= entry.entry(r).or_default().add(d);
         }
     }
 
     /// The names a loop or comprehension target binds hold items of what
     /// `iter` gives (also through `enumerate`, `zip`, `sorted`, ...).
     fn alias_items(&mut self, target: &Expr, iter: &Expr) {
+        // `for i, row in enumerate(rows)`: the index is a number.
+        if let (Expr::Tuple(t), Expr::Call(c)) = (target, iter)
+            && let (Expr::Name(f), [_, item], Some(rows)) =
+                (c.func.as_ref(), t.elts.as_slice(), c.arguments.args.first())
+            && f.id.as_str() == "enumerate"
+            && !matches!(rows, Expr::Starred(_))
+        {
+            return self.alias_items(item, rows);
+        }
         let sources: Vec<&Expr> = match iter {
             Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if COPYING.contains(&n.id.as_str())) => {
                 c.arguments.args.iter().collect()
             }
             e => vec![e],
         };
-        let mut names = HashSet::new();
+        let mut names = HashSet::default();
         names_in(target, &mut names);
         for n in &names {
             for s in &sources {
@@ -647,7 +827,20 @@ impl Scan {
                 self.mark(&Root::Attr(a.attr.to_string()), fresh);
                 self.place(&a.value, fresh);
             }
-            Expr::Subscript(s) => self.place(&s.value, fresh),
+            // `rows[:] = [row]` puts in the items of the value.
+            Expr::Subscript(s) if matches!(s.slice.as_ref(), Expr::Slice(_)) => {
+                self.place(&s.value, value.map_or(0, items_depth));
+            }
+            Expr::Subscript(s) => {
+                // `vars(x)["rate"] = v`.
+                if let (Some(object), Expr::StringLiteral(name)) =
+                    (attributes_of(&s.value), s.slice.as_ref())
+                {
+                    self.mark(&Root::Attr(name.value.to_string()), fresh);
+                    self.place(object, fresh);
+                }
+                self.place(&s.value, fresh);
+            }
             Expr::Tuple(t) => t.elts.iter().for_each(|e| self.store(e, None)),
             Expr::List(l) => l.elts.iter().for_each(|e| self.store(e, None)),
             Expr::Starred(s) => self.store(&s.value, None),
@@ -664,6 +857,13 @@ impl Scan {
         };
         if PURE.contains(&name) {
             return;
+        }
+        for set in sets(c) {
+            let fresh = set.value.map_or(0, fresh_depth);
+            if let Some(name) = set.name {
+                self.mark(&Root::Attr(name.to_owned()), fresh);
+            }
+            self.place(set.object, fresh);
         }
         if receiver.is_none() && COPYING.contains(&name) {
             for a in &args.args {
@@ -682,20 +882,28 @@ impl Scan {
                     }
                 }
                 "insert" | "setdefault" | "__setitem__" => {
-                    if let Some(v) = args.args.get(1) {
-                        self.place(r, fresh_depth(v));
+                    if let [key, v, ..] = &*args.args {
+                        // `rows.__setitem__(slice(0, 1), [row])`.
+                        let items = name == "__setitem__" && !is_literal(key);
+                        let fresh = if items { items_depth(v) } else { ALL };
+                        self.place(r, fresh_depth(v).min(fresh));
                     }
                 }
                 "extend" | "update" | "extendleft" | "__ior__" | "__iadd__" => {
                     for a in &args.args {
                         let items = match a {
                             Expr::Starred(_) => 0,
+                            // `d.update([(k, v)])`.
+                            Expr::List(l) if name == "update" => pairs_depth(&l.elts),
+                            Expr::Tuple(t) if name == "update" => pairs_depth(&t.elts),
+                            Expr::ListComp(c) if name == "update" => pair_depth(&c.elt),
+                            Expr::Generator(c) if name == "update" => pair_depth(&c.elt),
                             a => items_depth(a),
                         };
                         self.place(r, items);
                     }
                     for k in &args.keywords {
-                        self.place(r, fresh_depth(&k.value));
+                        self.place(r, given_depth(k));
                     }
                 }
                 m if READERS.contains(&m) => {}
@@ -745,9 +953,18 @@ impl<'a> Visitor<'a> for Scan {
                     self.escape(&a.value);
                 }
                 for t in &a.targets {
-                    match t {
-                        Expr::Tuple(_) | Expr::List(_) => self.store(t, None),
-                        t => self.store(t, Some(&a.value)),
+                    match (t, a.value.as_ref()) {
+                        // `rows, seen = [], {}`: each name its own value.
+                        (Expr::Tuple(t), Expr::Tuple(v))
+                            if t.elts.len() == v.elts.len()
+                                && !t.elts.iter().any(|e| matches!(e, Expr::Starred(_))) =>
+                        {
+                            for (t, v) in t.elts.iter().zip(&v.elts) {
+                                self.store(t, Some(v));
+                            }
+                        }
+                        (Expr::Tuple(_) | Expr::List(_), _) => self.store(t, None),
+                        (t, v) => self.store(t, Some(v)),
                     }
                 }
                 walk_stmt(self, stmt);
@@ -777,9 +994,23 @@ impl<'a> Visitor<'a> for Scan {
                 walk_stmt(self, stmt);
             }
             Stmt::For(f) => {
+                self.loop_target = Some(f.target.range().start().to_u32());
                 self.alias_items(&f.target, &f.iter);
+                // `enumerate(rows)`: the references to the items it gives
+                // are the loop's.
+                let copying = matches!(f.iter.as_ref(), Expr::Call(c)
+                    if matches!(c.func.as_ref(), Expr::Name(n) if COPYING.contains(&n.id.as_str()))
+                        && c.arguments.keywords.is_empty()
+                        && c.arguments.args.iter().all(|a| matches!(a, Expr::Name(_))));
+                if !copying {
+                    self.loop_target = None;
+                }
+                self.visit_expr(&f.iter);
+                self.loop_target = None;
                 self.store(&f.target, None);
-                walk_stmt(self, stmt);
+                self.visit_expr(&f.target);
+                self.visit_body(&f.body);
+                self.visit_body(&f.orelse);
             }
             Stmt::With(w) => {
                 for i in &w.items {
@@ -808,7 +1039,18 @@ impl<'a> Visitor<'a> for Scan {
 
     fn visit_expr(&mut self, expr: &'a Expr) {
         match expr {
-            Expr::Call(c) => self.call(c),
+            Expr::Call(c) => {
+                self.call(c);
+                self.called = Some(c.func.range());
+            }
+            // `add = rows.append`: its calls may put anything in the object.
+            Expr::Attribute(a)
+                if a.ctx == ExprContext::Load
+                    && self.called != Some(a.range())
+                    && adder(a.attr.as_str()).is_some() =>
+            {
+                self.escape(&a.value);
+            }
             Expr::List(l) if l.ctx == ExprContext::Load => {
                 l.elts.iter().for_each(|e| self.escape(e));
             }

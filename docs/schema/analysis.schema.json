@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/analysis.schema.json",
   "title": "RippleDiff analysis.json",
-  "description": "Schema version 0.7 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
+  "description": "Schema version 0.8 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -26,7 +26,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "0.7"
+      "const": "0.9"
     },
     "tool": {
       "type": "object",
@@ -187,6 +187,10 @@
           },
           "after_id": {
             "$ref": "#/$defs/optional_id"
+          },
+          "same_code": {
+            "description": "Only docstrings or annotations differ, and none of the analyzed code reads those: what runs is the same in both versions.",
+            "type": "boolean"
           }
         }
       }
@@ -1229,6 +1233,7 @@
         "static_status",
         "reasons",
         "notes",
+        "flow",
         "before",
         "after"
       ],
@@ -1251,6 +1256,25 @@
           "type": "array",
           "items": {
             "type": "string"
+          }
+        },
+        "flow": {
+          "description": "The functions of the analyzed code (not tests, examples, docs or benchmarks) that are changed or that the changed values reach, and how many of them the value flow follows fully: no write of a changed value it stops at and no construct it does not model.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "functions",
+            "followed"
+          ],
+          "properties": {
+            "functions": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "followed": {
+              "type": "integer",
+              "minimum": 0
+            }
           }
         },
         "before": {
@@ -1285,12 +1309,16 @@
               "null"
             ]
           },
+          "same_code": {
+            "description": "Skipped because everything a call of the entry runs is the same code in both versions (docstrings, annotations nothing reads and formatting aside), so no input can tell them apart. skipped says it, and names a changed member of a class when an object of that class given as an input would be an exception.",
+            "type": "boolean"
+          },
           "new_code": {
             "description": "The entry is new in this change: each case runs the new version alone, so nothing is compared; counts.same are cases that return a value and counts.same_error cases that raise.",
             "type": "boolean"
           },
           "notes": {
-            "description": "What is known about the entry besides its cases: what new code raises, the old and new values of names a module- or class-level change sets and the functions that read them, what a changed test checks differently.",
+            "description": "What is known about the entry besides its cases: what new code raises, the old and new values of names a module- or class-level change sets and the functions that read them, what a changed test checks differently, why Explore stopped before the case limit.",
             "type": "array",
             "items": {
               "type": "string"
@@ -1343,7 +1371,7 @@
             ],
             "properties": {
               "same": {
-                "description": "Cases with equal returned values and no branch change.",
+                "description": "Cases with equal returned values, no branch change and no known difference in what the versions do outside the repository.",
                 "type": "integer",
                 "minimum": 0
               },
@@ -1365,6 +1393,11 @@
                 "minimum": 0
               },
               "unknown": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "outside_changed": {
+                "description": "Cases in which the versions use code outside the analyzed repository, or a function whose result a stub gives, differently (outside_changed of a case).",
                 "type": "integer",
                 "minimum": 0
               },
@@ -1497,6 +1530,32 @@
                 "external": {
                   "description": "The compared outcome relies on code outside the analyzed repository: a call there gave a placeholder value, or a generated stub answered a question about such a value.",
                   "type": "boolean"
+                },
+                "outside_changed": {
+                  "description": "Both versions ran to the end and use code outside the analyzed repository, or a function whose result a stub gives, differently: another call, other arguments, or a decision about another outside value (difference says which). What they give or do there depends on that code, so nothing else is said about the case.",
+                  "type": "boolean"
+                },
+                "difference": {
+                  "description": "What differs when an output change has equal returned values (an argument the function leaves different, or dict keys in another order), or how the versions use outside code differently (outside_changed).",
+                  "type": "string"
+                },
+                "confidence": {
+                  "description": "How far a changed output or error can be trusted (docs/SIMULATION.md, Confidence of a finding). Only on cases whose output or error changed.",
+                  "enum": ["high", "medium", "low"]
+                },
+                "confidence_reason": {
+                  "description": "Why the case has its confidence.",
+                  "type": "string"
+                },
+                "then_call": {
+                  "description": "What the entry returned was called with these inputs (by parameter name), then what that returned with the next ones; before and after are what the last call gave (a factory or decorator and the function it makes).",
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "$ref": "#/$defs/typed_value"
+                    }
+                  }
                 },
                 "fields": {
                   "type": "object",
@@ -1848,6 +1907,7 @@
             "date",
             "datetime",
             "timedelta",
+            "function",
             "call"
           ]
         },
@@ -1860,11 +1920,11 @@
         },
         "symbol": {
           "type": "string",
-          "description": "The member symbol of an enum value, or the class of an object."
+          "description": "The member symbol of an enum value, the class of an object, or the def a function value runs."
         },
         "json": {
           "type": "string",
-          "description": "A list, tuple, dict, object or bytes value as scenario JSON text."
+          "description": "A list, tuple, dict, object, class or bytes value as scenario JSON text."
         }
       }
     }

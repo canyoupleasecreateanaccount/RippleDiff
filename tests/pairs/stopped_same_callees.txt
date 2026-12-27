@@ -1,0 +1,360 @@
+Functions proven the same in both versions that stop before finishing: what they give and set stands for a value from outside.
+=== base m.py
+def limit():
+    return 1
+
+
+def pad(x):
+    return "%*d" % (5, x)
+
+
+def pad_reads(x):
+    return ("%*d" % (5, x)) * limit()
+
+
+MODE = {"width": 5}
+NAMES = []
+
+
+def pad_mode(x):
+    return "%*d" % (MODE["width"], x)
+
+
+class Box:
+    size = 3
+
+    def __init__(self, n):
+        self.n = n
+        self.seen = []
+
+    def fill(self, v):
+        self.seen.append(v)
+        n = "%*d" % (5, v)
+        if n:
+            self.n = n
+        return n
+
+    def broken(self, v):
+        self.seen = "%*d" % (5, v)
+
+    def other(self):
+        return limit()
+
+    def low(self, v):
+        if "%*d" % (self.size, v):
+            return self.n
+
+
+LAST = None
+
+
+def set_last(v):
+    global LAST
+    LAST = "%*d" % (5, v)
+
+
+def h1(x: int):
+    y = pad(x)
+    return (y, 3)
+
+
+def h2(x: int):
+    y = pad(x)
+    return (y, limit())
+
+
+def h3(x: int):
+    return pad(x + limit())
+
+
+def h4(x: int):
+    return pad_reads(x)
+
+
+def h5(x: int):
+    b = Box(x)
+    b.fill(3)
+    limit()
+    return b
+
+
+def h6(x: int):
+    b = Box(x)
+    b.fill(limit())
+    return b.n
+
+
+def h7(x: int):
+    b = Box(x)
+    b.broken(4)
+    b.n = limit()
+    return b.seen
+
+
+def h8(x: int):
+    set_last(x)
+    limit()
+    return LAST
+
+
+def h9(x: int):
+    set_last(limit())
+    return LAST
+
+
+def h10(x: int):
+    if pad(x) > "3":
+        return limit()
+    return 0
+
+
+def h11(x: int):
+    b = Box(limit())
+    b.broken(4)
+    return b.seen
+
+
+def h12(x: int):
+    items = []
+    for i in range(3):
+        items.append(pad(i))
+    return items + [limit()]
+
+
+def h13(x: int):
+    a = pad(x)
+    b = pad(x)
+    limit()
+    return a == b
+
+
+def h14(d: dict):
+    d["k"] = limit()
+    return pad(d["k"])
+
+
+def h15(x: int):
+    MODE["width"] = limit()
+    r = pad_mode(x)
+    MODE["width"] = 5
+    return r
+
+
+def h16(x: int):
+    NAMES.append(limit())
+    r = pad_mode(x)
+    NAMES.clear()
+    return r
+
+
+def h17(x: int):
+    b = Box(x)
+    r = b.low(3)
+    b.other()
+    return r
+
+
+def h18(x: int):
+    b = Box(x)
+    b.seen.append(limit())
+    r = b.fill(3)
+    b.seen.clear()
+    b.n = 0
+    return r
+
+
+def h19(x: int):
+    b = Box(x)
+    Box.size = limit()
+    r = b.low(3)
+    Box.size = 3
+    return r
+=== head m.py
+def limit():
+    return 2
+
+
+def pad(x):
+    return "%*d" % (5, x)
+
+
+def pad_reads(x):
+    return ("%*d" % (5, x)) * limit()
+
+
+MODE = {"width": 5}
+NAMES = []
+
+
+def pad_mode(x):
+    return "%*d" % (MODE["width"], x)
+
+
+class Box:
+    size = 3
+
+    def __init__(self, n):
+        self.n = n
+        self.seen = []
+
+    def fill(self, v):
+        self.seen.append(v)
+        n = "%*d" % (5, v)
+        if n:
+            self.n = n
+        return n
+
+    def broken(self, v):
+        self.seen = "%*d" % (5, v)
+
+    def other(self):
+        return limit()
+
+    def low(self, v):
+        if "%*d" % (self.size, v):
+            return self.n
+
+
+LAST = None
+
+
+def set_last(v):
+    global LAST
+    LAST = "%*d" % (5, v)
+
+
+def h1(x: int):
+    y = pad(x)
+    return (y, 3)
+
+
+def h2(x: int):
+    y = pad(x)
+    return (y, limit())
+
+
+def h3(x: int):
+    return pad(x + limit())
+
+
+def h4(x: int):
+    return pad_reads(x)
+
+
+def h5(x: int):
+    b = Box(x)
+    b.fill(3)
+    limit()
+    return b
+
+
+def h6(x: int):
+    b = Box(x)
+    b.fill(limit())
+    return b.n
+
+
+def h7(x: int):
+    b = Box(x)
+    b.broken(4)
+    b.n = limit()
+    return b.seen
+
+
+def h8(x: int):
+    set_last(x)
+    limit()
+    return LAST
+
+
+def h9(x: int):
+    set_last(limit())
+    return LAST
+
+
+def h10(x: int):
+    if pad(x) > "3":
+        return limit()
+    return 0
+
+
+def h11(x: int):
+    b = Box(limit())
+    b.broken(4)
+    return b.seen
+
+
+def h12(x: int):
+    items = []
+    for i in range(3):
+        items.append(pad(i))
+    return items + [limit()]
+
+
+def h13(x: int):
+    a = pad(x)
+    b = pad(x)
+    limit()
+    return a == b
+
+
+def h14(d: dict):
+    d["k"] = limit()
+    return pad(d["k"])
+
+
+def h15(x: int):
+    MODE["width"] = limit()
+    r = pad_mode(x)
+    MODE["width"] = 5
+    return r
+
+
+def h16(x: int):
+    NAMES.append(limit())
+    r = pad_mode(x)
+    NAMES.clear()
+    return r
+
+
+def h17(x: int):
+    b = Box(x)
+    r = b.low(3)
+    b.other()
+    return r
+
+
+def h18(x: int):
+    b = Box(x)
+    b.seen.append(limit())
+    r = b.fill(3)
+    b.seen.clear()
+    b.n = 0
+    return r
+
+
+def h19(x: int):
+    b = Box(x)
+    Box.size = limit()
+    r = b.low(3)
+    Box.size = 3
+    return r
+=== expect
+m.h2: output_changed
+m.h3: outside_changed
+m.h4: same unknown
+m.h5: same
+m.h6: outside_changed
+m.h7: same
+m.h8: same
+m.h9: outside_changed
+m.h10: same output_changed
+m.h11: outside_changed
+m.h12: output_changed
+m.h13: same
+m.h14: outside_changed
+m.h15: outside_changed
+m.h16: same
+m.h17: same
+m.h18: outside_changed
+m.h19: outside_changed

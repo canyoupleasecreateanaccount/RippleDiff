@@ -1,0 +1,101 @@
+Questions about constants inside objects and the state left in them.
+=== base m.py
+import foreign
+import pydantic
+
+
+class Usage(pydantic.BaseModel):
+    tokens: int = 0
+    cached: int = 0
+
+
+class Box:
+    def __init__(self, n, items):
+        self.n = n
+        self.items = items
+
+
+class Client:
+    def __init__(self, name):
+        self.name = name
+        self.last = None
+
+
+def plain(url):
+    r = foreign.load(url)
+    return Box(r.n, [])
+
+
+def model(url):
+    r = foreign.load(url)
+    return Usage(tokens=r.tokens or 0, cached=r.details.cached if r.details else 0)
+
+
+def left(client: Client, url):
+    r = foreign.load(url)
+    client.last = r.when
+    return 1
+
+
+def shared(url):
+    r = foreign.load(url)
+    b = Box(r.n, [])
+    return [b, b]
+
+
+def both(url):
+    r = foreign.load(url)
+    return Box(r.n, [r.m]), 5
+=== head m.py
+import foreign
+import pydantic
+
+
+class Usage(pydantic.BaseModel):
+    tokens: int = 0
+    cached: int = 0
+
+
+class Box:
+    def __init__(self, n, items):
+        self.n = n
+        self.items = items
+
+
+class Client:
+    def __init__(self, name):
+        self.name = name
+        self.last = None
+
+
+def plain(url):
+    r = foreign.load(url)
+    return Box(r.n or 0, [])
+
+
+def model(url):
+    r = foreign.load(url)
+    return Usage(tokens=r.tokens or 0, cached=getattr(getattr(r, "details", None), "cached", 0) or 0)
+
+
+def left(client: Client, url):
+    r = foreign.load(url)
+    client.last = r.when or "now"
+    return 1
+
+
+def shared(url):
+    r = foreign.load(url)
+    b = Box(r.n or 0, [])
+    return [b, b]
+
+
+def both(url):
+    r = foreign.load(url)
+    return Box(r.n or None, [r.m]), 5
+=== expect
+m.plain: same output_changed
+m.model: same output_changed
+m.left: same output_changed
+m.shared: same output_changed
+m.both: same output_changed

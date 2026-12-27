@@ -1,0 +1,153 @@
+Names that come with `from m import *`, with and without `__all__`.
+=== base star.py
+__all__ = ["join_all", "limit"]
+
+
+def join_all(xs):
+    return "".join(xs)
+
+
+limit = 3
+=== head star.py
+__all__ = ["join_all", "limit"]
+
+
+def join_all(xs):
+    return "".join(xs)
+
+
+limit = 3
+=== base a.py
+from star import *
+
+
+def f(k):
+    def run(x):
+        return list(k)
+    n = 1
+    return {"run": run, "n": n}
+=== base b.py
+from star import *
+
+
+def f(k):
+    def run(x):
+        return join_all(x)
+    n = 1
+    return {"run": run, "n": n}
+=== base c.py
+import star
+
+
+def f(k):
+    def run(x):
+        return list(k)
+    n = 1
+    return {"run": run, "n": n}
+=== base d.py
+from star import *
+
+
+def f(k):
+    def run(x):
+        return list(x)
+    n = 1
+    return {"run": run, "n": n}
+=== base e.py
+from star import *
+
+
+def f(k):
+    def run(x):
+        return limit
+    n = 1
+    return {"run": run, "n": n}
+=== base g.py
+from remote import *
+
+
+def f(k):
+    def run(x):
+        return list(x)
+    n = 1
+    return {"run": run, "n": n}
+=== base h.py
+from remote import *
+
+
+def f(k):
+    def run(x):
+        return other(x)
+    n = 1
+    return {"run": run, "n": n}
+=== head a.py
+from star import *
+
+
+def f(k):
+    def run(x):
+        return list(k)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head b.py
+from star import *
+
+
+def f(k):
+    def run(x):
+        return join_all(x)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head c.py
+import star
+
+
+def f(k):
+    def run(x):
+        return list(k)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head d.py
+from star import *
+
+
+def f(k):
+    def run(x):
+        return list(x)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head e.py
+from star import *
+
+
+def f(k):
+    def run(x):
+        return limit
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head g.py
+from remote import *
+
+
+def f(k):
+    def run(x):
+        return list(x)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== head h.py
+from remote import *
+
+
+def f(k):
+    def run(x):
+        return other(x)
+    n = 2 - 1
+    return {"run": run, "n": n}
+=== expect
+a.f: same
+b.f: same
+c.f: same
+d.f: same
+e.f: same
+g.f: same
+h.f: same

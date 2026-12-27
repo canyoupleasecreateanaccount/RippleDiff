@@ -1,0 +1,1618 @@
+Objects made, kept and given back by the standard library.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== load-class: Arbiter.run Worker.init_process
+import importlib, sys, inspect
+class Worker:
+    def __init__(self, a):
+        self.a = a
+    def init_process(self):
+        return predict(1)
+class SyncWorker(Worker):
+    pass
+KINDS = {"sync": "m.SyncWorker"}
+def load_class(uri):
+    if inspect.isclass(uri):
+        return uri
+    components = uri.split('.')
+    if len(components) == 1:
+        components = KINDS[uri].split(".")
+    klass = components.pop(-1)
+    mod = importlib.import_module('.'.join(components))
+    return getattr(mod, klass)
+class Config:
+    def __init__(self, s):
+        self.settings = s
+    @property
+    def worker_class(self):
+        uri = self.settings['worker_class'].get()
+        worker_class = load_class(uri)
+        if hasattr(worker_class, "setup"):
+            worker_class.setup()
+        return worker_class
+class Arbiter:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.worker_class = None
+    def setup(self):
+        self.worker_class = self.cfg.worker_class
+    def run(self):
+        worker = self.worker_class(1)
+        worker.pid = 3
+        return worker.init_process()
+=== load-class-simple: Worker.init_process go
+import importlib
+class Worker:
+    def __init__(self, a):
+        self.a = a
+    def init_process(self):
+        return predict(1)
+def load_class(uri):
+    a, b = uri.rsplit('.', 1)
+    mod = importlib.import_module(a)
+    return getattr(mod, b)
+def go(uri):
+    return load_class(uri)(1).init_process()
+=== load-class-attr: Arbiter.run Worker.init_process
+import importlib
+class Worker:
+    def __init__(self, a):
+        self.a = a
+    def init_process(self):
+        return predict(1)
+def load_class(uri):
+    a, b = uri.rsplit('.', 1)
+    mod = importlib.import_module(a)
+    return getattr(mod, b)
+class Arbiter:
+    def __init__(self, uri):
+        self.worker_class = load_class(uri)
+    def run(self):
+        worker = self.worker_class(1)
+        return worker.init_process()
+=== load-class-prop: Arbiter.run Worker.init_process
+import importlib
+class Worker:
+    def __init__(self, a):
+        self.a = a
+    def init_process(self):
+        return predict(1)
+def load_class(uri):
+    a, b = uri.rsplit('.', 1)
+    mod = importlib.import_module(a)
+    return getattr(mod, b)
+class Config:
+    def __init__(self, uri):
+        self.uri = uri
+    @property
+    def worker_class(self):
+        return load_class(self.uri)
+class Arbiter:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.worker_class = None
+    def setup(self):
+        self.worker_class = self.cfg.worker_class
+    def run(self):
+        worker = self.worker_class(1)
+        return worker.init_process()
+=== widget-lambda: Base.value Panel.values
+import sys
+class Base:
+    def __init__(self, data, pack):
+        self.data = data
+        self.pack = pack
+    def value(self):
+        return predict(1)
+class Check(Base):
+    def __init__(self, data, pack=None):
+        super(Check, self).__init__(data, pack)
+Text = lambda data: Base(data=data, pack=1)
+def build(info):
+    cls = getattr(sys.modules[__name__], info['type'])
+    return cls(data=info['data'])
+class Panel:
+    def __init__(self, infos):
+        self.widgets = list(map(build, infos))
+    def values(self):
+        return [w.value() for w in self.widgets]
+=== widget-lambda-filter: Base.value Panel.values
+import sys
+from collections import namedtuple
+class Base:
+    def __init__(self, data, pack):
+        self.data = data
+        self.pack = pack
+    def value(self):
+        return predict(1)
+Text = lambda data: Base(data=data, pack=1)
+Two = namedtuple('Two', 'req opt')
+def part(c, cond):
+    return filter(cond, c), filter(lambda x: not cond(x), c)
+def build(info):
+    cls = getattr(sys.modules[__name__], info['type'])
+    return cls(data=info['data'])
+def builds(infos):
+    req, opt = part(infos, lambda w: w['r'])
+    a, b = part(map(build, opt), lambda w: isinstance(w, Base))
+    req = map(build, req)
+    opt = a + b
+    return Two(req, opt)
+class Panel:
+    def __init__(self, infos):
+        self.widgets = builds(infos)
+    def values(self):
+        return [w.value() for w in self.widgets.req]
+=== property-gives-function: Run.run
+class Config:
+    def __init__(self):
+        self.d = {}
+    @property
+    def hook(self):
+        return fill
+def fill(d):
+    d['v'] = predict(1)
+class Run:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.hook = None
+    def run(self):
+        d = {}
+        self.cfg.hook(d)
+        return d['v']
+=== chained-1: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def make(n):
+    return W
+def go(n):
+    return make(n)().run()
+=== chained-2: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def make(n):
+    return W()
+def go(n):
+    return make(n).run()
+=== chained-3: W.run go
+T = {}
+class W:
+    def run(self):
+        return predict(1)
+T['a'] = W
+def go(n):
+    return T[n]().run()
+=== chained-4: W.run go
+T = {}
+class W:
+    def run(self):
+        return predict(1)
+def reg(c):
+    T[c.__name__] = c
+    return c
+reg(W)
+def go(n):
+    return T.get(n)().run()
+=== chained-5: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def make(n):
+    return W
+def go(n):
+    w = make(n)()
+    return w.run()
+=== chained-6: W.end go
+class W:
+    def run(self):
+        return self
+    def end(self):
+        return predict(1)
+def go(n):
+    return W().run().end()
+=== chained-7: W.end go
+import copy
+class W:
+    def run(self):
+        return self
+    def end(self):
+        return predict(1)
+def go(ws):
+    return copy.copy(W()).run().end()
+=== chained-8: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def go(ws):
+    return [W for _ in ws][0]().run()
+=== named-in-unresolved-arg: go
+import importlib
+class W:
+    def run(self, x):
+        return x
+def load(uri):
+    a, b = uri.rsplit('.', 1)
+    return getattr(importlib.import_module(a), b)
+def go(uri):
+    w = load(uri)()
+    return w.run(predict(1))
+=== dead-code-call: late show
+def show(x):
+    return x
+def late(n):
+    while True:
+        if n:
+            break
+        return 0
+    return show(predict(n))
+=== table-by-name: A.run go
+class A:
+    def run(self, x):
+        return x
+KINDS = dict(a=A)
+def go(k):
+    return KINDS[k]().run(predict(1))
+=== map-list: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def build(i):
+    return W()
+def go(xs):
+    ws = list(map(build, xs))
+    return ws[0].run()
+=== map-for: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def build(i):
+    return W()
+def go(xs):
+    out = 0
+    for w in map(build, xs):
+        out += w.run()
+    return out
+=== map-next: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def build(i):
+    return W()
+def go(xs):
+    return next(map(build, xs)).run()
+=== pool-map: W.run go
+from concurrent.futures import ThreadPoolExecutor
+class W:
+    def run(self):
+        return predict(1)
+def build(i):
+    return W()
+def go(xs):
+    with ThreadPoolExecutor() as ex:
+        ws = list(ex.map(build, xs))
+    return ws[0].run()
+=== pool-submit: W.run go
+from concurrent.futures import ThreadPoolExecutor
+class W:
+    def run(self):
+        return predict(1)
+def build(i):
+    return W()
+def go(xs):
+    with ThreadPoolExecutor() as ex:
+        w = ex.submit(build, 1).result()
+    return w.run()
+=== starmap: W.run go
+import itertools
+class W:
+    def run(self):
+        return predict(1)
+def build(i, j):
+    return W()
+def go(xs):
+    return [w.run() for w in itertools.starmap(build, xs)]
+=== reduce: W.run go
+from functools import reduce
+class W:
+    def run(self):
+        return predict(1)
+def join(a, b):
+    return W()
+def go(xs):
+    return reduce(join, xs).run()
+=== max-key: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def key(w):
+    return 1
+def go(xs):
+    return max([W(), W()], key=key).run()
+=== map-lambda: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def go(xs):
+    ws = list(map(lambda x: W(), xs))
+    return ws[0].run()
+=== map-method: W.run go
+class W:
+    def run(self):
+        return predict(1)
+class F:
+    def build(self, x):
+        return W()
+    def all(self, xs):
+        return list(map(self.build, xs))
+def go(xs):
+    return F().all(xs)[0].run()
+=== iter-next: W.run go
+class W:
+    def run(self):
+        return predict(1)
+class It:
+    def __iter__(self):
+        return self
+    def __next__(self):
+        return W()
+def go(xs):
+    it = iter(It())
+    return next(it).run()
+=== dict-map: W.run go
+class W:
+    def run(self):
+        return predict(1)
+def pair(i):
+    return i, W()
+def go(xs):
+    return dict(map(pair, xs))["a"].run()
+=== stored-fn-map: P.run W.run
+class W:
+    def run(self):
+        return predict(1)
+def build(i):
+    return W()
+class P:
+    def __init__(self):
+        self.f = build
+    def all(self, xs):
+        self.ws = list(map(self.f, xs))
+    def run(self):
+        return self.ws[0].run()
+=== nt-map: P.run W.run
+from collections import namedtuple
+class W:
+    def run(self):
+        return predict(1)
+Two = namedtuple('Two', 'req opt')
+def build(i):
+    return W()
+def builds(xs):
+    req = map(build, xs)
+    return Two(req, [])
+class P:
+    def __init__(self, xs):
+        self.ws = builds(xs)
+    def run(self):
+        return [w.run() for w in self.ws.req]
+=== nt-list: P.run W.run
+from collections import namedtuple
+class W:
+    def run(self):
+        return predict(1)
+Two = namedtuple('Two', 'req opt')
+class P:
+    def __init__(self, xs):
+        self.ws = Two([W()], [])
+    def run(self):
+        return [w.run() for w in self.ws.req]
+=== nt-lambda: P.run W.run
+from collections import namedtuple
+class W:
+    def run(self):
+        return predict(1)
+Two = namedtuple('Two', 'req opt')
+Text = lambda data: W()
+def build(i):
+    return Text(data=i)
+class P:
+    def __init__(self, xs):
+        self.ws = Two(map(build, xs), [])
+    def run(self):
+        return [w.run() for w in self.ws.req]
+=== nt-lambda-name: P.run W.run
+import sys
+class W:
+    def run(self):
+        return predict(1)
+Text = lambda data: W()
+def build(i):
+    cls = getattr(sys.modules[__name__], i)
+    return cls(data=i)
+class P:
+    def __init__(self, xs):
+        self.ws = [build(x) for x in xs]
+    def run(self):
+        return [w.run() for w in self.ws]
+=== nt-class-name: P.run W.run
+import sys
+from collections import namedtuple
+class W:
+    def __init__(self, data):
+        self.data = data
+    def run(self):
+        return predict(1)
+Two = namedtuple('Two', 'req opt')
+def build(i):
+    cls = getattr(sys.modules[__name__], i)
+    return cls(data=i)
+class P:
+    def __init__(self, xs):
+        self.ws = Two([build(x) for x in xs], [])
+    def run(self):
+        return [w.run() for w in self.ws.req]
+=== nt-name-lambda: P.run W.run
+import sys
+from collections import namedtuple
+class W:
+    def run(self):
+        return predict(1)
+Two = namedtuple('Two', 'req opt')
+Text = lambda data: W()
+def build(i):
+    cls = getattr(sys.modules[__name__], i)
+    return cls(data=i)
+class P:
+    def __init__(self, xs):
+        self.ws = Two([build(x) for x in xs], [])
+    def run(self):
+        return [w.run() for w in self.ws.req]
+=== nt-name-lambda-fn: P.run W.run
+import sys
+from collections import namedtuple
+class W:
+    def run(self):
+        return predict(1)
+Two = namedtuple('Two', 'req opt')
+Text = lambda data: W()
+def build(i):
+    cls = getattr(sys.modules[__name__], i)
+    return cls(data=i)
+def builds(xs):
+    req = map(build, xs)
+    return Two(req, [])
+class P:
+    def __init__(self, xs):
+        self.ws = builds(xs)
+    def run(self):
+        return [w.run() for w in self.ws.req]
+=== simplenamespace: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from types import SimpleNamespace
+def go():
+    return SimpleNamespace(w=W()).w.run()
+=== ns-kwargs: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from types import SimpleNamespace
+def go():
+    return SimpleNamespace(**{"w": W()}).w.run()
+=== typed-namedtuple: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from typing import NamedTuple
+T = NamedTuple("T", [("w", object), ("n", int)])
+def go():
+    return T(W(), 1).w.run()
+=== typed-nt-class: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from typing import NamedTuple
+class T(NamedTuple):
+    w: object
+    n: int
+def go():
+    return T(W(), 1).w.run()
+=== nt-kw: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import namedtuple
+T = namedtuple("T", ["w", "n"])
+def go():
+    return T(n=1, w=W()).w.run()
+=== nt-index: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import namedtuple
+T = namedtuple("T", "w, n")
+def go():
+    return T(W(), 1)[0].run()
+=== nt-replace: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import namedtuple
+T = namedtuple("T", "w n")
+def go():
+    return T(1, 1)._replace(w=W()).w.run()
+=== nt-make: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import namedtuple
+T = namedtuple("T", "w n")
+def go():
+    return T._make([W(), 1]).w.run()
+=== nt-asdict: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import namedtuple
+T = namedtuple("T", "w n")
+def go():
+    return T(W(), 1)._asdict()["w"].run()
+=== nt-sub: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import namedtuple
+class T(namedtuple("T", "w n")):
+    pass
+def go():
+    return T(W(), 1).w.run()
+=== make-dataclass: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from dataclasses import make_dataclass
+T = make_dataclass("T", ["w", "n"])
+def go():
+    return T(W(), 1).w.run()
+=== dc-replace: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from dataclasses import dataclass, replace
+@dataclass
+class T:
+    w: object
+def go():
+    return replace(T(1), w=W()).w.run()
+=== dc-asdict: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from dataclasses import dataclass, field
+@dataclass
+class T:
+    w: object = field(default_factory=W)
+def go():
+    return T().w.run()
+=== partial: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from functools import partial
+def go():
+    return partial(W)().run()
+=== defaultdict: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import defaultdict
+def go():
+    return defaultdict(W)["x"].run()
+=== defaultdict-l: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import defaultdict
+def go():
+    return defaultdict(lambda: W())["x"].run()
+=== chainmap: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import ChainMap
+def go():
+    return ChainMap({"a": W()}, {})["a"].run()
+=== deque-pop: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import deque
+def go():
+    return deque([W()]).popleft().run()
+=== ordered: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import OrderedDict
+def go():
+    return OrderedDict([("a", W())])["a"].run()
+=== ordered-pop: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import OrderedDict
+def go():
+    return OrderedDict(a=W()).popitem()[1].run()
+=== counter: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import Counter
+def go():
+    return list(Counter([W()]))[0].run()
+=== weakref: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import weakref
+KEEP = W()
+def go():
+    return weakref.ref(KEEP)().run()
+=== weakdict: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import weakref
+KEEP = W()
+D = weakref.WeakValueDictionary()
+D["a"] = KEEP
+def go():
+    return D["a"].run()
+=== contextvar: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from contextvars import ContextVar
+V = ContextVar("v", default=W())
+def go():
+    return V.get().run()
+=== contextvar-set: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from contextvars import ContextVar
+V = ContextVar("v")
+V.set(W())
+def go():
+    return V.get().run()
+=== proxy: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from types import MappingProxyType
+def go():
+    return MappingProxyType({"a": W()})["a"].run()
+=== product: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.product([W()], [1]))[0].run()
+=== zip-longest: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.zip_longest([1], [W()]))[1].run()
+=== chain: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.chain([W()], [])).run()
+=== chain-from: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.chain.from_iterable([[W()]])).run()
+=== islice: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.islice([W()], 1)).run()
+=== repeat: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.repeat(W())).run()
+=== cycle: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.cycle([W()])).run()
+=== groupby: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return list(next(itertools.groupby([W()]))[1])[0].run()
+=== permutations: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.permutations([W()]))[0].run()
+=== combinations: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.combinations([W()], 1))[0].run()
+=== tee: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.tee([W()])[0]).run()
+=== takewhile: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.takewhile(bool, [W()])).run()
+=== accumulate: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.accumulate([W()])).run()
+=== compress: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import itertools
+def go():
+    return next(itertools.compress([W()], [1])).run()
+=== deepcopy: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import copy
+def go():
+    return copy.deepcopy(W()).run()
+=== copy-list: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import copy
+def go():
+    return copy.copy([W()])[0].run()
+=== pickle: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import pickle
+def go():
+    return pickle.loads(pickle.dumps(W())).run()
+=== itemgetter: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from operator import itemgetter
+def go():
+    return itemgetter("a")({"a": W()}).run()
+=== attrgetter: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from operator import attrgetter
+from types import SimpleNamespace
+def go():
+    return attrgetter("w")(SimpleNamespace(w=W())).run()
+=== methodcaller: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from operator import methodcaller
+class F:
+    def make(self):
+        return W()
+def go():
+    return methodcaller("make")(F()).run()
+=== lru: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from functools import lru_cache
+@lru_cache()
+def make():
+    return W()
+def go():
+    return make().run()
+=== queue: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import queue
+Q = queue.Queue()
+Q.put(W())
+def go():
+    return Q.get().run()
+=== heap: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import heapq
+def go():
+    return heapq.nlargest(1, [W()])[0].run()
+=== heappop: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import heapq
+def go():
+    return heapq.heappop([W()]).run()
+=== local: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import threading
+L = threading.local()
+L.w = W()
+def go():
+    return L.w.run()
+=== enum: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from enum import Enum
+class E(Enum):
+    A = W()
+def go():
+    return E.A.value.run()
+=== enum-func: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import enum
+E = enum.Enum("E", {"A": W()})
+def go():
+    return E.A.value.run()
+=== nullctx: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import contextlib
+def get():
+    with contextlib.nullcontext(W()) as w:
+        return w
+def go():
+    return get().run()
+=== closing: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import contextlib
+def get():
+    with contextlib.closing(W()) as w:
+        return w
+def go():
+    return get().run()
+=== getattr-default: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return getattr(1, "nope", W()).run()
+=== vars: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from types import SimpleNamespace
+def go():
+    return vars(SimpleNamespace(w=W()))["w"].run()
+=== setattr: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+class T:
+    pass
+def get():
+    t = T()
+    setattr(t, "w", W())
+    return t
+def go():
+    return get().w.run()
+=== dict-get: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return {"a": W()}.get("a").run()
+=== dict-get-def: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return {}.get("a", W()).run()
+=== setdefault: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return {}.setdefault("a", W()).run()
+=== fromkeys: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return dict.fromkeys(["a"], W())["a"].run()
+=== dict-items: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return list({"a": W()}.items())[0][1].run()
+=== dict-values: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return list({"a": W()}.values())[0].run()
+=== dict-or: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return ({"a": W()} | {})["a"].run()
+=== reversed: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return next(reversed([W()])).run()
+=== set-pop: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return {W()}.pop().run()
+=== list-add: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return ([W()] + [])[0].run()
+=== list-mul: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return ([W()] * 2)[0].run()
+=== list-copy: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return [W()].copy()[0].run()
+=== slice: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return [W()][:1][0].run()
+=== enumerate: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return next(enumerate([W()]))[1].run()
+=== zip: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return next(zip([1], [W()]))[1].run()
+=== dictzip: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return dict(zip(["a"], [W()]))["a"].run()
+=== min: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return min([W()], key=id).run()
+=== sum-lists: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return sum([[W()]], [])[0].run()
+=== gen: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return next(w for w in [W()]).run()
+=== walrus: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return (w := W()).run()
+=== ternary: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return (W() if 1 else None).run()
+=== or: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return (None or W()).run()
+=== type: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return type(W())().run()
+=== class-attr: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return W().__class__().run()
+=== copy-replace: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+import copy
+class T:
+    def __init__(self):
+        self.w = W()
+def go():
+    return copy.copy(T()).w.run()
+=== attrs: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from string import Template
+class T(dict):
+    __getattr__ = dict.get
+def go():
+    return T(w=W()).w.run()
+=== userdict: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import UserDict
+def go():
+    return UserDict({"a": W()})["a"].run()
+=== userlist: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import UserList
+def go():
+    return UserList([W()])[0].run()
+=== cached-prop: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from functools import cached_property
+class T:
+    @cached_property
+    def w(self):
+        return W()
+def go():
+    return T().w.run()
+=== singledispatch: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from functools import singledispatch
+@singledispatch
+def f(x):
+    return W()
+def go():
+    return f(1).run()
+=== array-obj: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+
+def go():
+    return tuple([W()])[0].run()
+=== star: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+def f(*a, **k):
+    return k["w"]
+def go():
+    return f(1, w=W()).run()
+=== nested-nt: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import namedtuple
+T = namedtuple("T", "w n")
+def go():
+    return [T(W(), 1)][0].w.run()
+=== nt-unpack: W.run go
+class W:
+    def run(self):
+        return predict(1)
+    def close(self):
+        pass
+    def __lt__(self, o):
+        return True
+from collections import namedtuple
+T = namedtuple("T", "w n")
+def get():
+    w, n = T(W(), 1)
+    return w
+def go():
+    return get().run()
+=== dc-pos: W.run go
+from dataclasses import dataclass
+class W:
+    def run(self):
+        return predict(1)
+@dataclass
+class T:
+    w: object
+    n: int
+def go():
+    return T(W(), 1).w.run()
+=== dc-kw: W.run go
+from dataclasses import dataclass
+class W:
+    def run(self):
+        return predict(1)
+@dataclass
+class T:
+    w: object
+    n: int
+def go():
+    t = T(n=1, w=W())
+    return t.w.run()
+=== dc-typed: W.run go
+from dataclasses import dataclass
+class W:
+    def run(self):
+        return predict(1)
+@dataclass
+class T:
+    w: W
+    n: int
+def go(t: T):
+    return t.w.run()
+=== dc-pass: W.run go use
+from dataclasses import dataclass
+class W:
+    def run(self):
+        return predict(1)
+@dataclass
+class T:
+    w: object
+    n: int
+def use(t):
+    return t.w.run()
+def go():
+    return use(T(W(), 1))

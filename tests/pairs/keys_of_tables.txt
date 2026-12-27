@@ -1,0 +1,153 @@
+Values a function looks up in the containers it reads are tried as inputs.
+=== base m.py
+import os
+
+
+def up(x):
+    return x.upper()
+
+
+def low(x):
+    return x.lower()
+
+
+PLAIN = {"red": 1, "green": 2}
+CALLS = {"up": up, "low": low}
+NAMES = ["one", "two"]
+SETS = frozenset({"s1", "s2"})
+PAIRS = [("k1", 1), ("k2", 2)]
+GROWN = {}
+GROWN["g1"] = 1
+GROWN["g2"] = 2
+
+
+class C:
+    plain = {"red": 1, "green": 2}
+    calls = {"up": up, "low": low}
+    names = ["one", "two"]
+
+    def get(self, k: str):
+        return self.plain[k]
+
+    def call(self, k: str):
+        return self.calls[k]("aB")
+
+    def has(self, k: str):
+        return k in self.names
+
+    @classmethod
+    def of(cls, k: str):
+        return cls.plain.get(k)
+
+
+def plain(k: str):
+    return PLAIN[k]
+
+
+def calls(k: str):
+    return CALLS[k]("aB")
+
+
+def has(k: str):
+    return k in NAMES
+
+
+def in_set(k: str):
+    return k in SETS
+
+
+def pairs(k: str):
+    for n, v in PAIRS:
+        if n == k:
+            return v
+    return None
+
+
+def grown(k: str):
+    return GROWN.get(k)
+
+
+def named(k: str):
+    return C.plain.get(k)
+=== head m.py
+import os
+
+
+def up(x):
+    return x.upper()
+
+
+def low(x):
+    return x.lower()
+
+
+PLAIN = {"red": 1, "green": 3}
+CALLS = {"up": up, "low": up}
+NAMES = ["one", "three"]
+SETS = frozenset({"s1", "s3"})
+PAIRS = [("k1", 1), ("k2", 3)]
+GROWN = {}
+GROWN["g1"] = 1
+GROWN["g2"] = 3
+
+
+class C:
+    plain = {"red": 1, "green": 3}
+    calls = {"up": up, "low": up}
+    names = ["one", "three"]
+
+    def get(self, k: str):
+        return self.plain[k]
+
+    def call(self, k: str):
+        return self.calls[k]("aB")
+
+    def has(self, k: str):
+        return k in self.names
+
+    @classmethod
+    def of(cls, k: str):
+        return cls.plain.get(k)
+
+
+def plain(k: str):
+    return PLAIN[k]
+
+
+def calls(k: str):
+    return CALLS[k]("aB")
+
+
+def has(k: str):
+    return k in NAMES
+
+
+def in_set(k: str):
+    return k in SETS
+
+
+def pairs(k: str):
+    for n, v in PAIRS:
+        if n == k:
+            return v
+    return None
+
+
+def grown(k: str):
+    return GROWN.get(k)
+
+
+def named(k: str):
+    return C.plain.get(k)
+=== expect
+m.C.get: same same_error output_changed
+m.C.call: same same_error output_changed
+m.C.has: same output_changed
+m.C.of: same output_changed
+m.plain: same same_error output_changed
+m.calls: same same_error output_changed
+m.has: same output_changed
+m.in_set: same output_changed
+m.pairs: same output_changed
+m.grown: same output_changed
+m.named: same output_changed

@@ -1,0 +1,161 @@
+Attributes of modules set and read by computed names, and `super()`.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== mod-get: go
+import m as cfg
+rate = 0
+def fill(n):
+    cfg.rate = predict(n)
+def go(name='rate'):
+    fill(1)
+    return getattr(cfg, name)
+=== mod-get-import: go
+import importlib
+rate = 0
+def fill(n):
+    c = importlib.import_module("m")
+    c.rate = predict(n)
+def go(name='rate'):
+    fill(1)
+    c = importlib.import_module("m")
+    return getattr(c, name)
+=== mod-get-vars: go
+import importlib
+rate = 0
+def fill(n):
+    c = importlib.import_module("m")
+    c.rate = predict(n)
+def go():
+    fill(1)
+    c = importlib.import_module("m")
+    return vars(c)['rate']
+=== mod-get-imported-outside: go
+from types import SimpleNamespace
+import types
+def fill(n):
+    types.rate = predict(n)
+def go(name='rate'):
+    fill(1)
+    return getattr(types, name)
+=== args-vars: go
+import argparse
+class A:
+    def fill(self):
+        self.rate = predict(1)
+args = vars(argparse.ArgumentParser().parse_args([]))
+def go():
+    a = A()
+    a.fill()
+    return a.rate
+=== args-set-vars: go
+import argparse
+def go():
+    args = argparse.ArgumentParser().parse_args([])
+    args.rate = predict(1)
+    return vars(args)['rate']
+=== mod-lambda: go
+OPS = {'get': lambda this, e: getattr(e, this)}
+class A:
+    def fill(self):
+        self.rate = predict(1)
+def go():
+    a = A()
+    a.fill()
+    return OPS['get']('rate', a)
+=== mod-instance: go
+class A:
+    def __init__(self):
+        self.rate = predict(1)
+a = A()
+NAMES = {k: getattr(a, k) for k in ['rate']}
+def go():
+    return NAMES['rate']
+=== mod-instance-vars: go
+class A:
+    def __init__(self):
+        self.rate = predict(1)
+VALUES = vars(A())
+def go():
+    return VALUES['rate']
+=== super-outside: go
+import collections, logging
+LOG = {}
+class A(collections.UserDict):
+    def __init__(self, entry, conf):
+        super().__init__(LOG, conf)
+        self.entry = entry
+    def fill(self):
+        self.entry['a'] = predict(1)
+def other():
+    return LOG['a']
+def go():
+    d = {}
+    a = A(d, {})
+    a.fill()
+    return d['a']
+=== super-base: go
+class B:
+    def __init__(self, d):
+        self.d = d
+class A(B):
+    def __init__(self, d, e):
+        super().__init__(e)
+    def fill(self):
+        self.d['a'] = predict(1)
+def go():
+    e = {}
+    A({}, e).fill()
+    return e['a']
+=== super-mixin: go
+class Base:
+    def put(self, d):
+        d['a'] = predict(1)
+class Mixin:
+    def put(self, d):
+        super().put(d)
+class A(Mixin, Base):
+    pass
+def go():
+    d = {}
+    A().put(d)
+    return d['a']
+=== super-mixin-result: A.fill go
+class Base:
+    def make(self):
+        return {}
+class Mixin:
+    def make(self):
+        return super().make()
+class A(Mixin, Base):
+    def fill(self):
+        self.d = self.make()
+        e = self.d
+        e['a'] = predict(1)
+        return self.d['a']
+def go():
+    return A().fill()
+=== super-explicit: go
+class B:
+    def put(self, d):
+        d['a'] = predict(1)
+class A(B):
+    def put(self, d):
+        super(A, self).put(d)
+def go():
+    d = {}
+    A().put(d)
+    return d['a']
+=== super-up: go
+class C:
+    def put(self, d):
+        d['a'] = predict(1)
+class B(C):
+    pass
+class A(B):
+    def put(self, d):
+        super().put(d)
+def go():
+    d = {}
+    A().put(d)
+    return d['a']

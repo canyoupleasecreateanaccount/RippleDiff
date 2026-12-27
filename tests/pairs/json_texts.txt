@@ -1,0 +1,61 @@
+Parameters read as JSON: texts with the keys that are read, or a text from outside.
+=== base m.py
+import json
+
+
+def a(text: str):
+    data = json.loads(text)
+    return data["name"].upper(), data.get("count", 0), 1
+
+
+def b(text):
+    data = json.loads(text)
+    if data["kind"] == "x":
+        return 1
+    return 0
+
+
+def c(text: str):
+    return len(json.loads(text.strip())), 1
+
+
+def d(row):
+    return json.loads(row.text)["value"], 1
+
+
+def e(text: str):
+    return a(text), 1
+
+=== head m.py
+import json
+
+
+def a(text: str):
+    data = json.loads(text)
+    return data["name"].upper(), data.get("count", 0), 2
+
+
+def b(text):
+    data = json.loads(text)
+    if data["kind"] == "x":
+        return 1
+    return 2
+
+
+def c(text: str):
+    return len(json.loads(text.strip())), 2
+
+
+def d(row):
+    return json.loads(row.text)["value"], 2
+
+
+def e(text: str):
+    return a(text), 2
+
+=== expect
+m.a: same_error output_changed
+m.b: same output_changed
+m.c: same_error output_changed
+m.d: output_changed
+m.e: same_error output_changed

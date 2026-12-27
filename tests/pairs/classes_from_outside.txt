@@ -1,0 +1,535 @@
+What class decorators write into a class; `__dict__`, `vars()`, `__mro__` and the names of outside objects, functions and classes.
+=== base m.py
+from typing import Any
+
+
+def limit():
+    return 1
+
+
+def rewrite(obj):
+    obj.__module__ = "pkg"
+    obj.__doc__ = "text"
+    return obj
+
+
+@rewrite
+class Url:
+    """Own."""
+
+    def __init__(self, a: int):
+        self.a = a
+
+    def twice(self):
+        return self.a * limit()
+
+
+def a(k: int):
+    return Url.__module__, Url.__doc__, Url(k).twice(), Url(k).__module__
+
+
+def b(app: Any):
+    d = app.__dict__
+    return d.get("x"), limit()
+
+
+def c(app):
+    return vars(app), limit()
+
+
+def d(app: Any):
+    return app.__class__.__name__, limit()
+
+
+def e(fn):
+    return fn.__name__, limit()
+
+
+def f(k):
+    return [c.__name__ for c in k.__mro__], limit()
+
+
+def g(k, m):
+    return k.__qualname__ + str(limit()), m.__module__
+=== base k.py
+def limit():
+    return 1
+
+
+def a(k: type):
+    return k.__dict__.get("class_name") or k.__qualname__, limit()
+
+
+def b(k: type):
+    return k.__dict__["x"], limit()
+
+
+def c(k: type):
+    return "x" in k.__dict__, limit()
+
+
+def d(k: type):
+    return k.__dict__.get("class_name", 3), limit()
+
+
+def e(k: type):
+    return {n: v for n, v in k.__dict__.items() if limit()}
+
+
+def f(o):
+    return [k for k in vars(o)], limit()
+
+
+def g(o):
+    o.__dict__["x"] = limit()
+    return o.x
+
+
+def h(o):
+    o.__dict__.update(x=limit())
+    return o.x
+
+
+def i(o):
+    vars(o)["x"] = 5
+    return o.__dict__["x"] + limit(), o.__dict__.get("x"), "x" in o.__dict__
+
+
+def j(o):
+    o.y = 5
+    return vars(o).get("y"), o.__dict__.get("y"), limit()
+
+
+def k(o):
+    d = vars(o)
+    d["x"] = limit()
+
+
+def l(o):
+    d = o.__dict__
+    d["x"] = limit()
+    return o.y
+
+
+def m(n: int):
+    return vars(n)["x"], limit()
+
+
+class Bag:
+    def __init__(self, a: int):
+        self.a = a
+
+    def __getstate__(self):
+        s = self.__dict__.copy()
+        s["b"] = limit()
+        vars(self)["c"] = 3
+        return s, vars(self)["a"], "a" in vars(self), self.c
+
+
+def n(o):
+    o.y = limit()
+    d = vars(o)
+    return d["y"], d["z"], o
+=== base p.py
+def limit():
+    return 1
+
+
+def a(o):
+    o.items["x"] = limit()
+
+
+def b(o):
+    o.opts["x"] = limit()
+    return o.y
+
+
+def c(k):
+    return "x" in k.opts, limit()
+
+
+def d(k: type):
+    return "x" in k.__dict__, limit()
+
+
+def e(o):
+    d = o.opts
+    d["x"] = limit()
+
+
+def f(o, d):
+    d["x"] = limit()
+    o.y = d
+=== base q.py
+import httpx
+
+
+def limit():
+    return 1
+
+
+def a(o: httpx.Request):
+    o.state = limit()
+
+
+def b(o: httpx.Request):
+    o.headers["x"] = limit()
+    return o.url
+
+
+def c(o: httpx.Request):
+    o.headers.set("x", limit())
+
+
+class S:
+    def __init__(self, r: httpx.Request):
+        self.r = r
+
+    def go(self):
+        self.r.state = limit()
+
+
+def d():
+    r = httpx.Request("GET")
+    r.state = limit()
+    return r
+
+
+def e():
+    httpx.config.state = limit()
+
+
+def f():
+    import os
+    os.environ["X"] = str(limit())
+
+
+def g():
+    import sys
+    sys.path.insert(0, limit())
+
+
+def h():
+    httpx.config["state"] = limit()
+
+
+def i(o):
+    o.run()
+    o.state = limit()
+
+
+def j(o):
+    o()
+    vars(o)["a"] = limit()
+
+
+def k(o: httpx.Request):
+    x = o
+    setattr(x, "a", limit())
+
+
+def l(o: httpx.Request):
+    return o
+
+
+def n(o: httpx.Request):
+    o.x.y.z = limit()
+    return 5
+
+
+def p():
+    httpx.config = limit()
+
+
+def q():
+    del httpx.config
+    return limit()
+=== head m.py
+from typing import Any
+
+
+def limit():
+    return 2
+
+
+def rewrite(obj):
+    obj.__module__ = "pkg"
+    obj.__doc__ = "text"
+    return obj
+
+
+@rewrite
+class Url:
+    """Own."""
+
+    def __init__(self, a: int):
+        self.a = a
+
+    def twice(self):
+        return self.a * limit()
+
+
+def a(k: int):
+    return Url.__module__, Url.__doc__, Url(k).twice(), Url(k).__module__
+
+
+def b(app: Any):
+    d = app.__dict__
+    return d.get("x"), limit()
+
+
+def c(app):
+    return vars(app), limit()
+
+
+def d(app: Any):
+    return app.__class__.__name__, limit()
+
+
+def e(fn):
+    return fn.__name__, limit()
+
+
+def f(k):
+    return [c.__name__ for c in k.__mro__], limit()
+
+
+def g(k, m):
+    return k.__qualname__ + str(limit()), m.__module__
+=== head k.py
+def limit():
+    return 2
+
+
+def a(k: type):
+    return k.__dict__.get("class_name") or k.__qualname__, limit()
+
+
+def b(k: type):
+    return k.__dict__["x"], limit()
+
+
+def c(k: type):
+    return "x" in k.__dict__, limit()
+
+
+def d(k: type):
+    return k.__dict__.get("class_name", 3), limit()
+
+
+def e(k: type):
+    return {n: v for n, v in k.__dict__.items() if limit()}
+
+
+def f(o):
+    return [k for k in vars(o)], limit()
+
+
+def g(o):
+    o.__dict__["x"] = limit()
+    return o.x
+
+
+def h(o):
+    o.__dict__.update(x=limit())
+    return o.x
+
+
+def i(o):
+    vars(o)["x"] = 5
+    return o.__dict__["x"] + limit(), o.__dict__.get("x"), "x" in o.__dict__
+
+
+def j(o):
+    o.y = 5
+    return vars(o).get("y"), o.__dict__.get("y"), limit()
+
+
+def k(o):
+    d = vars(o)
+    d["x"] = limit()
+
+
+def l(o):
+    d = o.__dict__
+    d["x"] = limit()
+    return o.y
+
+
+def m(n: int):
+    return vars(n)["x"], limit()
+
+
+class Bag:
+    def __init__(self, a: int):
+        self.a = a
+
+    def __getstate__(self):
+        s = self.__dict__.copy()
+        s["b"] = limit()
+        vars(self)["c"] = 3
+        return s, vars(self)["a"], "a" in vars(self), self.c
+
+
+def n(o):
+    o.y = limit()
+    d = vars(o)
+    return d["y"], d["z"], o
+=== head p.py
+def limit():
+    return 2
+
+
+def a(o):
+    o.items["x"] = limit()
+
+
+def b(o):
+    o.opts["x"] = limit()
+    return o.y
+
+
+def c(k):
+    return "x" in k.opts, limit()
+
+
+def d(k: type):
+    return "x" in k.__dict__, limit()
+
+
+def e(o):
+    d = o.opts
+    d["x"] = limit()
+
+
+def f(o, d):
+    d["x"] = limit()
+    o.y = d
+=== head q.py
+import httpx
+
+
+def limit():
+    return 2
+
+
+def a(o: httpx.Request):
+    o.state = limit()
+
+
+def b(o: httpx.Request):
+    o.headers["x"] = limit()
+    return o.url
+
+
+def c(o: httpx.Request):
+    o.headers.set("x", limit())
+
+
+class S:
+    def __init__(self, r: httpx.Request):
+        self.r = r
+
+    def go(self):
+        self.r.state = limit()
+
+
+def d():
+    r = httpx.Request("GET")
+    r.state = limit()
+    return r
+
+
+def e():
+    httpx.config.state = limit()
+
+
+def f():
+    import os
+    os.environ["X"] = str(limit())
+
+
+def g():
+    import sys
+    sys.path.insert(0, limit())
+
+
+def h():
+    httpx.config["state"] = limit()
+
+
+def i(o):
+    o.run()
+    o.state = limit()
+
+
+def j(o):
+    o()
+    vars(o)["a"] = limit()
+
+
+def k(o: httpx.Request):
+    x = o
+    setattr(x, "a", limit())
+
+
+def l(o: httpx.Request):
+    return o
+
+
+def n(o: httpx.Request):
+    o.x.y.z = limit()
+    return 5
+
+
+def p():
+    httpx.config = limit()
+
+
+def q():
+    del httpx.config
+    return limit()
+=== expect
+m.Url.twice: same output_changed
+m.a: same output_changed
+m.b: output_changed
+m.c: output_changed
+m.d: output_changed
+m.e: output_changed
+m.f: output_changed
+m.g: output_changed
+k.a: output_changed
+k.b: output_changed
+k.c: output_changed
+k.d: output_changed
+k.e: same
+k.f: output_changed
+k.g: output_changed
+k.h: output_changed
+k.i: output_changed
+k.j: output_changed
+k.k: output_changed
+k.l: output_changed
+k.m: same_error
+k.n: outside_changed
+p.a: output_changed
+p.b: output_changed
+p.c: output_changed
+p.d: output_changed
+p.e: same_error
+p.f: output_changed
+q.a: output_changed
+q.b: output_changed
+q.c: outside_changed
+q.S.go: output_changed
+q.d: outside_changed
+q.e: output_changed
+q.f: output_changed
+q.g: outside_changed
+q.h: output_changed
+q.i: output_changed
+q.j: output_changed
+q.k: output_changed
+q.n: output_changed
+q.p: output_changed
+q.q: output_changed

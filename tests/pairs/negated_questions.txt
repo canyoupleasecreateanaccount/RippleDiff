@@ -1,0 +1,99 @@
+`is not` and `not in` are the opposite answer to the question `is` and `in` ask about a value from outside.
+=== base m.py
+import requests
+from pathlib import Path
+
+
+def swapped(line):
+    row = requests.get(line).row
+    if row is None:
+        return "none"
+    return "some"
+
+
+def swapped_in(line):
+    row = requests.get(line).row
+    return 1 if "k" in row else 2
+
+
+def swapped_both(line):
+    a = requests.get(line).row
+    b = requests.get("b").row
+    return a is b
+
+
+def other_way_round(line):
+    row = requests.get(line).row
+    if row is None:
+        return "none"
+    return "some"
+
+
+def other_way_round_in(line):
+    row = requests.get(line).row
+    return 1 if "k" in row else 2
+
+
+def path(line):
+    found = Path(line)
+    return 1 if found else 2
+
+
+def used(line):
+    row = requests.get(line).row
+    if row is not None:
+        return row.name + "a"
+    return ""
+=== head m.py
+import requests
+from pathlib import Path
+
+
+def swapped(line):
+    row = requests.get(line).row
+    if row is not None:
+        return "none"
+    return "some"
+
+
+def swapped_in(line):
+    row = requests.get(line).row
+    return 1 if "k" not in row else 2
+
+
+def swapped_both(line):
+    a = requests.get(line).row
+    b = requests.get("b").row
+    return a is not b
+
+
+def other_way_round(line):
+    row = requests.get(line).row
+    if row is not None:
+        return "some"
+    return "none"
+
+
+def other_way_round_in(line):
+    row = requests.get(line).row
+    return 2 if "k" not in row else 1
+
+
+def path(line):
+    found = Path(line)
+    return 1 if found is not None else 2
+
+
+def used(line):
+    row = requests.get(line).row
+    if row is not None:
+        return row.name + "b"
+    return ""
+=== expect
+m.swapped: output_changed branch_changed
+m.swapped_in: output_changed
+m.swapped_both: output_changed
+m.other_way_round: branch_changed
+m.other_way_round_in: same
+m.path: same
+m.used: same output_changed

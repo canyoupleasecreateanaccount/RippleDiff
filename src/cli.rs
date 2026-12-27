@@ -5,10 +5,12 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::fast::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::value;
-use crate::languages::python::{self, Side, flow};
+use crate::languages::python::level::{self, Levels};
+use crate::languages::python::{self, ANALYSIS_STACK_BYTES, Side, flow};
 use crate::model::{self};
 use crate::model::{
     AnalysisReport, Analyzer, ChangeStatus, Comparison, ComparisonMode, Completeness, Diagnostic,
@@ -136,7 +138,8 @@ pub struct AnalyzeArgs {
     #[arg(long, default_value_t = DEFAULT_EXPLORED_FUNCTIONS)]
     pub explore_functions: usize,
     /// Most seconds spent exploring with --explore; functions left when
-    /// the time is up are listed as skipped (0: no time limit).
+    /// the time is up are listed as skipped (0: no time limit, and the
+    /// same results on every run).
     #[arg(long, default_value_t = DEFAULT_EXPLORE_SECONDS)]
     pub explore_seconds: u64,
     /// Threads Explore runs on (default: the cores, at most 4). Functions
@@ -180,12 +183,50 @@ const LARGE_PYTHON_BYTES: u64 = 20_000_000;
 
 /// Largest snapshot (bytes of Python) whose two commits are analyzed at
 /// the same time: each call graph analysis of a larger one may take
-/// gigabytes.
-const PARALLEL_STATIC_BYTES: u64 = 5_000_000;
+/// gigabytes. Up to this size the value flow, which both commits have at
+/// once anyway, takes more.
+const PARALLEL_STATIC_BYTES: u64 = 40_000_000;
 const LARGE_PYCG_CAP: u32 = 100;
 
 /// Most seconds spent exploring with --explore.
 const DEFAULT_EXPLORE_SECONDS: u64 = 60;
+
+/// How a function Explore may run is tied to the change.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Tie {
+    Changed,
+    /// It calls a changed function, or reads a value the change sets at
+    /// import, over as many steps.
+    Uses(u32),
+    /// It holds what a call of a changed function gave at import.
+    HoldsResult(u32),
+    /// A changed value gets to it only through an object or a container
+    /// that holds it.
+    ThroughObjects(u32),
+    /// A changed function calls it.
+    Called,
+}
+
+impl Tie {
+    /// How far from the change it is: Explore runs the nearest functions
+    /// first. On 57 pilot commits 10% of the changed functions it ran gave
+    /// another result, 8%, 4% and 2% of those one, two and three steps
+    /// away, a fifth of those one or two steps away through an object, one
+    /// in 250 of those farther away and none of what changed functions call.
+    fn rank(self) -> (u32, Tie) {
+        let far = match self {
+            Tie::Changed => 0,
+            Tie::Uses(steps) => steps.max(1),
+            Tie::HoldsResult(steps) | Tie::ThroughObjects(steps) => steps.saturating_add(2),
+            Tie::Called => NEAR + 3,
+        };
+        (far, self)
+    }
+}
+
+/// Explore runs the functions at most this far from the change before all
+/// others, whoever calls whom.
+const NEAR: u32 = 3;
 
 /// Most functions explored with --explore.
 const DEFAULT_EXPLORED_FUNCTIONS: usize = 100;
@@ -226,17 +267,6 @@ fn prune(graph: &mut model::SnapshotGraph, symbols: &BTreeSet<String>) {
         .retain(|e| keep.contains(&e.from) && keep.contains(&e.to));
     graph.unresolved_calls.retain(|u| keep.contains(&u.caller));
 }
-
-/// Stack of the thread the analysis runs on.
-///
-/// The parser, the syntax-tree passes and the evaluator recurse; the main
-/// thread's stack (8 MB on Linux and macOS, 1 MB on Windows) is small for
-/// them. `languages::python::nesting` bounds how deep source text can nest;
-/// the evaluator then needs about 4 KB per nesting level for each active
-/// simulated call: 155 MB measured for 199 levels in a function that
-/// recurses 200 deep, the most a scenario can ask for. The stack is address
-/// space only: memory is committed as it is used.
-const ANALYSIS_STACK_BYTES: usize = 512 << 20;
 
 /// Run the CLI and return the process exit code.
 pub fn run(cli: Cli) -> i32 {
@@ -292,6 +322,8 @@ struct Loaded {
     /// With a patch: the files it changes, of every kind (read from Git
     /// otherwise).
     patched: Option<git::ChangedFiles>,
+    /// Packages named as the code imports them.
+    layout: python::layout::Layout,
 }
 
 /// Bytes of the files a snapshot exported.
@@ -315,7 +347,7 @@ fn load(
     cap: PycgCap,
     cache_dir: Option<&std::path::Path>,
 ) -> Result<Loaded> {
-    load_from(
+    let mut l = load_from(
         repo,
         base,
         head,
@@ -324,7 +356,140 @@ fn load(
         source_root,
         cap,
         cache_dir,
-    )
+    )?;
+    at_once(|| l.before.link(), || l.after.link())?;
+    Ok(l)
+}
+
+/// What the values of a changed function reach in one version.
+#[derive(Default)]
+struct Reach {
+    nodes: Vec<ValueNode>,
+    functions: BTreeSet<String>,
+    /// Those of `functions` where the value was found in code (see
+    /// `value::Reached::via_value`).
+    proven: BTreeSet<String>,
+    truncated: bool,
+}
+
+impl Reach {
+    /// Of each function by its `seeds`; nothing for one the version has not.
+    fn of<'s>(
+        flow: &value::FlowGraph,
+        seeds: impl Iterator<Item = Option<&'s [String]>>,
+        max_nodes: usize,
+    ) -> Vec<Reach> {
+        let mut walker = value::Walker::new(flow);
+        let mut reach = |seeds: &[String]| {
+            let t = walker.walk(seeds, max_nodes, &mut |_| None);
+            let (mut functions, mut proven) = (BTreeSet::new(), BTreeSet::new());
+            let found = t.reached.into_iter().filter_map(|(id, r)| {
+                let n = flow.nodes.get(&id)?;
+                functions.insert(n.function.as_str());
+                if r.via_value {
+                    proven.insert(n.function.as_str());
+                }
+                Some(ValueNode {
+                    id,
+                    kind: n.kind,
+                    function: n.function.clone(),
+                    label: n.label.clone(),
+                    distance: r.distance,
+                    resolution: r.resolution,
+                    boundary: r.boundary,
+                })
+            });
+            let mut nodes: Vec<ValueNode> = found.collect();
+            nodes.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.id.cmp(&b.id)));
+            let names = |all: BTreeSet<&str>| all.into_iter().map(str::to_owned).collect();
+            Reach {
+                nodes,
+                functions: names(functions),
+                proven: names(proven),
+                truncated: t.truncated,
+            }
+        };
+        seeds
+            .map(|s| s.map(&mut reach).unwrap_or_default())
+            .collect()
+    }
+}
+
+/// Values made at import from calls that read other such values.
+const MAX_IMPORT_STEPS: u32 = 4;
+
+/// The functions the changed symbol `c` reaches through values made at
+/// import: those that read one, with their callers.
+fn reached_at_import(
+    levels: &Levels,
+    c: &model::ChangedSymbol,
+    impact: &model::Impact,
+    snaps: [&python::PythonSnapshot; 2],
+    max_nodes: usize,
+) -> level::Reached {
+    if c.same_code || simulation::explore::is_test_or_example(&c.symbol) {
+        return level::Reached::default();
+    }
+    let mut found = levels.reached(c, impact);
+    let callers = |of: &BTreeMap<String, u32>| {
+        let mut callers: BTreeMap<String, u32> = BTreeMap::new();
+        for snap in snaps {
+            let ids: Vec<&str> = of
+                .keys()
+                .filter_map(|f| Some(snap.callables.get(f)?.id.as_str()))
+                .collect();
+            for (f, distance) in analysis::callers_of(&snap.graph, &ids, max_nodes) {
+                if !simulation::explore::is_test_or_example(&f) {
+                    let at = callers.entry(f).or_insert(distance + 1);
+                    *at = (distance + 1).min(*at);
+                }
+            }
+        }
+        callers
+    };
+    for (f, steps) in callers(&found.readers) {
+        found.readers.entry(f).or_insert(steps);
+    }
+    // The import may run any of these for another value
+    // (`manager = build()`, where `build` reads the constant).
+    let mut new = found.readers.clone();
+    let mut made = found.of_calls.clone();
+    for round in 1..=MAX_IMPORT_STEPS {
+        made.extend(levels.made_by_calls(new.keys().map(String::as_str)));
+        made.retain(|f, _| !new.contains_key(f));
+        for (f, steps) in callers(&made) {
+            made.entry(f).or_insert(steps);
+        }
+        new = std::mem::take(&mut made);
+        if round > 1 {
+            new.retain(|f, _| !found.of_calls.contains_key(f));
+        }
+        new.retain(|f, _| !found.readers.contains_key(f));
+        if new.is_empty() {
+            break;
+        }
+        for (f, steps) in &new {
+            found.of_calls.entry(f.clone()).or_insert(steps + round);
+        }
+    }
+    found
+}
+
+/// Both at the same time, `before` on a thread of its own.
+fn at_once<B: Send, A>(
+    before: impl FnOnce() -> B + Send,
+    after: impl FnOnce() -> A,
+) -> Result<(B, A)> {
+    std::thread::scope(|scope| {
+        let before = std::thread::Builder::new()
+            .stack_size(ANALYSIS_STACK_BYTES)
+            .spawn_scoped(scope, before)?;
+        let after = after();
+        let before = before
+            .join()
+            .unwrap_or_else(|p| std::panic::resume_unwind(p));
+        Ok((before, after))
+    })
 }
 
 /// `head` is a commit, or with `patch` the patch applied to `base`.
@@ -397,11 +562,20 @@ fn load_from(
         ),
         PycgCap::Auto => (PYCG_CAP, None),
     };
-    let analyze = |snap: &git::Snapshot, side: Side| {
-        python::analyze(
+    let layout = python::layout::Layout::of(
+        (before_snap.dir.path(), &before_snap.files),
+        (after_snap.dir.path(), &after_snap.files),
+        source_root,
+    );
+    let stage = |snap: &git::Snapshot, side: Side| {
+        python::stage(
             snap.dir.path(),
             &snap.files,
             source_root,
+            match side {
+                Side::Before => &layout.before,
+                Side::After => &layout.after,
+            },
             side,
             objects,
             cache_dir,
@@ -410,21 +584,15 @@ fn load_from(
     // The two commits are analyzed at once, unless they are large enough
     // for the memory of two call graph analyses to matter.
     let (before, after) = if largest <= PARALLEL_STATIC_BYTES {
-        std::thread::scope(|scope| {
-            let before = std::thread::Builder::new()
-                .stack_size(ANALYSIS_STACK_BYTES)
-                .spawn_scoped(scope, || analyze(&before_snap, Side::Before))?;
-            let after = analyze(&after_snap, Side::After);
-            let before = before
-                .join()
-                .unwrap_or_else(|p| std::panic::resume_unwind(p));
-            Ok::<_, anyhow::Error>((before?, after?))
-        })?
+        let (before, after) = at_once(
+            || stage(&before_snap, Side::Before),
+            || stage(&after_snap, Side::After),
+        )?;
+        (before?.finish(), after?.finish())
     } else {
-        (
-            analyze(&before_snap, Side::Before)?,
-            analyze(&after_snap, Side::After)?,
-        )
+        let before = stage(&before_snap, Side::Before)?;
+        let after = stage(&after_snap, Side::After)?;
+        (before.finish(), after.finish())
     };
     Ok(Loaded {
         mode,
@@ -437,6 +605,7 @@ fn load_from(
         after,
         cap_note,
         patched,
+        layout,
     })
 }
 
@@ -459,7 +628,7 @@ fn scenario_template(args: &TemplateArgs) -> Result<i32> {
         PycgCap::Auto,
         None,
     )?;
-    let spec = simulation::template(&args.entry, &l.before, &l.after)?;
+    let spec = simulation::template(&l.layout.symbol(&args.entry), &l.before, &l.after)?;
     let text = serde_json::to_string_pretty(&spec)? + "\n";
     match &args.out {
         Some(path) => {
@@ -497,7 +666,7 @@ fn short(sha: &str) -> &str {
 }
 
 pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
-    let specs = args
+    let mut specs = args
         .scenarios
         .iter()
         .map(|p| simulation::load(p))
@@ -509,10 +678,11 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         head_sha,
         before_snap,
         after_snap,
-        before,
-        after,
+        mut before,
+        mut after,
         cap_note,
         patched,
+        layout,
     } = load_from(
         &args.repo,
         &args.base,
@@ -523,11 +693,6 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         args.pycg_cap,
         args.cache_dir.as_deref(),
     )?;
-
-    let mut scenario_runs = Vec::new();
-    for spec in &specs {
-        scenario_runs.push(simulation::run(spec, &before, &after)?);
-    }
 
     let mut diagnostics: Vec<Diagnostic> = before
         .diagnostics
@@ -540,6 +705,24 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             code: "RD304",
             severity: Severity::Info,
             message: note,
+            snapshot: None,
+            path: None,
+        });
+    }
+    for m in &layout.missed {
+        diagnostics.push(Diagnostic {
+            code: "RD106",
+            severity: Severity::Warning,
+            message: m.message(),
+            snapshot: None,
+            path: None,
+        });
+    }
+    if let Some(message) = layout.message() {
+        diagnostics.push(Diagnostic {
+            code: "RD107",
+            severity: Severity::Info,
+            message,
             snapshot: None,
             path: None,
         });
@@ -566,13 +749,43 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
 
     let (matches, mut changed) = diff::compare(&before, &after);
     if let Some(symbol) = &args.symbol {
-        if !changed.iter().any(|c| &c.symbol == symbol) {
+        let symbol = &*layout.symbol(symbol);
+        if !changed.iter().any(|c| c.symbol == symbol) {
             return Err(git::InputError(format!(
                 "--symbol {symbol} is not a changed symbol in this comparison"
             ))
             .into());
         }
-        changed.retain(|c| &c.symbol == symbol);
+        changed.retain(|c| c.symbol == symbol);
+    }
+    simulation::mark_same_code(&mut changed, &before, &after);
+    let changed = changed;
+    let ids = |side: fn(&crate::model::ChangedSymbol) -> &Option<String>| -> Vec<String> {
+        changed.iter().filter_map(|c| side(c).clone()).collect()
+    };
+    let (of_before, of_after) = (ids(|c| &c.before_id), ids(|c| &c.after_id));
+    let find_callers = |snap: &mut python::PythonSnapshot, of: &[String]| {
+        let open = completeness::OpenCalls::default();
+        let fits = &completeness::fits;
+        snap.find_callers(of, fits, &|s, caller, u, to| open.counts(s, caller, u, to));
+    };
+    at_once(
+        || find_callers(&mut before, &of_before),
+        || find_callers(&mut after, &of_after),
+    )?;
+    for (counts, snap) in [(&mut before_counts, &before), (&mut after_counts, &after)] {
+        counts.call_edges = snap.counts.call_edges;
+        counts.unresolved_calls = snap.counts.unresolved_calls;
+        counts.flow_functions = snap.counts.flow_functions;
+        counts.flow_incomplete_functions = snap.counts.flow_incomplete_functions;
+    }
+    for spec in &mut specs {
+        spec.entry = layout.symbol(&spec.entry);
+    }
+    // They need the value flow for the nodes a run did not reach.
+    let mut scenario_runs = Vec::new();
+    for spec in &specs {
+        scenario_runs.push(simulation::run(spec, &before, &after)?);
     }
     let mut impacts = Vec::new();
     for c in &changed {
@@ -590,46 +803,65 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut reached_nodes: BTreeSet<String> = BTreeSet::new();
     let mut scope_after: BTreeSet<String> = BTreeSet::new();
     let mut flow_truncated = false;
-    for (c, impact) in changed.iter().zip(impacts.iter_mut()) {
-        // Seeds (SDD §7.3 step 1): the returns of the changed function plus every
-        // node of it that changed, so a changed value passed on to a callee is
-        // followed too, not only what the function returns.
-        let aligned = if c.before_id.is_some() && c.after_id.is_some() {
-            diff::align_flow(&c.symbol, &before.flow, &after.flow)
-        } else {
-            Vec::new()
-        };
-        let changed_nodes = |side: Side| -> Vec<String> {
-            aligned
-                .iter()
-                .filter(|m| m.status != ChangeStatus::Unchanged)
-                .filter_map(|m| match side {
-                    Side::Before => m.before_id.clone(),
-                    Side::After => m.after_id.clone(),
+    // Seeds (SDD §7.3 step 1): the returns of the changed function plus every
+    // node of it that changed, so a changed value passed on to a callee is
+    // followed too, not only what the function returns.
+    let seeds: Vec<[Option<Vec<String>>; 2]> = changed
+        .iter()
+        .map(|c| {
+            let aligned = if c.before_id.is_some() && c.after_id.is_some() {
+                diff::align_flow(&c.symbol, &before.flow, &after.flow)
+            } else {
+                Vec::new()
+            };
+            let of = |snap: &python::PythonSnapshot, present: bool, side: Side| {
+                present.then(|| {
+                    // A new docstring changes no value.
+                    if c.same_code {
+                        return Vec::new();
+                    }
+                    let mut seeds = snap.flow.returns_of(&c.symbol);
+                    seeds.extend(
+                        aligned
+                            .iter()
+                            .filter(|m| m.status != ChangeStatus::Unchanged)
+                            .filter_map(|m| match side {
+                                Side::Before => m.before_id.clone(),
+                                Side::After => m.after_id.clone(),
+                            }),
+                    );
+                    seeds.sort();
+                    seeds.dedup();
+                    seeds
                 })
-                .collect()
-        };
-        let run = |snap: &python::PythonSnapshot, present: bool, side: Side| {
-            present.then(|| {
-                let mut seeds = snap.flow.returns_of(&c.symbol);
-                seeds.extend(changed_nodes(side));
-                seeds.sort();
-                seeds.dedup();
-                value::traverse(&snap.flow, &seeds, args.max_nodes)
-            })
-        };
-        let tb = run(&before, c.before_id.is_some(), Side::Before);
-        let ta = run(&after, c.after_id.is_some(), Side::After);
-        flow_truncated |=
-            tb.as_ref().is_some_and(|t| t.truncated) || ta.as_ref().is_some_and(|t| t.truncated);
-        let proven_b = tb
-            .as_ref()
-            .map(|t| value::proven_functions(&before.flow, t))
-            .unwrap_or_default();
-        let proven_a = ta
-            .as_ref()
-            .map(|t| value::proven_functions(&after.flow, t))
-            .unwrap_or_default();
+            };
+            [
+                of(&before, c.before_id.is_some(), Side::Before),
+                of(&after, c.after_id.is_some(), Side::After),
+            ]
+        })
+        .collect();
+    let [all_before, all_after] = [0, 1].map(|i| -> Vec<String> {
+        seeds
+            .iter()
+            .flat_map(|s| s[i].iter().flatten())
+            .cloned()
+            .collect()
+    });
+    at_once(
+        || before.follow_values(&all_before, args.max_nodes, &completeness::fits),
+        || after.follow_values(&all_after, args.max_nodes, &completeness::fits),
+    )?;
+    let of = |side: usize| seeds.iter().map(move |s| s[side].as_deref());
+    let (reach_before, reach_after) = at_once(
+        || Reach::of(&before.flow, of(0), args.max_nodes),
+        || Reach::of(&after.flow, of(1), args.max_nodes),
+    )?;
+    let reach = reach_before.into_iter().zip(reach_after);
+    for ((c, impact), (tb, ta)) in changed.iter().zip(impacts.iter_mut()).zip(reach) {
+        let truncated = tb.truncated || ta.truncated;
+        flow_truncated |= truncated;
+        let (proven_b, proven_a) = (tb.proven, ta.proven);
         for caller in &mut impact.callers {
             let flow = if caller.snapshots.contains(&"after") {
                 &after.flow
@@ -660,7 +892,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             (&before, c.before_id.clone(), &proven_b)
         };
         if let Some(own) = own {
-            let symbol_of: std::collections::HashMap<&str, (&str, model::NodeKind)> = snap
+            let symbol_of: crate::fast::HashMap<&str, (&str, model::NodeKind)> = snap
                 .graph
                 .nodes
                 .iter()
@@ -703,47 +935,20 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         if c.after_id.is_some() {
             scope_after.insert(c.symbol.clone());
         }
-        let nodes = |snap: &python::PythonSnapshot,
-                     t: &Option<value::Traversal>,
-                     scope: &mut BTreeSet<String>|
-         -> Vec<ValueNode> {
-            let Some(t) = t else { return Vec::new() };
-            let mut v: Vec<ValueNode> = t
-                .reached
-                .iter()
-                .filter_map(|(id, r)| {
-                    let n = snap.flow.nodes.get(id)?;
-                    scope.insert(n.function.clone());
-                    Some(ValueNode {
-                        id: id.clone(),
-                        kind: n.kind,
-                        function: n.function.clone(),
-                        label: n.label.clone(),
-                        distance: r.distance,
-                        resolution: r.resolution,
-                        boundary: r.boundary,
-                    })
-                })
-                .collect();
-            v.sort_by(|a, b| a.distance.cmp(&b.distance).then(a.id.cmp(&b.id)));
-            v
-        };
-        let before_nodes = nodes(&before, &tb, &mut scope_before);
-        let after_nodes = nodes(&after, &ta, &mut scope_after);
-        reached_before.extend(before_nodes.iter().map(|n| n.function.clone()));
-        reached_after.extend(after_nodes.iter().map(|n| n.function.clone()));
-        reached_nodes.extend(
-            before_nodes
-                .iter()
-                .chain(&after_nodes)
-                .map(|n| n.id.clone()),
-        );
+        scope_before.extend(tb.functions.iter().cloned());
+        scope_after.extend(ta.functions.iter().cloned());
+        reached_before.extend(tb.functions);
+        reached_after.extend(ta.functions);
+        for n in tb.nodes.iter().chain(&ta.nodes) {
+            if !reached_nodes.contains(&n.id) {
+                reached_nodes.insert(n.id.clone());
+            }
+        }
         value_impacts.push(ValueImpact {
             changed_symbol: c.symbol.clone(),
-            before: before_nodes,
-            after: after_nodes,
-            truncated: tb.as_ref().is_some_and(|t| t.truncated)
-                || ta.as_ref().is_some_and(|t| t.truncated),
+            before: tb.nodes,
+            after: ta.nodes,
+            truncated,
         });
     }
     let mut node_matches = Vec::new();
@@ -754,6 +959,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     }
     let call_changes = diff::call_changes(&before.graph, &after.graph);
     let changed_symbols: BTreeSet<String> = changed.iter().map(|c| c.symbol.clone()).collect();
+    // Without those that run the same code: nothing goes out from them.
+    let (live, live_impacts): (Vec<model::ChangedSymbol>, Vec<model::Impact>) = changed
+        .iter()
+        .zip(&impacts)
+        .filter(|(c, _)| !c.same_code)
+        .map(|(c, i)| (c.clone(), i.clone()))
+        .unzip();
+    let live_symbols: BTreeSet<&str> = live.iter().map(|c| c.symbol.as_str()).collect();
     // Value flow that is not fully modeled matters where the changed values
     // go: a construct the flow does not model (a loop without a fixpoint, an
     // unsupported statement or target) in a changed function or one the
@@ -781,7 +994,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 });
                 if gap
                     && !simulation::explore::is_test_or_example(function)
-                    && (changed_symbols.contains(function) || reached.contains(function))
+                    && (live_symbols.contains(function.as_str()) || reached.contains(function))
                 {
                     flow_affecting.insert(function);
                 } else {
@@ -806,34 +1019,45 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let mut written_in: BTreeSet<&str> = BTreeSet::new();
     let mut written = 0usize;
     let mut written_out_of_scope = 0usize;
+    // Why the flow does not follow them, with the number of places.
+    let mut gaps: BTreeMap<value::WriteGap, usize> = BTreeMap::new();
+    // Followed by an attribute's name, and through references to the object.
     let mut by_name = 0usize;
+    let mut by_reference = 0usize;
+    let mut raised = 0usize;
     // A place both versions have counts once.
     let after_of: BTreeMap<&str, &str> = node_matches
         .iter()
         .filter_map(|m| Some((m.before_id.as_deref()?, m.after_id.as_deref()?)))
         .collect();
     let mut counted: BTreeSet<&str> = BTreeSet::new();
-    let mut counted_by_name: BTreeSet<&str> = BTreeSet::new();
+    let mut counted_followed: BTreeSet<&str> = BTreeSet::new();
     for (snap, side) in [(&after, Side::After), (&before, Side::Before)] {
         let prefix = format!("{}:", side.prefix());
-        for id in reached_nodes
-            .iter()
-            .filter(|id| id.starts_with(&prefix) && snap.flow.by_name.contains(*id))
-        {
-            if after_of
-                .get(id.as_str())
-                .is_some_and(|a| counted_by_name.contains(a))
+        for (followed, count) in [
+            (&snap.flow.by_name, &mut by_name),
+            (&snap.flow.by_reference, &mut by_reference),
+            (&snap.flow.raised, &mut raised),
+        ] {
+            for id in reached_nodes
+                .iter()
+                .filter(|id| id.starts_with(&prefix) && followed.contains(*id))
             {
-                continue;
-            }
-            counted_by_name.insert(id.as_str());
-            if snap
-                .flow
-                .nodes
-                .get(id)
-                .is_none_or(|n| !simulation::explore::is_test_or_example(&n.function))
-            {
-                by_name += 1;
+                if after_of
+                    .get(id.as_str())
+                    .is_some_and(|a| counted_followed.contains(a))
+                {
+                    continue;
+                }
+                counted_followed.insert(id.as_str());
+                if snap
+                    .flow
+                    .nodes
+                    .get(id)
+                    .is_none_or(|n| !simulation::explore::is_test_or_example(&n.function))
+                {
+                    *count += 1;
+                }
             }
         }
         for id in reached_nodes
@@ -854,14 +1078,40 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 Some(n) => {
                     written += 1;
                     written_in.insert(n.function.as_str());
+                    let kind = snap.flow.escape_kinds.get(id).copied();
+                    *gaps
+                        .entry(kind.unwrap_or(value::WriteGap::OtherObject))
+                        .or_default() += 1;
                 }
                 None => written += 1,
             }
         }
     }
+    // How many of the functions the change concerns the flow follows fully.
+    let flow_followed = {
+        let is_function =
+            |f: &str| before.flow.functions.contains(f) || after.flow.functions.contains(f);
+        let reach: BTreeSet<&str> = reached_before
+            .iter()
+            .chain(&reached_after)
+            .map(String::as_str)
+            .chain(live_symbols.iter().copied())
+            .chain(written_in.iter().copied())
+            .chain(flow_affecting.iter().copied())
+            .filter(|f| is_function(f) && !simulation::explore::is_test_or_example(f))
+            .collect();
+        let stopped = reach
+            .iter()
+            .filter(|f| written_in.contains(*f) || flow_affecting.contains(*f))
+            .count();
+        model::FlowFollowed {
+            functions: reach.len() as u64,
+            followed: (reach.len() - stopped) as u64,
+        }
+    };
     let coverage = completeness::Coverage::new(
-        &changed,
-        &impacts,
+        &live,
+        &live_impacts,
         (&before, &before_snap),
         (&after, &after_snap),
         &diagnostics,
@@ -869,18 +1119,61 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
 
     let mut reasons = coverage.reasons.clone();
     let mut notes = coverage.notes.clone();
+    // Imports of the modules that hold them may be calls nothing shows.
+    for m in &layout.missed {
+        let callers = live_impacts.iter().flat_map(|i| &i.callers);
+        let mut concerned = live
+            .iter()
+            .map(|c| &c.symbol)
+            .chain(callers.map(|c| &c.symbol));
+        match concerned.any(|symbol| m.concerns(symbol)) {
+            true => reasons.push(m.message()),
+            false => notes.push(m.message()),
+        }
+    }
     if written > 0 {
         let names: Vec<&str> = written_in.iter().take(5).copied().collect();
+        // Most places first.
+        let mut kinds: Vec<(value::WriteGap, usize)> = gaps.into_iter().collect();
+        kinds.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let kinds: Vec<String> = kinds
+            .iter()
+            .map(|(k, n)| format!("{n} {}", k.describe()))
+            .collect();
         reasons.push(format!(
-            "changed values are written to an attribute, an item or a global name at {written} place(s) in {} function(s) ({}{}), and the flow does not follow them from there",
+            "changed values are written to an attribute, an item or a global name at {written} place(s) in {} function(s) ({}{}), and the flow does not follow them from there: {}",
             written_in.len(),
             names.join(", "),
-            if written_in.len() > 5 { ", ..." } else { "" }
+            if written_in.len() > 5 { ", ..." } else { "" },
+            kinds.join(", ")
         ));
     }
     if by_name > 0 {
         notes.push(format!(
             "changed values are written to an attribute at {by_name} place(s) of an object whose class is not known or may be read by code outside the analyzed code (a base class from elsewhere, a dataclass); they are followed to every read of an attribute of that name in the analyzed code"
+        ));
+    }
+    if by_reference > 0 {
+        notes.push(format!(
+            "changed values are written into objects at {by_reference} place(s) where other code may hold the same object; they are followed to the reads of the object through every reference the analyzed code has to it, and what code outside the analyzed code does with the object is not known"
+        ));
+    }
+    if raised > 0 {
+        notes.push(format!(
+            "changed values are part of the exceptions raised at {raised} place(s); the code that catches them is not followed"
+        ));
+    }
+    let calls_missing: BTreeSet<String> = [&before, &after]
+        .iter()
+        .flat_map(|s| &s.flow.calls_missing)
+        .filter(|f| !simulation::explore::is_test_or_example(f))
+        .cloned()
+        .collect();
+    if by_reference > 0 && !calls_missing.is_empty() {
+        notes.push(format!(
+            "the analyzed code hands {} function(s) or class(es) around as values ({}) and not every call of them could be found; reads of the written objects such a call leads to may be missing",
+            calls_missing.len(),
+            completeness::listed(&calls_missing)
         ));
     }
     if written_out_of_scope > 0 {
@@ -932,19 +1225,31 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     diagnostics.sort();
     diagnostics.dedup();
 
-    let change_sets =
-        analysis::change_sets::group(&changed, &impacts, &value_impacts, &scenario_runs);
+    let levels = Levels::new(&before, &after);
+    let at_import: Vec<level::Reached> = changed
+        .iter()
+        .zip(&impacts)
+        .map(|(c, i)| reached_at_import(&levels, c, i, [&before, &after], args.max_nodes))
+        .collect();
+    let change_sets = analysis::change_sets::group(
+        &changed,
+        &impacts,
+        &value_impacts,
+        &at_import,
+        &scenario_runs,
+    );
     let mut explorations = Vec::new();
     let mut explore_samples = simulation::explore::samples::Samples::new();
     if args.explore {
         // Stub values from saved scenarios are kept fixed.
         let fixed = fixed_stubs(&specs);
-        // Give the budget first to changed functions, then to their nearest
-        // callers. Callees that receive changed values use any remaining slots.
+        // Give the budget first to changed functions, then to the functions
+        // nearest to them. Callees that receive changed values use any
+        // remaining slots.
         let mut relevant = BTreeMap::new();
-        let mut include = |symbol: &str, priority: (u8, u32)| {
-            let current = relevant.entry(symbol.to_owned()).or_insert(priority);
-            *current = (*current).min(priority);
+        let mut include = |symbol: &str, tie: Tie| {
+            let current = relevant.entry(symbol.to_owned()).or_insert(tie.rank());
+            *current = (*current).min(tie.rank());
         };
         let changed_functions: BTreeSet<&str> = changed
             .iter()
@@ -952,23 +1257,40 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .map(|c| c.symbol.as_str())
             .collect();
         for &symbol in &changed_functions {
-            include(symbol, (0, 0));
+            include(symbol, Tie::Changed);
         }
         for set in &change_sets {
-            for i in impacts
+            for i in live_impacts
                 .iter()
                 .filter(|i| set.changed_symbols.contains(&i.changed_symbol))
             {
                 for c in &i.callees {
                     if set.scope_functions.contains(&c.symbol) {
-                        include(&c.symbol, (2, 0));
+                        include(&c.symbol, Tie::Called);
                     }
                 }
                 for c in &i.callers {
                     if set.scope_functions.contains(&c.symbol) {
-                        include(&c.symbol, (1, c.distance));
+                        include(&c.symbol, Tie::Uses(c.distance));
                     }
                 }
+            }
+        }
+        // The functions that read a value the change sets at import are as
+        // near as the callers of a changed function.
+        for r in &at_import {
+            for (f, steps) in &r.readers {
+                include(f, Tie::Uses(*steps));
+            }
+            for (f, steps) in &r.of_calls {
+                include(f, Tie::HoldsResult(*steps));
+            }
+        }
+        // The other functions a changed value gets to, through an object or
+        // a container that holds it.
+        for v in &value_impacts {
+            for n in v.before.iter().chain(&v.after) {
+                include(&n.function, Tie::ThroughObjects(n.distance));
             }
         }
         // A nested function runs only inside its enclosing call: explore the
@@ -981,19 +1303,17 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             {
                 return None;
             }
-            let mut owner = None;
-            let mut cur = symbol;
-            while let Some((parent, _)) = cur.rsplit_once('.') {
-                if before.function(parent).is_some() || after.function(parent).is_some() {
-                    owner = Some(parent.to_owned());
-                    cur = parent;
-                } else {
-                    break;
-                }
+            let parent = |s: &str| {
+                python::eval::enclosing_function(&after, s)
+                    .or_else(|| python::eval::enclosing_function(&before, s))
+            };
+            let mut owner = parent(symbol)?;
+            while let Some(next) = parent(&owner) {
+                owner = next;
             }
-            owner
+            Some(owner)
         };
-        let nested: Vec<(String, (u8, u32), String)> = relevant
+        let nested: Vec<(String, (u32, Tie), String)> = relevant
             .iter()
             .filter_map(|(s, p)| nested_owner(s).map(|o| (s.clone(), *p, o)))
             .collect();
@@ -1006,7 +1326,6 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             let current = relevant.entry(owner).or_insert(priority);
             *current = (*current).min(priority);
         }
-        let levels = crate::languages::python::level::Levels::new(&before, &after);
         let changed_here = |s: &str| changed_functions.contains(s);
         let mut entries = Vec::new();
         for (entry, priority) in relevant {
@@ -1046,38 +1365,11 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 entries.push((entry, priority));
             }
         }
-        // Explore runs functions: say why a changed class or module body
-        // (attributes, bases, module-level code) has no exploration of its own.
-        for c in changed
-            .iter()
-            .filter(|c| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
-        {
-            let prefix = format!("{}.", c.symbol);
-            let through = entries
-                .iter()
-                .filter(|(e, _)| e.starts_with(&prefix))
-                .count();
-            let what = if c.kind == model::NodeKind::Class {
-                "class"
-            } else {
-                "module"
-            };
-            let reason = if through > 0 {
-                format!(
-                    "a {what}-level change: explored through {through} function(s) defined in it"
-                )
-            } else {
-                format!(
-                    "a {what}-level change: Explore runs functions, and no explorable function in scope uses it"
-                )
-            };
-            let mut skipped = model::Exploration::skipped(&c.symbol, reason);
-            skipped.notes = levels.notes(&c.symbol, c.kind);
-            explorations.push(skipped);
-        }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
+        let late = entries.partition_point(|(_, (far, _))| *far <= NEAR);
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let replay = simulation::explore::Replay::new(&before, &after, &entries);
+        let members = simulation::changed_members(&changed, &impacts, &before, &after);
         // Inputs the repository itself passes (tests, call sites). The mining
         // parses files itself, also outside the source root: give it only
         // files within the nesting limit.
@@ -1086,8 +1378,9 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             &python::parseable_files(after_snap.dir.path(), &after_snap.files, &args.source_root),
             &entries,
             &after,
+            &|rel, ast| layout.after.read(rel, &args.source_root, ast),
         );
-        let order = replay.order(&entries);
+        let order = replay.order(&entries, late);
         let threads = args
             .explore_threads
             .unwrap_or_else(default_explore_threads)
@@ -1104,10 +1397,42 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             &fixed,
             &specs,
             &explore_samples,
+            &members,
             args,
             threads,
         )?;
         explorations.extend(done);
+        // Explore runs functions: say why a changed class or module body
+        // (attributes, bases, module-level code) has no exploration of its own.
+        for (c, reached) in changed
+            .iter()
+            .zip(&at_import)
+            .filter(|(c, _)| matches!(c.kind, model::NodeKind::Class | model::NodeKind::Module))
+        {
+            let prefix = format!("{}.", c.symbol);
+            let through = explorations
+                .iter()
+                .filter(|e| e.skipped.is_none())
+                .filter(|e| e.entry.starts_with(&prefix) || reached.readers.contains_key(&e.entry))
+                .count();
+            let what = if c.kind == model::NodeKind::Class {
+                "class"
+            } else {
+                "module"
+            };
+            let reason = if through > 0 {
+                format!(
+                    "a {what}-level change: explored through {through} function(s) defined in it or reading what it changed"
+                )
+            } else {
+                format!(
+                    "a {what}-level change: Explore runs functions, and no explorable function in scope uses it"
+                )
+            };
+            let mut skipped = model::Exploration::skipped(&c.symbol, reason);
+            skipped.notes = levels.notes(&c.symbol, c.kind);
+            explorations.push(skipped);
+        }
         if omitted > 0 {
             diagnostics.push(Diagnostic {
                 code: "RD501",
@@ -1163,9 +1488,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .cloned()
             .collect()
     };
+    let classes: BTreeSet<String> = (explorations.iter())
+        .flat_map(|e| &e.dimensions)
+        .flat_map(|d| &d.values)
+        .flat_map(simulation::classes_in)
+        .collect();
     let mut bundles = (
-        before.bundle(&bundle_keep(&detail_before)),
-        after.bundle(&bundle_keep(&detail_after)),
+        before.bundle(&bundle_keep(&detail_before), &classes),
+        after.bundle(&bundle_keep(&detail_after), &classes),
     );
     bundles.1.samples = simulation::explore::samples::to_source(&explore_samples);
     let mut before_graph = before.graph;
@@ -1239,6 +1569,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             },
             reasons,
             notes,
+            flow: flow_followed,
             before: before_counts,
             after: after_counts,
         },
@@ -1369,6 +1700,7 @@ fn explore_entries(
     fixed: &std::collections::BTreeMap<String, python::value::Value>,
     specs: &[simulation::ScenarioSpec],
     samples: &simulation::explore::samples::Samples,
+    changed: &simulation::ChangedMembers,
     args: &AnalyzeArgs,
     threads: usize,
 ) -> Result<Explored> {
@@ -1450,6 +1782,7 @@ fn explore_entries(
                     cases,
                     replay.inputs_for(entry),
                     samples.get(entry),
+                    Some(changed),
                 )?;
                 let spent = simulation::explore::spent_steps();
                 replay.observe(&exploration);
@@ -1799,9 +2132,43 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
     match report.completeness.static_status {
         StaticStatus::Complete => println!("Analysis: complete for the supported static model"),
         StaticStatus::Partial => println!(
-            "Analysis: partial ({})",
+            "Analysis: partial{} ({})",
+            model::followed_text(&report.completeness.flow),
             report.completeness.reasons.join("; ")
         ),
+    }
+    let explored: Vec<&model::Exploration> = report
+        .explorations
+        .iter()
+        .filter(|e| e.skipped.is_none())
+        .collect();
+    if !explored.is_empty() {
+        let cases: Vec<&model::ExploreCase> = explored.iter().flat_map(|e| &e.cases).collect();
+        let level = |l: model::Confidence| cases.iter().filter(|c| c.confidence == Some(l)).count();
+        println!(
+            "Explore: {} function(s), {} case(s); changed output or error: {} high, {} medium, {} low confidence",
+            explored.len(),
+            cases.len(),
+            level(model::Confidence::High),
+            level(model::Confidence::Medium),
+            level(model::Confidence::Low)
+        );
+        let mut found: Vec<(&model::Exploration, model::Confidence)> = explored
+            .iter()
+            .filter_map(|e| Some((*e, report::prompt::best_confidence(&e.cases)?)))
+            .filter(|(_, c)| *c > model::Confidence::Low)
+            .collect();
+        found.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+        for (e, _) in found.iter().take(5) {
+            println!(
+                "  {}: {}",
+                e.entry,
+                report::prompt::confidence_counts(&e.cases)
+            );
+        }
+        if found.len() > 5 {
+            println!("  {} more in summary.md", found.len() - 5);
+        }
     }
     for s in &report.scenario_runs {
         let show = |r: &model::SideRun| match (&r.status, &r.result) {
@@ -1864,6 +2231,10 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
     println!("Report: {}", path.display());
     if let Some(h) = &html {
         println!("Interactive report: {}", h.display());
+        let bytes = std::fs::metadata(h).map_or(0, |m| m.len());
+        if let Some(warning) = report::html::size_warning(bytes) {
+            println!("  {warning}");
+        }
     }
     println!("Summary: {}", summary.display());
     println!(
@@ -1882,6 +2253,23 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
 mod tests {
     use super::*;
     use crate::languages::python::bundle::{BundleData, SimBundle};
+
+    #[test]
+    fn explore_runs_the_functions_nearest_to_the_change_first() {
+        let order = [
+            Tie::Changed,
+            Tie::Uses(1),
+            Tie::Uses(2),
+            Tie::Uses(3),
+            Tie::ThroughObjects(1),
+            Tie::Uses(4),
+            Tie::ThroughObjects(2),
+            Tie::Called,
+        ];
+        assert!(order.windows(2).all(|w| w[0].rank() < w[1].rank()));
+        assert!(Tie::Uses(NEAR).rank().0 <= NEAR);
+        assert!(Tie::Called.rank().0 > NEAR);
+    }
 
     /// Simulation on a JSON round-tripped slice bundle (as embedded in
     /// report.html) must equal simulation on the full snapshot.
@@ -1910,8 +2298,8 @@ mod tests {
             SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
                 .unwrap()
         };
-        let bb = roundtrip(l.before.bundle(&entry));
-        let ba = roundtrip(l.after.bundle(&entry));
+        let bb = roundtrip(l.before.bundle(&entry, &BTreeSet::new()));
+        let ba = roundtrip(l.after.bundle(&entry, &BTreeSet::new()));
         for d in ["10", "25", "30", "40"] {
             let spec = simulation::load(
                 &root.join(format!("fixtures/checkout/scenarios/discount-{d}.json")),
@@ -1923,7 +2311,7 @@ mod tests {
             assert_eq!(native, bundled, "discount {d}");
         }
         // The bundle carries only the slice: the unrelated module is not included.
-        let data = l.after.bundle(&entry);
+        let data = l.after.bundle(&entry, &BTreeSet::new());
         assert!(
             data.modules
                 .iter()
@@ -1984,8 +2372,8 @@ mod tests {
             SimBundle::from_data(serde_json::from_str(&serde_json::to_string(&b).unwrap()).unwrap())
                 .unwrap()
         };
-        let bb = roundtrip(l.before.bundle(&entry));
-        let ba = roundtrip(l.after.bundle(&entry));
+        let bb = roundtrip(l.before.bundle(&entry, &BTreeSet::new()));
+        let ba = roundtrip(l.after.bundle(&entry, &BTreeSet::new()));
         let spec = simulation::parse(
             r#"{"scenario_version": "0.1", "id": "t", "entry": "pkg.api.lookup", "inputs": {"n": 3, "b": false}}"#,
             "test",
@@ -2000,6 +2388,75 @@ mod tests {
             text.contains("(10, False, 4, 'pkg.tables')")
                 && text.contains("(8, False, 4, 'pkg.tables')"),
             "{text}"
+        );
+    }
+
+    /// Classes only the explored inputs name (`type[Shape]` gives the
+    /// classes other modules derive from it) are in the bundle.
+    #[test]
+    fn bundle_carries_the_classes_of_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let write = |name: &str, text: &str| std::fs::write(repo.join(name), text).unwrap();
+        write(
+            "shapes.py",
+            "import enum\n\n\nclass Shape:\n    sides = 3\n\n    def area(self):\n        return 1\n\n\nclass Kind(enum.Enum):\n    FLAT = 1\n",
+        );
+        write(
+            "boxes.py",
+            "from shapes import Shape\n\nEDGE = 5\n\n\nclass Box(Shape):\n    sides = 4\n\n    def area(self):\n        return self.sides * EDGE\n",
+        );
+        let api = |n: u8| {
+            format!(
+                "from shapes import Shape\n\n\ndef area(kind: type[Shape], more=None):\n    return kind().area() + {n}, more\n"
+            )
+        };
+        write("api.py", &api(1));
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        write("api.py", &api(2));
+        git(&["commit", "-qam", "head"]);
+        let (mode, cap) = (ModeArg::Direct, PycgCap::Auto);
+        let l = load(&repo, "HEAD~1", "HEAD", mode, ".", cap, None).unwrap();
+        let spec = simulation::parse(
+            r#"{"scenario_version": "0.1", "id": "t", "entry": "api.area",
+                "inputs": {"kind": {"class": "boxes.Box"}, "more": [{"enum": "shapes.Kind.FLAT"}]}}"#,
+            "test",
+        )
+        .unwrap();
+        let native = simulation::run(&spec, &l.before, &l.after).unwrap();
+        let shown = |r: &crate::model::ScenarioRun| {
+            let result = r.after.result.as_ref().map(|v| v.repr.clone());
+            result.unwrap_or_else(|| r.after.reason.clone().unwrap_or_default())
+        };
+        assert_eq!(shown(&native), "(22, [<Kind.FLAT: 1>])");
+        let classes: BTreeSet<String> = (native.before.bindings.iter())
+            .filter_map(|b| b.value.as_ref())
+            .flat_map(simulation::classes_in)
+            .collect();
+        let named: Vec<&str> = classes.iter().map(String::as_str).collect();
+        assert_eq!(named, ["boxes.Box", "shapes.Kind"]);
+        let entry: BTreeSet<String> = ["api.area".to_owned()].into();
+        let bundled = [&l.before, &l.after].map(|s| {
+            let text = serde_json::to_string(&s.bundle(&entry, &classes)).unwrap();
+            SimBundle::from_data(serde_json::from_str(&text).unwrap()).unwrap()
+        });
+        let bundled = simulation::run(&spec, &bundled[0], &bundled[1]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&native).unwrap(),
+            serde_json::to_value(&bundled).unwrap()
         );
     }
 }

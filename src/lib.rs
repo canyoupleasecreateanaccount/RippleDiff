@@ -12,6 +12,7 @@ pub mod analysis;
 pub mod cli;
 pub mod diff;
 pub mod error;
+pub mod fast;
 #[cfg(feature = "cli")]
 pub mod git;
 pub mod languages;

@@ -1,0 +1,118 @@
+Classes whose `__new__` sets attributes: a constructor that fails on every value (`Base` alone
+has no `all_parts`, a table without the made-up key) keeps what `__new__` had set before.
+=== base m.py
+class Meta(type):
+    def __init__(cls, name, bases, attrs):
+        found = []
+        for key, value in attrs.items():
+            if isinstance(value, Base):
+                delattr(cls, key)
+                found.append(value)
+        cls.own_parts = found
+        cls.all_parts = []
+        for c in reversed(cls.__mro__):
+            cls.all_parts.extend(getattr(c, "own_parts", []))
+
+
+class Base:
+    def __new__(cls, *args, **kw):
+        node = object.__new__(cls)
+        node.children = []
+        for part in cls.all_parts:
+            node.children.append(part)
+        return node
+
+    def __init__(self, *arg, **kw):
+        self.name = kw.pop("name", "")
+
+    def find(self, name):
+        for c in self.children:
+            if c.name == name:
+                return 1
+        return 0
+
+    def add(self, c):
+        self.children.append(c)
+        return len(self.children)
+
+
+Node = Meta("Node", (Base,), {"__doc__": Base.__doc__})
+SIZES = {}
+
+
+class Table:
+    def __new__(cls, path):
+        table = super().__new__(cls)
+        table.path = path
+        table.rows = []
+        table.size = SIZES[path]
+        table.rest = 5
+        return table
+
+    def __init__(self, path):
+        self.other = self.size + 1
+
+    def show(self, k: int):
+        if k > 3:
+            return self.rows, self.rest
+        return self.size, self.rest, self.other
+=== head m.py
+class Meta(type):
+    def __init__(cls, name, bases, attrs):
+        found = []
+        for key, value in attrs.items():
+            if isinstance(value, Base):
+                delattr(cls, key)
+                found.append(value)
+        cls.own_parts = found
+        cls.all_parts = []
+        for c in reversed(cls.__mro__):
+            cls.all_parts.extend(getattr(c, "own_parts", []))
+
+
+class Base:
+    def __new__(cls, *args, **kw):
+        node = object.__new__(cls)
+        node.children = []
+        for part in cls.all_parts:
+            node.children.append(part)
+        return node
+
+    def __init__(self, *arg, **kw):
+        self.name = kw.pop("name", "")
+
+    def find(self, name):
+        for c in self.children:
+            if c.name == name:
+                return 1
+        return -1
+
+    def add(self, c):
+        self.children.append(c)
+        return len(self.children) + 1
+
+
+Node = Meta("Node", (Base,), {"__doc__": Base.__doc__})
+SIZES = {}
+
+
+class Table:
+    def __new__(cls, path):
+        table = super().__new__(cls)
+        table.path = path
+        table.rows = []
+        table.size = SIZES[path]
+        table.rest = 5
+        return table
+
+    def __init__(self, path):
+        self.other = self.size + 1
+
+    def show(self, k: int):
+        if k > 3:
+            return self.rows, self.rest + 1
+        return self.size, self.rest, self.other
+=== expect
+m.Base.find: output_changed
+m.Base.add: output_changed
+m.Table.show: same output_changed

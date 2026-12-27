@@ -1,0 +1,345 @@
+Objects handed around between functions (found by scripts/fuzz/flows.py).
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== 86: f12
+G2 = {'v': 0}
+def f8():
+    G2['v'] = predict(1)
+def f12(a10, a11):
+    return a10['v']
+def main():
+    f8()
+    f12(G2, [G2])
+=== 86-one: f12
+G2 = {'v': 0}
+def f8():
+    G2['v'] = predict(1)
+def f12(a10):
+    return a10['v']
+def main():
+    f8()
+    f12(G2)
+=== 86-two: f12
+G2 = {'v': 0}
+def f8():
+    G2['v'] = predict(1)
+def f12(a10, b):
+    return a10['v']
+def main():
+    f8()
+    f12(G2, G2)
+=== 385: f3.g4
+G1 = dict(v=0)
+def f3(a2):
+    def g4(p5):
+        return a2['v']
+    z6 = g4({'v': 0})
+def main():
+    G1['v'] = predict(1)
+    r14 = f3(G1)
+=== 385-noparam: f3.g4
+G1 = dict(v=0)
+def f3(a2):
+    def g4():
+        return a2['v']
+    z6 = g4()
+def main():
+    G1['v'] = predict(1)
+    r14 = f3(G1)
+=== 385-local: f3.g4
+def f3(a2):
+    def g4():
+        return a2['v']
+    z6 = g4()
+def main():
+    d = {}
+    d['v'] = predict(1)
+    r14 = f3(d)
+=== 366: f6 f7
+G1 = {'v': 0}
+def f4(a2, a3):
+    a2['v'] = predict(1)
+T5 = [f4]
+def f6():
+    return sum(q['v'] for q in [G1])
+def f7():
+    return G1.get('v')
+def main():
+    r11 = T5[0](G1, {'v': 0})
+    r13 = f7()
+    r14 = f4({'v': 0}, G1)
+=== 366-direct: f7
+G1 = {'v': 0}
+def f4(a2, a3):
+    a2['v'] = predict(1)
+def f7():
+    return G1.get('v')
+def main():
+    r11 = f4(G1, {'v': 0})
+    r13 = f7()
+=== 366-nog: f7
+G1 = {'v': 0}
+def f4(a2, a3):
+    a2['v'] = predict(1)
+T5 = [f4]
+def f7():
+    return G1.get('v')
+def main():
+    r11 = T5[0](G1, {'v': 0})
+    r13 = f7()
+    r14 = f4({'v': 0}, G1)
+=== 49: f4
+G1 = [{'v': 0}]
+def f4(a2, a3):
+    return a3['v']
+def main():
+    G1[0].update(v=predict(1))
+    r9 = f4(G1[0], G1[-1])
+=== 49-one: f4
+G1 = [{'v': 0}]
+def f4(a3):
+    return a3['v']
+def main():
+    G1[0].update(v=predict(1))
+    r9 = f4(G1[0])
+=== 185: f10
+import functools
+def f10(a9):
+    return sum(q['v'] for q in [a9])
+def main():
+    c11 = dict(v=0)
+    c11['v'] = predict(1)
+    r13 = functools.partial(f10, c11)()
+=== 185-direct: f10
+def f10(a9):
+    return sum(q['v'] for q in [a9])
+def main():
+    c11 = dict(v=0)
+    c11['v'] = predict(1)
+    r13 = f10(c11)
+=== 108: f7
+G1 = {'v': 0}
+G2 = G1
+def f4(a3):
+    a3.update(v=predict(1))
+def f7(a6):
+    return G2['v']
+def main():
+    c8 = G2
+    r12 = f4(c8)
+    r13 = f7(c8)
+=== 208: f10
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G7 = {'v': 0}
+G8 = C0(G7)
+def f10(a9):
+    return G8.t1['v']
+def main():
+    G7.update(v=predict(1))
+    r18 = f10(*[[G7]])
+=== 208-plain: f10
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+G7 = {'v': 0}
+G8 = C0(G7)
+def f10():
+    return G8.t1['v']
+def main():
+    G7.update(v=predict(1))
+    r18 = f10()
+=== 41: C0.m5
+class C0:
+    def __init__(self, t1, t2):
+        self.t2 = t2
+    def m5(self, a3, a4):
+        return self.t2.get('v')
+G9 = C0(dict(v=0), dict(v=0))
+def main():
+    getattr(G9, 't2').update(v=predict(1))
+    r14 = getattr(G9, 'm5')(G9, {'k': {'v': 0}})
+=== 41-plain: C0.m5
+class C0:
+    def __init__(self, t1, t2):
+        self.t2 = t2
+    def m5(self):
+        return self.t2.get('v')
+G9 = C0(dict(v=0), dict(v=0))
+def main():
+    G9.t2.update(v=predict(1))
+    r14 = G9.m5()
+=== 1: f9
+G1 = {'v': 0}
+G2 = G1
+def f5(a4):
+    a4.update(v=predict(1))
+def f9():
+    return G2['v']
+def main():
+    r21 = f5(G1)
+    r22 = f9()
+=== 55: main.g15
+G12 = dict(k=dict(v=0))
+def main():
+    def g15(p16):
+        p16.update(v=predict(1))
+        return list(G12.values())[0]['v']
+    z17 = g15(list(G12.values())[0])
+=== 46: f11 f4
+import functools
+G1 = {'v': 0}
+def f4(a2, a3):
+    return a2[0]['k']['v']
+def f11(a10):
+    return a10['k']
+def main():
+    G1['v'] = predict(1)
+    y13 = f11(*[dict(k=G1)])
+    r17 = functools.partial(f4, [dict(k=G1)])(y13)
+=== 46-plain: f4
+G1 = {'v': 0}
+def f4(a2):
+    return a2[0]['k']['v']
+def main():
+    G1['v'] = predict(1)
+    r17 = f4([dict(k=G1)])
+=== one: f12
+G2 = {'v': 0}
+def f8():
+    G2['v'] = predict(1)
+def f12(a10):
+    return a10['v']
+def main():
+    f12(G2)
+=== ret: f12 main
+G2 = {'v': 0}
+def f8():
+    G2['v'] = predict(1)
+def f12(a10):
+    return a10['v']
+def main():
+    return f12(G2)
+=== empty: f12 main
+G2 = {}
+def f8():
+    G2['v'] = predict(1)
+def f12(a10):
+    return a10['v']
+def main():
+    return f12(G2)
+=== otherfn: f12 go
+G2 = {}
+def f8():
+    G2['v'] = predict(1)
+def f12(a10):
+    return a10['v']
+def go():
+    return f12(G2)
+=== two-callers: f12 go up
+G2 = {}
+def f8():
+    G2['v'] = predict(1)
+def f12(a10):
+    return a10['v']
+def go():
+    return f12(G2)
+def up():
+    return go()
+=== attr: f12 go
+class G: pass
+G2 = G()
+def f8():
+    G2.v = predict(1)
+def f12(a10):
+    return a10.v
+def go():
+    return f12(G2)
+=== param: f12 go
+def f8(g):
+    g['v'] = predict(1)
+def f12(a10):
+    return a10['v']
+def go():
+    G2 = {}
+    f8(G2)
+    return f12(G2)
+=== selfattr: A.go f12
+class A:
+    def __init__(self):
+        self.d = {}
+    def put(self):
+        self.d['v'] = predict(1)
+    def go(self):
+        return f12(self.d)
+def f12(a10):
+    return a10['v']
+=== fuzz-21006: f3 f5
+G1 = {'v': 0}
+G2 = [{'v': 0}]
+def f3():
+    return G2[-1]
+def f4():
+    G2[-1]['v'] = predict(1)
+def f5():
+    y8 = f4()
+    return G1['v']
+def main():
+        G2[:] = [G1]
+        y15 = f5()
+=== fuzz-21012: f13.g14
+LOG = []
+G1 = dict(v=0)
+def f2():
+    return a10
+def f13(a12):
+    G1['v'] = predict(1)
+    def g14(p15):
+        return a12['v']
+    z16 = g14(list([list([a12])]))
+def f18(a17):
+    y19 = (lambda q: f13(q))(a17)
+def main():
+    c20 = G1
+    r24 = f18(c20)
+=== fuzz-20843: f15 f19
+LOG = []
+G1 = {'v': 0}
+def f4(a2, a3):
+    G1['v'] = predict(1)
+def f7(a6):
+        y10 = f4(*[{'v': 0}, a6.get('k')])
+def f15(a13, a14):
+    return G1
+def f19(a17, a18):
+    y21 = f4(G1, a17)
+    return a17['v']
+def main():
+    c23 = {'k': {'k': G1}}
+    r25 = (lambda q: f19(q, list(c23['k'].values())[0]))(list(c23.values())[0].get('k'))
+=== fuzz-20238: C0.m3 f16
+class C0:
+    def __init__(self, t1, t2):
+        self.t1 = t1
+    def m3(self):
+        return self.t1['v']
+G5 = dict(v=0)
+def f8(a6, a7):
+    return a7.get('v')
+def f12(a11):
+    return C0(G5, G5)
+def f16(a14, a15):
+    return a14.get('k')['k']['v']
+def main():
+    G5['v'] = predict(1)
+    r21 = f12(G5)
+    r23 = (lambda q: f16(q, r21))(dict(k={'k': r21.t1}))
+=== fuzz-40491: f12
+G10 = {'v': 0}
+def f12(a11):
+    G10['v'] = predict(1)
+    return a11['v']
+def main():
+    r17 = (lambda q: f12(q))(G10)

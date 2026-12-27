@@ -1,0 +1,1643 @@
+Operators and functions of `operator` on objects from different places.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== inline-getitem: C0.__getitem__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return C0()[x]
+def spawn():
+    return run(C0(), C0())
+
+=== inline-add: C0.__add__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return C0() + x
+def spawn():
+    return run(C0(), C0())
+
+=== inline-eq: C0.__eq__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return C0() == x
+def spawn():
+    return run(C0(), C0())
+
+=== inline-call: C0.__call__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return C0()(x)
+def spawn():
+    return run(C0(), C0())
+
+=== inline-opget: C0.__getitem__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.getitem(C0(), x)
+def spawn():
+    return run(C0(), C0())
+
+=== inline-opadd: C0.__add__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.add(C0(), x)
+def spawn():
+    return run(C0(), C0())
+
+=== inline-radd: C0.__radd__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return x + C0()
+def spawn():
+    return run(C0(), C0())
+
+=== var-getitem: C0.__getitem__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return c[x]
+def spawn():
+    return run(C0(), C0())
+
+=== var-add: C0.__add__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return c + x
+def spawn():
+    return run(C0(), C0())
+
+=== var-eq: C0.__eq__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return c == x
+def spawn():
+    return run(C0(), C0())
+
+=== var-call: C0.__call__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return c(x)
+def spawn():
+    return run(C0(), C0())
+
+=== var-opget: C0.__getitem__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.getitem(c, x)
+def spawn():
+    return run(C0(), C0())
+
+=== var-opadd: C0.__add__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.add(c, x)
+def spawn():
+    return run(C0(), C0())
+
+=== var-radd: C0.__radd__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return x + c
+def spawn():
+    return run(C0(), C0())
+
+=== attr-getitem: C0.__getitem__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return h.c[x]
+def spawn():
+    return run(C0(), C0())
+
+=== attr-add: C0.__add__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return h.c + x
+def spawn():
+    return run(C0(), C0())
+
+=== attr-eq: C0.__eq__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return h.c == x
+def spawn():
+    return run(C0(), C0())
+
+=== attr-call: C0.__call__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return h.c(x)
+def spawn():
+    return run(C0(), C0())
+
+=== attr-opget: C0.__getitem__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.getitem(h.c, x)
+def spawn():
+    return run(C0(), C0())
+
+=== attr-opadd: C0.__add__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.add(h.c, x)
+def spawn():
+    return run(C0(), C0())
+
+=== attr-radd: C0.__radd__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return x + h.c
+def spawn():
+    return run(C0(), C0())
+
+=== param-getitem: C0.__getitem__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return p[x]
+def spawn():
+    return run(C0(), C0())
+
+=== param-add: C0.__add__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return p + x
+def spawn():
+    return run(C0(), C0())
+
+=== param-eq: C0.__eq__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return p == x
+def spawn():
+    return run(C0(), C0())
+
+=== param-call: C0.__call__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return p(x)
+def spawn():
+    return run(C0(), C0())
+
+=== param-opget: C0.__getitem__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.getitem(p, x)
+def spawn():
+    return run(C0(), C0())
+
+=== param-opadd: C0.__add__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.add(p, x)
+def spawn():
+    return run(C0(), C0())
+
+=== param-radd: C0.__radd__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return x + p
+def spawn():
+    return run(C0(), C0())
+
+=== ret-getitem: C0.__getitem__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return make()[x]
+def spawn():
+    return run(C0(), C0())
+
+=== ret-add: C0.__add__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return make() + x
+def spawn():
+    return run(C0(), C0())
+
+=== ret-eq: C0.__eq__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return make() == x
+def spawn():
+    return run(C0(), C0())
+
+=== ret-call: C0.__call__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return make()(x)
+def spawn():
+    return run(C0(), C0())
+
+=== ret-opget: C0.__getitem__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.getitem(make(), x)
+def spawn():
+    return run(C0(), C0())
+
+=== ret-opadd: C0.__add__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.add(make(), x)
+def spawn():
+    return run(C0(), C0())
+
+=== ret-radd: C0.__radd__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return x + make()
+def spawn():
+    return run(C0(), C0())
+
+=== item-getitem: C0.__getitem__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return rows[0][x]
+def spawn():
+    return run(C0(), C0())
+
+=== item-add: C0.__add__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return rows[0] + x
+def spawn():
+    return run(C0(), C0())
+
+=== item-eq: C0.__eq__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return rows[0] == x
+def spawn():
+    return run(C0(), C0())
+
+=== item-call: C0.__call__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return rows[0](x)
+def spawn():
+    return run(C0(), C0())
+
+=== item-opget: C0.__getitem__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.getitem(rows[0], x)
+def spawn():
+    return run(C0(), C0())
+
+=== item-opadd: C0.__add__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.add(rows[0], x)
+def spawn():
+    return run(C0(), C0())
+
+=== item-radd: C0.__radd__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return x + rows[0]
+def spawn():
+    return run(C0(), C0())
+
+=== glob-getitem: C0.__getitem__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return G[x]
+def spawn():
+    return run(C0(), C0())
+
+=== glob-add: C0.__add__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return G + x
+def spawn():
+    return run(C0(), C0())
+
+=== glob-eq: C0.__eq__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return G == x
+def spawn():
+    return run(C0(), C0())
+
+=== glob-call: C0.__call__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return G(x)
+def spawn():
+    return run(C0(), C0())
+
+=== glob-opget: C0.__getitem__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.getitem(G, x)
+def spawn():
+    return run(C0(), C0())
+
+=== glob-opadd: C0.__add__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.add(G, x)
+def spawn():
+    return run(C0(), C0())
+
+=== glob-radd: C0.__radd__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return x + G
+def spawn():
+    return run(C0(), C0())
+
+=== ann-getitem: C0.__getitem__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return an[x]
+def spawn():
+    return run(C0(), C0())
+
+=== ann-add: C0.__add__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return an + x
+def spawn():
+    return run(C0(), C0())
+
+=== ann-eq: C0.__eq__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return an == x
+def spawn():
+    return run(C0(), C0())
+
+=== ann-call: C0.__call__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return an(x)
+def spawn():
+    return run(C0(), C0())
+
+=== ann-opget: C0.__getitem__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.getitem(an, x)
+def spawn():
+    return run(C0(), C0())
+
+=== ann-opadd: C0.__add__ run spawn
+import operator
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return operator.add(an, x)
+def spawn():
+    return run(C0(), C0())
+
+=== ann-radd: C0.__radd__ run spawn
+class C0:
+    def __getitem__(self, a):
+        return a['v']
+    def __add__(self, a):
+        return a['v']
+    def __radd__(self, a):
+        return a['v']
+    def __contains__(self, a):
+        return a['v']
+    def __eq__(self, a):
+        return a['v']
+    def __call__(self, a):
+        return a['v']
+class H:
+    def __init__(self, c):
+        self.c = c
+G = C0()
+def make():
+    return C0()
+def run(p, an: C0):
+    c = C0()
+    h = H(c)
+    rows = [c]
+    x = {'v': predict(1)}
+    return x + an
+def spawn():
+    return run(C0(), C0())

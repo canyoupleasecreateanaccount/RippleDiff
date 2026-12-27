@@ -1,0 +1,578 @@
+What keeps an object before it changes: functions of other code, methods taken
+as values (`get = rows.get`), names in the body of a class.
+`predict(n)`, put before each case, changes; `=== NAME: ...` gives the
+functions whose return value must be reached.
+
+=== partial-then-item: go first
+import functools
+def first(rows):
+    return rows[0]
+def go():
+    rows = [0]
+    f = functools.partial(first, rows)
+    rows[0] = predict(1)
+    return f()
+=== partial-then-key: go first
+import functools
+def first(rows):
+    return rows['v']
+def go():
+    rows = {'v': 0}
+    f = functools.partial(first, rows)
+    rows['v'] = predict(1)
+    return f()
+=== partial-kept-and-container: go first
+import functools
+def first(rows):
+    return rows['v']
+def go():
+    rows = {'v': 0}
+    f = functools.partial(first, rows)
+    rows['v'] = predict(1)
+    f()
+    return rows['v']
+=== other-object-called: go
+import lib
+def go():
+    rows = [0]
+    it = lib.wrap(rows)
+    rows[0] = predict(1)
+    return it()
+=== other-object-method-held: go
+import lib
+def go():
+    rows = [0]
+    it = lib.wrap(rows).get
+    rows[0] = predict(1)
+    return it()
+=== other-object-by-keyword: go
+import lib
+def go():
+    rows = [0]
+    it = lib.Wrap(rows=rows)
+    rows[0] = predict(1)
+    return it()
+=== pop-held: go
+def go():
+    rows = [0]
+    pop = rows.pop
+    rows.append(predict(1))
+    return pop()
+=== get-held: go
+def go():
+    rows = {}
+    get = rows.get
+    rows['a'] = predict(1)
+    return get('a')
+=== get-held-loop: go
+def go():
+    rows = {}
+    get = rows.get
+    for k in 'ab':
+        if get(k) is None:
+            rows[k] = predict(1)
+    return get('a')
+=== get-held-by-attribute: Box.run
+class Box:
+    def __init__(self):
+        self.rows = {}
+        self.get = self.rows.get
+    def fill(self):
+        self.rows['a'] = predict(1)
+    def run(self):
+        return self.get('a')
+=== popleft-and-append-held: go
+import collections
+def go():
+    q = collections.deque()
+    pop, push = q.popleft, q.append
+    push(predict(1))
+    return pop()
+=== get-given-to-map: go
+def go():
+    rows = {}
+    rows['a'] = predict(1)
+    return list(map(rows.get, ['a']))
+=== get-given-to-map-before: go
+def go():
+    rows = {}
+    it = map(rows.get, ['a'])
+    rows['a'] = predict(1)
+    return list(it)
+=== get-as-sort-key: go
+def go():
+    rows = {}
+    rows['a'] = predict(1)
+    return sorted(['a', 'b'], key=rows.get)
+=== get-as-max-key: best go
+ROWS = {}
+def best():
+    return max(ROWS, key=ROWS.get)
+def go():
+    ROWS['a'] = predict(1)
+    return best()
+=== get-returned: Box.lookup
+class Box:
+    def __init__(self):
+        self.rows = {}
+    def fill(self):
+        self.rows['a'] = predict(1)
+    @property
+    def lookup(self):
+        return self.rows.get
+=== get-given-to-re-sub: go
+import re
+RATES = {}
+def go(s):
+    return re.sub('a', RATES.get, s)
+def fill():
+    RATES['a'] = predict(1)
+=== get-held-by-module: go
+RATES = {}
+get = RATES.get
+def go(s):
+    return get(s)
+def fill():
+    RATES['a'] = predict(1)
+=== get-as-default: go
+RATES = {}
+def go(s, get=RATES.get):
+    return get(s)
+def fill():
+    RATES['a'] = predict(1)
+=== item-of-pop-held: go
+def go():
+    d = {'v': 0}
+    rows = [d]
+    pop = rows.pop
+    pop()['v'] = predict(1)
+    return d['v']
+=== get-held-attribute-of-that-name: go
+class Box:
+    def __init__(self):
+        self.get = lambda k: k
+RATES = {}
+get = RATES.get
+def go(s):
+    return get(s)
+def fill():
+    RATES['a'] = predict(1)
+=== item-of-get-held-by-module: go
+RATES = {}
+get = RATES.get
+def go(s):
+    return get(s)['v']
+def fill():
+    RATES['a'] = {'v': 0}
+def change():
+    RATES['a']['v'] = predict(1)
+=== items-held-by-module: go
+RATES = {}
+each = RATES.items
+def go(s):
+    return [v['v'] for k, v in each()]
+def fill():
+    RATES['a'] = {'v': 0}
+def change():
+    RATES['a']['v'] = predict(1)
+=== getitem-held: go
+def go(q):
+    rows = []
+    q.each(rows.append)
+    first = rows.__getitem__
+    rows.append(predict(1))
+    return first(0)
+=== iterator-held-by-module: go
+RATES = {}
+get = iter(RATES)
+def go(s):
+    return next(get)
+def fill():
+    RATES['a'] = predict(1)
+=== proxy-held-by-module: go
+import types
+RATES = {}
+get = types.MappingProxyType(RATES)
+def go(s):
+    return get['a']
+def fill():
+    RATES['a'] = predict(1)
+=== get-held-in-operator: go
+RATES = {}
+get = RATES.get
+def go(s):
+    return get(s) + 1
+def fill():
+    RATES['a'] = predict(1)
+=== get-held-after-update: go
+RATES = {}
+RATES.update(b=1)
+get = RATES.get
+def go(s):
+    return get(s)
+def fill():
+    global RATES
+    RATES.update(a=predict(1))
+=== partial-of-dict-get: go
+import functools
+def go():
+    rows = {'a': 1}
+    it = functools.partial(dict.get, rows)
+    rows['a'] = predict(1)
+    return it('a')
+=== partial-of-dumps-held-by-attribute: Box.run
+import functools, json
+class Box:
+    def __init__(self):
+        self.opts = {'indent': 1}
+        self.dump = functools.partial(json.dumps, self.opts)
+    def fill(self):
+        self.opts['indent'] = predict(1)
+    def run(self):
+        return self.dump()
+=== partial-of-dumps-held-by-module: go
+import functools, json
+OPTS = {'indent': 1}
+dump = functools.partial(json.dumps, OPTS)
+def fill():
+    OPTS['indent'] = predict(1)
+def go():
+    return dump()
+=== module-object-called: go
+import lib
+OPTS = {'indent': 1}
+dump = lib.wrap(OPTS)
+def fill():
+    OPTS['indent'] = predict(1)
+def go():
+    return dump()
+=== module-object-called-attribute: go
+import lib
+OPTS = {'indent': 1}
+dump = lib.wrap(OPTS)
+def fill():
+    OPTS['indent'] = predict(1)
+def go():
+    return dump(1).x
+=== module-object-method-held: go
+import lib
+OPTS = {'indent': 1}
+dump = lib.wrap(OPTS).dump
+def fill():
+    OPTS['indent'] = predict(1)
+def go():
+    return dump()
+=== class-object-called: go
+import lib
+class K:
+    opts = {'indent': 1}
+    dump = lib.wrap(opts)
+    @classmethod
+    def fill(cls):
+        cls.opts['indent'] = predict(1)
+def go():
+    return K.dump()
+=== module-object-given-away: go
+import lib
+OPTS = {'indent': 1}
+dump = lib.wrap(OPTS)
+def fill():
+    OPTS['indent'] = predict(1)
+def go(rows):
+    return lib.each(dump, rows)
+=== class-body-other-object: go
+import lib
+class K:
+    opts = {'indent': 1}
+    dump = lib.wrap(opts)
+def fill():
+    K.opts['indent'] = predict(1)
+def go():
+    return K.dump.run()
+=== class-body-list: go
+import lib
+class K:
+    opts = {'indent': 1}
+    dump = [opts]
+def fill():
+    K.opts['indent'] = predict(1)
+def go():
+    return K.dump[0]['indent']
+=== class-body-get: go
+class K:
+    opts = {'indent': 1}
+    get = opts.get
+def fill():
+    K.opts['indent'] = predict(1)
+def go():
+    return K.get('indent')
+=== class-body-object-called-by-self: K.go
+import lib
+class K:
+    opts = {'indent': 1}
+    dump = lib.wrap(opts)
+    def fill(self):
+        self.opts['indent'] = predict(1)
+    def go(self):
+        return self.dump()
+=== attribute-object-called: K.go
+import lib
+class K:
+    def __init__(self, opts):
+        self.dump = lib.wrap(opts)
+    def go(self):
+        return self.dump()
+def main():
+    opts = {'a': 1}
+    k = K(opts)
+    opts['a'] = predict(1)
+    k.go()
+=== attribute-object-set-and-called: go
+import lib
+class K:
+    pass
+def go():
+    opts = {'a': 1}
+    k = K()
+    k.dump = lib.wrap(opts)
+    opts['a'] = predict(1)
+    return k.dump()
+=== list-object-called: go
+import lib
+def go():
+    opts = {'a': 1}
+    k = [lib.wrap(opts)]
+    opts['a'] = predict(1)
+    return k[0]()
+=== list-objects-called: go
+import lib
+def go():
+    opts = {'a': 1}
+    k = [lib.wrap(opts)]
+    opts['a'] = predict(1)
+    return [f() for f in k]
+=== object-called-by-other-function: go use
+import lib
+def use(f):
+    return f()
+def go():
+    opts = {'a': 1}
+    k = lib.wrap(opts)
+    opts['a'] = predict(1)
+    return use(k)
+=== object-entered-by-other-function: go use
+import lib
+def use(f):
+    with f as g:
+        return g
+def go():
+    opts = {'a': 1}
+    k = lib.wrap(opts)
+    opts['a'] = predict(1)
+    return use(k)
+=== kept-by-chainmap: go
+import collections
+def go():
+    rows = [0]
+    it = collections.ChainMap({0: 1}, dict(a=rows))
+    rows[0] = predict(1)
+    return it['a'][0]
+=== kept-by-dictkw: go
+def go():
+    rows = [0]
+    it = dict(a=rows)
+    rows[0] = predict(1)
+    return it['a'][0]
+=== kept-by-bound: go
+def go():
+    rows = [0]
+    it = rows.copy
+    rows[0] = predict(1)
+    return it()
+=== kept-by-getitem: go
+def go():
+    rows = [0]
+    it = rows.__getitem__
+    rows[0] = predict(1)
+    return it(0)
+=== kept-by-partialkw: first go
+import functools
+def first(rows):
+    return rows[0]
+def go():
+    rows = [0]
+    it = functools.partial(first, rows=rows)
+    rows[0] = predict(1)
+    return it()
+=== kept-by-partiallen: go
+import functools
+def go():
+    rows = [0]
+    it = functools.partial(max, rows)
+    rows[0] = predict(1)
+    return it()
+=== kept-by-sorted: go
+import functools
+def go():
+    rows = [0]
+    it = functools.partial(sorted, rows)
+    rows[0] = predict(1)
+    return it()
+=== kept-by-weak: go
+import weakref
+def go():
+    rows = [0]
+    it = weakref.proxy(rows)
+    rows[0] = predict(1)
+    return it[0]
+=== kept-by-queue: go
+import queue
+def go():
+    rows = [0]
+    it = queue.Queue()
+    it.put(rows)
+    rows[0] = predict(1)
+    return it.get()[0]
+=== kept-by-submit: first go
+from concurrent.futures import ThreadPoolExecutor
+EX = ThreadPoolExecutor()
+def first(rows):
+    return rows[0]
+def go():
+    rows = [0]
+    it = EX.submit(first, rows)
+    rows[0] = predict(1)
+    return it.result()
+=== kept-by-starmap: first go
+import itertools
+def first(rows):
+    return rows[0]
+def go():
+    rows = [0]
+    it = itertools.starmap(first, [(rows,)])
+    rows[0] = predict(1)
+    return list(it)
+=== kept-by-ctxvar: go
+import contextvars
+def go():
+    rows = [0]
+    it = contextvars.ContextVar('x', default=rows)
+    rows[0] = predict(1)
+    return it.get()[0]
+=== kept-by-thread: first go
+import threading
+def first(rows):
+    return rows[0]
+def go():
+    rows = [0]
+    it = threading.Thread(target=first, args=(rows,))
+    rows[0] = predict(1)
+    return it._args[0][0]
+=== written-through-next-of-repeat: go
+import itertools
+G1 = {'v': 0}
+G2 = itertools.repeat(G1).__next__
+def fill():
+    G2()['v'] = predict(1)
+def go():
+    return G1['v']
+=== written-through-next-of-held-iterator: go
+import itertools
+G1 = {'v': 0}
+G2 = itertools.repeat(G1)
+def fill():
+    next(G2)['v'] = predict(1)
+def go():
+    return G1['v']
+=== written-through-partial-of-max: go
+import functools
+G1 = {'v': 0}
+G2 = functools.partial(max, [G1])
+def fill():
+    G2()['v'] = predict(1)
+def go():
+    return G1['v']
+=== written-through-local-partial: go
+import functools
+def go():
+    a = {'v': 0}
+    b = functools.partial(max, [a])
+    b()['v'] = predict(1)
+    return a['v']
+=== written-through-local-next: go
+import itertools
+def go():
+    a = {'v': 0}
+    b = itertools.repeat(a).__next__
+    b()['v'] = predict(1)
+    return a['v']
+=== written-through-held-pop: go
+G1 = [{'v': 0}]
+G2 = G1.pop
+def fill():
+    G2()['v'] = predict(1)
+def go():
+    return G1[0]['v']
+=== written-through-held-copy: go
+G1 = [{'v': 0}]
+G2 = G1.copy
+def fill():
+    G2()[0]['v'] = predict(1)
+def go():
+    return G1[0]['v']
+=== written-through-copy-of-literal: go
+G1 = {'v': 0}
+G2 = [G1].copy
+def fill():
+    G2()[0]['v'] = predict(1)
+def go():
+    return G1['v']
+=== written-through-local-copy-of-literal: go
+def go():
+    a = {'v': 0}
+    b = [a].copy
+    b()[0]['v'] = predict(1)
+    return a['v']
+=== method-type-of-lambda-written: go
+import types
+def f7(a6):
+    a6['v'] = predict(1)
+def go():
+    a = {'v': 0}
+    h = types.MethodType(lambda q: q, a)
+    f7(h())
+    return a['v']
+=== method-type-of-lambda-read: f15 go
+import types
+def f15(a14):
+    h17 = types.MethodType(lambda q: q, a14)
+    return h17()['v']
+G = {'v': 0}
+def fill():
+    G['v'] = predict(1)
+def go():
+    return f15(G)
+=== partial-of-lambda-written: go
+import functools
+def go():
+    a = {'v': 0}
+    h = functools.partial(lambda q: q, a)
+    h()['v'] = predict(1)
+    return a['v']
+=== partial-of-held-lambda-written: go
+import functools
+def go():
+    a = {'v': 0}
+    f = lambda q: q
+    h = functools.partial(f, a)
+    h()['v'] = predict(1)
+    return a['v']
+=== partial-of-lambda-given-on: go
+import functools
+def f7(a6):
+    a6['v'] = predict(1)
+def go():
+    a = {'v': 0}
+    h = functools.partial(lambda q: q, a)
+    f7(h())
+    return a['v']

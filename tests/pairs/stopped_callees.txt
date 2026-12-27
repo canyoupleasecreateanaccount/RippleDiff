@@ -1,0 +1,151 @@
+Changed functions that stop before finishing: their callers are not the same.
+=== base m.py
+import requests
+
+
+def limit():
+    return 1
+
+
+def job(x: int):
+    if eval("x"):
+        requests.post("a", json=limit())
+
+
+def job2(x: int):
+    return eval("x") + limit()
+
+
+def helper(x: int):
+    return eval("x")
+
+
+def main1(x: int):
+    job(x)
+    return 1
+
+
+def main2(x: int):
+    requests.post("b", json=job2(x))
+    return 1
+
+
+def main3(x: int):
+    y = helper(x)
+    requests.post("b", json=y)
+    return limit() > 5
+
+
+def main4(x: int):
+    job2(x)
+    return 1
+
+
+def main5(x: int):
+    y = helper(x)
+    return y, limit()
+
+
+def main6(x: int):
+    y = helper(x)
+    if y > 3:
+        return limit()
+    return 0
+
+
+def main7(x: int):
+    y = helper(x)
+    limit()
+    return y
+
+
+def main8(x: int):
+    print(job2(x))
+    return 1
+
+
+def main9(x: int):
+    y = helper(x)
+    limit()
+    return {"a": y}
+=== head m.py
+import requests
+
+
+def limit():
+    return 2
+
+
+def job(x: int):
+    if eval("x"):
+        requests.post("a", json=limit())
+
+
+def job2(x: int):
+    return eval("x") + limit()
+
+
+def helper(x: int):
+    return eval("x")
+
+
+def main1(x: int):
+    job(x)
+    return 1
+
+
+def main2(x: int):
+    requests.post("b", json=job2(x))
+    return 1
+
+
+def main3(x: int):
+    y = helper(x)
+    requests.post("b", json=y)
+    return limit() > 5
+
+
+def main4(x: int):
+    job2(x)
+    return 1
+
+
+def main5(x: int):
+    y = helper(x)
+    return y, limit()
+
+
+def main6(x: int):
+    y = helper(x)
+    if y > 3:
+        return limit()
+    return 0
+
+
+def main7(x: int):
+    y = helper(x)
+    limit()
+    return y
+
+
+def main8(x: int):
+    print(job2(x))
+    return 1
+
+
+def main9(x: int):
+    y = helper(x)
+    limit()
+    return {"a": y}
+=== expect
+m.job: unknown
+m.job2: unknown
+m.main1: same unknown
+m.main2: same unknown
+m.main3: same unknown
+m.main4: same
+m.main5: output_changed unknown
+m.main6: same same_error unknown
+m.main7: same unknown
+m.main8: same
+m.main9: same unknown

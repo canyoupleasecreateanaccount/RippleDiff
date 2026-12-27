@@ -1,0 +1,248 @@
+Outside values compared with objects that classes and modules hold; `in` and loops over objects of the code.
+=== base m.py
+from collections.abc import MutableSequence
+
+import shop
+
+
+def limit():
+    return 1
+
+
+class Mode:
+    def __init__(self, name):
+        self.name = name
+
+
+Mode.FAST = Mode("fast")
+Mode.SAFE = Mode("safe")
+DEFAULT = Mode("default")
+
+
+class Rows(MutableSequence):
+    def __init__(self, items=()):
+        self.items = list(items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    def __len__(self):
+        return len(self.items)
+
+    def __setitem__(self, i, v):
+        self.items[i] = v
+
+    def __delitem__(self, i):
+        del self.items[i]
+
+    def insert(self, i, v):
+        self.items.insert(i, v)
+
+
+class Odd:
+    def __contains__(self, x):
+        return x == 3
+
+
+class Page(shop.Panel):
+    def __init__(self):
+        super().__init__()
+        self.count = 2
+
+    def total(self):
+        n = 0
+        for part in self:
+            n += part.size * limit()
+        return n
+
+
+def by_mode():
+    mode = shop.mode()
+    if mode == Mode.FAST:
+        return limit()
+    if mode is Mode.SAFE:
+        return limit() * 10
+    if mode != DEFAULT:
+        return 0
+    return limit() + 100
+
+
+def one_of():
+    return shop.mode() in (Mode.FAST, Mode.SAFE), limit()
+
+
+def none_then_mode():
+    mode = shop.mode()
+    if mode is Mode.FAST:
+        return 7 if mode is None else limit()
+    return 5
+
+
+def function_or_class():
+    x = shop.mode()
+    if x is one_of:
+        return 1
+    if x is Mode:
+        return limit()
+    return 3
+
+
+def new_object():
+    return shop.mode() == Mode("fast"), limit()
+
+
+def in_nothing():
+    return shop.mode() in Rows(), limit()
+
+
+def in_rows():
+    return shop.mode() in Rows(["a"]), limit()
+
+
+def in_odd():
+    return shop.mode() in Odd(), limit()
+
+
+def parts():
+    return Page().total()
+
+
+def listed():
+    return list(Page()), limit()
+
+
+def is_a_list():
+    page = Page()
+    if isinstance(page, list):
+        return 0
+    return page.count * limit()
+=== head m.py
+from collections.abc import MutableSequence
+
+import shop
+
+
+def limit():
+    return 2
+
+
+class Mode:
+    def __init__(self, name):
+        self.name = name
+
+
+Mode.FAST = Mode("fast")
+Mode.SAFE = Mode("safe")
+DEFAULT = Mode("default")
+
+
+class Rows(MutableSequence):
+    def __init__(self, items=()):
+        self.items = list(items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    def __len__(self):
+        return len(self.items)
+
+    def __setitem__(self, i, v):
+        self.items[i] = v
+
+    def __delitem__(self, i):
+        del self.items[i]
+
+    def insert(self, i, v):
+        self.items.insert(i, v)
+
+
+class Odd:
+    def __contains__(self, x):
+        return x == 3
+
+
+class Page(shop.Panel):
+    def __init__(self):
+        super().__init__()
+        self.count = 2
+
+    def total(self):
+        n = 0
+        for part in self:
+            n += part.size * limit()
+        return n
+
+
+def by_mode():
+    mode = shop.mode()
+    if mode == Mode.FAST:
+        return limit()
+    if mode is Mode.SAFE:
+        return limit() * 10
+    if mode != DEFAULT:
+        return 0
+    return limit() + 100
+
+
+def one_of():
+    return shop.mode() in (Mode.FAST, Mode.SAFE), limit()
+
+
+def none_then_mode():
+    mode = shop.mode()
+    if mode is Mode.FAST:
+        return 7 if mode is None else limit()
+    return 5
+
+
+def function_or_class():
+    x = shop.mode()
+    if x is one_of:
+        return 1
+    if x is Mode:
+        return limit()
+    return 3
+
+
+def new_object():
+    return shop.mode() == Mode("fast"), limit()
+
+
+def in_nothing():
+    return shop.mode() in Rows(), limit()
+
+
+def in_rows():
+    return shop.mode() in Rows(["a"]), limit()
+
+
+def in_odd():
+    return shop.mode() in Odd(), limit()
+
+
+def parts():
+    return Page().total()
+
+
+def listed():
+    return list(Page()), limit()
+
+
+def is_a_list():
+    page = Page()
+    if isinstance(page, list):
+        return 0
+    return page.count * limit()
+=== expect
+m.Page.total: same output_changed
+m.by_mode: same output_changed
+m.one_of: output_changed
+m.none_then_mode: same output_changed
+m.function_or_class: same output_changed
+m.new_object: unknown
+m.in_nothing: output_changed
+m.in_rows: output_changed
+m.in_odd: output_changed
+m.parts: same output_changed
+m.listed: output_changed
+m.is_a_list: same output_changed

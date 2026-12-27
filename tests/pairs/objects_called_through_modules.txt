@@ -1,0 +1,281 @@
+Objects the import calls through their module.
+=== base dep.py
+class Call:
+    def __init__(self):
+        self.items = []
+        self.names = ("a",)
+
+    def __call__(self, f):
+        self.items.append(f.__name__)
+        return f
+
+
+class Named:
+    def __init__(self):
+        self.last = "none"
+
+    def __call__(self, name):
+        def deco(f):
+            self.last = name
+            return f
+        return deco
+
+
+class Holder:
+    def __init__(self):
+        self.inner = Call()
+        self.box = [1]
+
+    def boxed(self, f):
+        x = self.box
+        x.append(2)
+        return f
+
+    def looped(self, f):
+        for b in [self.box]:
+            b.append(3)
+        return f
+
+    def lam(self, f):
+        g = lambda: self.box.append(4)
+        g()
+        return f
+
+    def setter(self, f):
+        self.val = 5
+        return f
+
+    @property
+    def val(self):
+        return len(self.box)
+
+    @val.setter
+    def val(self, v):
+        self.box = [v]
+
+    def run_cb(self, f):
+        self.cb = lambda: self.box.append(6)
+        self.cb()
+        return f
+
+
+def bump(obj, f):
+    obj.box.append(7)
+    return f
+
+
+class Outer(Holder):
+    def through(self, f):
+        return bump(self, f)
+
+    def through2(self, f):
+        return super().boxed(f)
+
+
+c1 = Call()
+c2 = Call()
+n1 = Named()
+n2 = Named()
+h1 = Holder()
+h2 = Holder()
+h3 = Holder()
+h4 = Holder()
+h5 = Holder()
+h6 = Holder()
+o1 = Outer()
+o2 = Outer()
+=== base m.py
+import dep
+from dep import c1, n1
+
+
+@dep.c2
+def g1():
+    return 1
+
+
+@c1
+def g2():
+    return 1
+
+
+@dep.n2("z")
+def g3():
+    return 1
+
+
+@n1("y")
+def g4():
+    return 1
+
+
+@dep.h1.inner
+def g5():
+    return 1
+
+
+@dep.h2.boxed
+@dep.h3.looped
+@dep.h4.lam
+@dep.h5.setter
+@dep.h6.run_cb
+@dep.o1.through
+@dep.o2.through2
+def g6():
+    return 1
+
+
+def e1():
+    return dep.c2.items, dep.c2.names, limit()
+
+
+def e2():
+    return c1.items, c1.names, limit()
+
+
+def e3():
+    return dep.n2.last, limit()
+
+
+def e4():
+    return n1.last, limit()
+
+
+def e5():
+    return dep.h1.inner.items, dep.h1.box, limit()
+
+
+def e6():
+    return dep.h2.box, limit()
+
+
+def e7():
+    return dep.h3.box, limit()
+
+
+def e8():
+    return dep.h4.box, limit()
+
+
+def e9():
+    return dep.h5.box, limit()
+
+
+def e10():
+    return dep.h6.box, limit()
+
+
+def e11():
+    return dep.o1.box, limit()
+
+
+def e12():
+    return dep.o2.box, limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import dep
+from dep import c1, n1
+
+
+@dep.c2
+def g1():
+    return 1
+
+
+@c1
+def g2():
+    return 1
+
+
+@dep.n2("z")
+def g3():
+    return 1
+
+
+@n1("y")
+def g4():
+    return 1
+
+
+@dep.h1.inner
+def g5():
+    return 1
+
+
+@dep.h2.boxed
+@dep.h3.looped
+@dep.h4.lam
+@dep.h5.setter
+@dep.h6.run_cb
+@dep.o1.through
+@dep.o2.through2
+def g6():
+    return 1
+
+
+def e1():
+    return dep.c2.items, dep.c2.names, limit()
+
+
+def e2():
+    return c1.items, c1.names, limit()
+
+
+def e3():
+    return dep.n2.last, limit()
+
+
+def e4():
+    return n1.last, limit()
+
+
+def e5():
+    return dep.h1.inner.items, dep.h1.box, limit()
+
+
+def e6():
+    return dep.h2.box, limit()
+
+
+def e7():
+    return dep.h3.box, limit()
+
+
+def e8():
+    return dep.h4.box, limit()
+
+
+def e9():
+    return dep.h5.box, limit()
+
+
+def e10():
+    return dep.h6.box, limit()
+
+
+def e11():
+    return dep.o1.box, limit()
+
+
+def e12():
+    return dep.o2.box, limit()
+
+
+def limit():
+    return 2
+=== expect
+m.e1: output_changed
+m.e2: output_changed
+m.e3: output_changed
+m.e4: output_changed
+m.e5: output_changed
+m.e6: output_changed
+m.e7: output_changed
+m.e8: output_changed
+m.e9: output_changed
+m.e10: output_changed
+m.e11: output_changed
+m.e12: output_changed

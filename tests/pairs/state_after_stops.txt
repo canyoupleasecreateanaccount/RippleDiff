@@ -1,0 +1,457 @@
+State of objects after a function that is the same in both versions stopped: only what it may still change is not known.
+=== base m.py
+import ext
+import threading
+
+
+def limit():
+    return 1
+
+
+def stop(k):
+    if "%*d" % (5, k) > "3":
+        return 1
+    return 2
+
+
+class Tool:
+    def __init__(self, n: int):
+        self.n = n
+
+
+class Base:
+    def __init__(self, k: int):
+        self.k = k
+        self.items = []
+        self.tools = [Tool(1)]
+        self.db = ext.connect(k)
+        self.lock = threading.Lock()
+        self.last = None
+
+    def collect(self):
+        out = []
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        for t in self.tools:
+            out.append(t)
+        return out
+
+    def locked(self):
+        with self.lock:
+            if "%*d" % (5, self.k) > "3":
+                return 5
+
+    def save(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        with self.db:
+            self.db.create([self.items, self])
+
+    def cursor(self):
+        cur = self.db.cursor()
+        yield cur
+
+    def write(self, x):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        for cur in self.cursor():
+            cur.execute(self, x)
+
+    def rebind(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        c = self.tools
+        self.tools = []
+        c.append(1)
+
+    def alias(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        for t in self.tools:
+            t.n = 5
+
+    def keep(self, x):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        self.last = x
+        self.last.n = 5
+
+    def give(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        ext.register(self.collect)
+
+    def drop(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        del self.last
+
+    def fresh_item(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        out = []
+        out.append(self.tools[0])
+        out[0].n = 7
+
+    def hook(self):
+        return 1
+
+    def runs(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        self.hook()
+
+
+class Sub(Base):
+    def hook(self):
+        self.k = 9
+
+
+def k1(k: int):
+    limit()
+    b = Base(k)
+    b.collect()
+    return b.k, len(b.items), len(b.tools)
+
+
+def k2(k: int):
+    limit()
+    b = Base(k)
+    b.locked()
+    return b.k, len(b.items)
+
+
+def k3(k: int):
+    limit()
+    b = Base(k)
+    b.save()
+    return b.k, len(b.items)
+
+
+def k4(k: int):
+    limit()
+    b = Base(k)
+    t = Tool(3)
+    b.write(t)
+    return b.k, len(b.items), t.n
+
+
+def k5(k: int):
+    limit()
+    b = Base(k)
+    ts = b.tools
+    b.rebind()
+    return b.k, len(ts)
+
+
+def k6(k: int):
+    limit()
+    b = Base(k)
+    b.alias()
+    return b.k, len(b.items)
+
+
+def k7(k: int):
+    limit()
+    b = Base(k)
+    b.alias()
+    return b.tools[0].n
+
+
+def k8(k: int):
+    limit()
+    b = Base(k)
+    t = Tool(3)
+    b.keep(t)
+    return t.n
+
+
+def k9(k: int):
+    limit()
+    b = Base(k)
+    b.give()
+    return b.k
+
+
+def k10(k: int):
+    limit()
+    b = Base(k)
+    b.drop()
+    return b.k
+
+
+def k11(k: int):
+    limit()
+    b = Base(k)
+    b.fresh_item()
+    return b.k
+
+
+def k12(k: int):
+    limit()
+    b = Base(k)
+    b.fresh_item()
+    return b.tools[0].n
+
+
+def k13(k: int):
+    limit()
+    b = Base(k)
+    b.runs()
+    return b.k
+
+
+def k14(k: int):
+    limit()
+    b = Sub(k)
+    b.runs()
+    return b.k
+
+
+def grow(seen, k):
+    if "%*d" % (5, k) > "3":
+        return 5
+    seen.add(k)
+
+
+def k15(k: int):
+    limit()
+    seen = {100}
+    grow(seen, k)
+    return len(seen)
+=== head m.py
+import ext
+import threading
+
+
+def limit():
+    return 2
+
+
+def stop(k):
+    if "%*d" % (5, k) > "3":
+        return 1
+    return 2
+
+
+class Tool:
+    def __init__(self, n: int):
+        self.n = n
+
+
+class Base:
+    def __init__(self, k: int):
+        self.k = k
+        self.items = []
+        self.tools = [Tool(1)]
+        self.db = ext.connect(k)
+        self.lock = threading.Lock()
+        self.last = None
+
+    def collect(self):
+        out = []
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        for t in self.tools:
+            out.append(t)
+        return out
+
+    def locked(self):
+        with self.lock:
+            if "%*d" % (5, self.k) > "3":
+                return 5
+
+    def save(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        with self.db:
+            self.db.create([self.items, self])
+
+    def cursor(self):
+        cur = self.db.cursor()
+        yield cur
+
+    def write(self, x):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        for cur in self.cursor():
+            cur.execute(self, x)
+
+    def rebind(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        c = self.tools
+        self.tools = []
+        c.append(1)
+
+    def alias(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        for t in self.tools:
+            t.n = 5
+
+    def keep(self, x):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        self.last = x
+        self.last.n = 5
+
+    def give(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        ext.register(self.collect)
+
+    def drop(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        del self.last
+
+    def fresh_item(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        out = []
+        out.append(self.tools[0])
+        out[0].n = 7
+
+    def hook(self):
+        return 1
+
+    def runs(self):
+        if "%*d" % (5, self.k) > "3":
+            return 5
+        self.hook()
+
+
+class Sub(Base):
+    def hook(self):
+        self.k = 9
+
+
+def k1(k: int):
+    limit()
+    b = Base(k)
+    b.collect()
+    return b.k, len(b.items), len(b.tools)
+
+
+def k2(k: int):
+    limit()
+    b = Base(k)
+    b.locked()
+    return b.k, len(b.items)
+
+
+def k3(k: int):
+    limit()
+    b = Base(k)
+    b.save()
+    return b.k, len(b.items)
+
+
+def k4(k: int):
+    limit()
+    b = Base(k)
+    t = Tool(3)
+    b.write(t)
+    return b.k, len(b.items), t.n
+
+
+def k5(k: int):
+    limit()
+    b = Base(k)
+    ts = b.tools
+    b.rebind()
+    return b.k, len(ts)
+
+
+def k6(k: int):
+    limit()
+    b = Base(k)
+    b.alias()
+    return b.k, len(b.items)
+
+
+def k7(k: int):
+    limit()
+    b = Base(k)
+    b.alias()
+    return b.tools[0].n
+
+
+def k8(k: int):
+    limit()
+    b = Base(k)
+    t = Tool(3)
+    b.keep(t)
+    return t.n
+
+
+def k9(k: int):
+    limit()
+    b = Base(k)
+    b.give()
+    return b.k
+
+
+def k10(k: int):
+    limit()
+    b = Base(k)
+    b.drop()
+    return b.k
+
+
+def k11(k: int):
+    limit()
+    b = Base(k)
+    b.fresh_item()
+    return b.k
+
+
+def k12(k: int):
+    limit()
+    b = Base(k)
+    b.fresh_item()
+    return b.tools[0].n
+
+
+def k13(k: int):
+    limit()
+    b = Base(k)
+    b.runs()
+    return b.k
+
+
+def k14(k: int):
+    limit()
+    b = Sub(k)
+    b.runs()
+    return b.k
+
+
+def grow(seen, k):
+    if "%*d" % (5, k) > "3":
+        return 5
+    seen.add(k)
+
+
+def k15(k: int):
+    limit()
+    seen = {100}
+    grow(seen, k)
+    return len(seen)
+=== expect
+m.k1: same
+m.k2: same
+m.k3: same
+m.k4: same
+m.k5: same unknown
+m.k6: same
+m.k7: same unknown
+m.k8: same unknown
+m.k9: same
+m.k10: same
+m.k11: same
+m.k12: same unknown
+m.k13: same
+m.k14: same
+m.k15: same unknown

@@ -1,0 +1,307 @@
+Functions reached through `functools.singledispatch`, through wrappers from
+`functools`, and through names the import binds more than once.
+(See `ways_to_write.txt` for the format.)
+
+=== dispatched-s1: _text go
+from functools import singledispatch
+@singledispatch
+def show(x):
+    return 0
+@show.register(str)
+def _text(x):
+    return predict(1)
+def go(x):
+    return show(x)
+
+=== dispatched-s2: _#2 go
+from functools import singledispatch
+@singledispatch
+def show(x):
+    return 0
+@show.register
+def _(x: int):
+    return 1
+@show.register
+def _(x: str):
+    return predict(1)
+def go(x):
+    return show(x)
+
+=== dispatched-s3: W._ go
+from functools import singledispatchmethod
+class W:
+    @singledispatchmethod
+    def f(self, x):
+        return 0
+    @f.register
+    def _(self, x: str):
+        return predict(1)
+def go(x):
+    return W().f(x)
+
+=== dispatched-s4: imp go
+from functools import singledispatch
+@singledispatch
+def show(x):
+    return 0
+def imp(x):
+    return predict(1)
+show.register(str, imp)
+def go(x):
+    return show(x)
+
+=== dispatched-s5: imp go
+from functools import singledispatch
+def base(x):
+    return 0
+show = singledispatch(base)
+@show.register(str)
+def imp(x):
+    return predict(1)
+def go(x):
+    return show(x)
+
+=== dispatched-e1: go show
+from x import deco
+@deco
+def show(x):
+    return predict(x)
+def go(x):
+    return show(x)
+
+=== dispatched-e2: go show
+from functools import lru_cache
+@lru_cache
+def show(x):
+    return predict(x)
+def go(x):
+    return show(x)
+
+=== dispatched-e3: go show
+from functools import singledispatch
+@singledispatch
+def show(x):
+    return predict(x)
+def go(x):
+    return show(x)
+
+=== dispatched-e4: go show
+from functools import singledispatch
+def show(x):
+    return predict(x)
+show = singledispatch(show)
+def go(x):
+    return show(x)
+
+=== dispatched-e5: W.f go
+from functools import singledispatchmethod
+class W:
+    @singledispatchmethod
+    def f(self, x):
+        return predict(1)
+def go(x):
+    return W().f(x)
+
+=== dispatched-v1: go work
+import functools
+def work(x):
+    return predict(x)
+run = functools.lru_cache(work)
+def go(x):
+    return run(x)
+
+=== dispatched-v2: go work
+import functools
+def work(x):
+    return predict(x)
+run = functools.lru_cache(maxsize=None)(work)
+def go(x):
+    return run(x)
+
+=== dispatched-v3: go work
+import functools
+def base(x):
+    return 1
+def work(x):
+    return predict(x)
+run = functools.singledispatch(base)
+run.register(int, work)
+def go(x):
+    return run(x)
+
+=== dispatched-v4: go base
+import functools
+def base(x):
+    return predict(x)
+run = functools.singledispatch(base)
+def go(x):
+    return run(x)
+
+=== wrapped-w1: go work
+import numba
+def work(x):
+    return predict(x)
+run = numba.jit(work)
+def go(x):
+    return run(x)
+
+=== wrapped-w2: go work
+from numba import jit
+def work(x):
+    return predict(x)
+run = jit(nopython=True)(work)
+def go(x):
+    return run(x)
+
+=== wrapped-w3: go work
+import contextlib
+def work(x):
+    yield predict(x)
+run = contextlib.contextmanager(work)
+def go(x):
+    with run(x) as y:
+        return y
+
+=== wrapped-w4: go work
+import functools
+def base(x):
+    return 1
+def work(x):
+    return predict(x)
+run = functools.wraps(base)(work)
+def go(x):
+    return run(x)
+
+=== wrapped-w5: go work
+import functools
+def work(x):
+    return predict(x)
+run = functools.cache(work)
+def go(x):
+    return run(x)
+
+=== wrapped-w6: go work
+import functools
+def work(x):
+    return predict(x)
+TABLE = {"a": functools.cache(work)}
+def go(x):
+    return TABLE["a"](x)
+
+=== wrapped-w7: go work
+import atexit
+def work(x):
+    return predict(x)
+run = atexit.register(work)
+def go(x):
+    return run(x)
+
+=== wrapped-w8: go work
+import asyncio
+def work(x):
+    return predict(x)
+run = asyncio.coroutine(work)
+def go(x):
+    return run(x)
+
+=== rebound-r1: f go twice.run
+def f(x):
+    return predict(x)
+def twice(fn):
+    def run(*a):
+        return [fn(*a), fn(*a)]
+    return run
+f = twice(f)
+def go(x):
+    return f(x)
+
+=== rebound-r2: k k#2 go
+def k(x):
+    return predict(x)
+old_k = k
+def k(x):
+    return old_k(x) + 10
+def go(x):
+    return k(x)
+
+=== rebound-r3: k#2 go
+def k(x):
+    return 0
+def k(x):
+    return predict(x)
+def go(x):
+    return k(x)
+
+=== rebound-r6: go h twice.run
+def h(x):
+    return predict(x)
+def twice(fn):
+    def run(*a):
+        return [fn(*a), fn(*a)]
+    return run
+hh = twice(h)
+def go(x):
+    return hh(x)
+
+=== rebound-r7: j#2 go
+def j(x):
+    return 1
+if True:
+    def j(x):
+        return predict(x)
+def go(x):
+    return j(x)
+
+=== rebound-r8: j go
+try:
+    import numpy
+    def j(x):
+        return predict(x)
+except ImportError:
+    def j(x):
+        return 0
+def go(x):
+    return j(x)
+
+=== rebound-r9: go m
+class A:
+    def m(self, x):
+        return 0
+def m(self, x):
+    return predict(x)
+A.m = m
+def go(x):
+    return A().m(x)
+
+=== rebound-t1: go
+i = lambda x: predict(x)
+def go(x):
+    return i(x)
+
+=== rebound-t2: _new go
+def i(x):
+    return 1
+def _new(x):
+    return predict(x)
+i = _new
+def go(x):
+    return i(x)
+
+=== rebound-t5: go
+class A:
+    def f(self, x):
+        return 1
+    f = lambda self, x: predict(x)
+def go(x):
+    return A().f(x)
+
+=== rebound-t6: _f go
+class A:
+    def f(self, x):
+        return 1
+def _f(self, x):
+    return predict(x)
+class B(A):
+    f = _f
+def go(x):
+    return B().f(x)

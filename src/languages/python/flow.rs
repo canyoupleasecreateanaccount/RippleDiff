@@ -29,8 +29,9 @@ use ruff_python_ast::{AnyNodeRef, Expr, ExprContext, Pattern, Stmt, StmtFunction
 use ruff_text_size::{Ranged, TextRange};
 
 use super::ParsedModule;
+use super::implicit::{self, Part};
 use super::paths::find_path;
-use crate::analysis::value::HeldWrite;
+use crate::analysis::value::{HeldWrite, WriteGap};
 use crate::model::Span;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,18 +76,24 @@ pub struct FlowEdge {
     pub slot: Option<String>,
 }
 
+/// The start of the slots of `FunctionFlow::operands`.
+pub const OPERAND: &str = "operand[";
+
 #[derive(Debug, Default)]
 pub struct FunctionFlow {
     pub nodes: BTreeMap<String, FlowNode>,
     pub edges: BTreeSet<FlowEdge>,
     /// Parameters in binding order: positional-only, positional, *args,
     /// keyword-only, **kwargs. (name, node id, kind)
-    pub params: Vec<(String, String, ParamKind)>,
+    pub params: Vec<Param>,
     pub incomplete: BTreeSet<String>,
     pub approximations: BTreeSet<String>,
     /// Value nodes written to an attribute or item: a value that reaches
     /// one goes on in state the flow does not follow.
     pub escapes: BTreeSet<String>,
+    /// Why, for those of `escapes` that are not into another object
+    /// (`WriteGap::OtherObject`).
+    pub escape_kinds: BTreeMap<String, WriteGap>,
     /// Writes into attributes of the first parameter (`self.total = v`) or
     /// into the objects they hold (`self.items[k] = v`,
     /// `self.items.append(v)`), for linking them to the reads of the
@@ -106,9 +113,18 @@ pub struct FunctionFlow {
     /// (`d.append(v)`): one that cannot be followed back is no escape, as
     /// such a call on any other object is not.
     pub added_writes: BTreeSet<String>,
+    /// Values a method adds to an object the builder does not follow
+    /// (`rows[0].append(v)`): see `FlowGraph::added_escapes`.
+    pub added_escapes: BTreeSet<String>,
+    /// The parameters of lambdas, by what reads the lambda (a call node with
+    /// the argument slot, or a value node) and its offset.
+    pub lambdas: BTreeMap<(String, Option<String>, u32), Vec<Param>>,
+    /// See `FlowGraph::raised`.
+    pub raised: BTreeSet<String>,
     /// Arguments (call node, slot) that are the name of an object no other
     /// code holds a reference to before the call: a container the function
-    /// made, or the object a parameter gives (with the parameter node).
+    /// made, or the object a parameter gives (with the parameter node); or
+    /// a new container made in the argument itself (`f({"k": v})`).
     pub owned_args: BTreeMap<(String, String), Option<String>>,
     /// Arguments (call node, slot) that give the object an attribute or a
     /// module-level name holds, or an object in it (`fill(self.store, n)`,
@@ -125,6 +141,19 @@ pub struct FunctionFlow {
     /// (see `fresh_return`); otherwise the flow stops at them, as at
     /// `escapes`.
     pub held_writes: Vec<HeldWrite>,
+    /// Escapes written into a container a reference to which was given only
+    /// to calls (`f(d); d[k] = v`), with the write and those calls (`call
+    /// id\tslot\tawaited`): followed when no callee keeps one (see
+    /// `param_keeps`).
+    pub kept_escapes: Vec<(String, String, BTreeSet<String>)>,
+    /// Parameter nodes, each with the calls (as in `kept_escapes`) it is
+    /// given to when only they may keep a reference to its object after
+    /// the function returns, or `None` when other code may.
+    pub param_keeps: Vec<(String, Option<BTreeSet<String>>)>,
+    /// What the implicit calls in the function (`a + b`, `rate.value`) are
+    /// given: by the source of each and the node that reads what it gives,
+    /// the slots of the links to that node from the values of its parts.
+    pub operands: BTreeMap<(u32, u32, String), Vec<(Part, String)>>,
     /// Reads of names that are not local to the function (module-level
     /// names, or names of an enclosing function in a nested one).
     pub global_reads: Vec<GlobalRead>,
@@ -143,6 +172,24 @@ pub struct FunctionFlow {
     /// it and in the functions nested there, when all are known (see
     /// `nonlocal_links` in the adapter); an escape otherwise.
     pub nonlocal_writes: Vec<(String, String)>,
+    /// Names of the function that code nested in it uses, with every node
+    /// that gives one its value: they flow to the reads there (see
+    /// `closure_links` in the adapter).
+    pub captured_defs: BTreeMap<String, BTreeSet<String>>,
+    /// Arguments that are a name or an attribute (`pool.submit(work, n)`),
+    /// as written, by (call node, slot): some name functions the call hands
+    /// the other arguments to (see `handed_links` in the adapter).
+    pub named_args: BTreeMap<(String, String), String>,
+    /// Arguments that may be a method of an object, or an object that is
+    /// called (`pool.submit(client.fetch, url)`), by (call node, slot): the
+    /// name of the attribute, if the argument is one, and whether the call
+    /// calls what it gets there.
+    pub held_args: BTreeMap<(String, String), (Option<String>, bool)>,
+    /// Arguments that are a display (`args=(a, b)`): (call node, slot).
+    pub packed_args: BTreeSet<(String, String)>,
+    /// Edges into parameters of functions nested in this one, from what
+    /// their defaults read.
+    pub nested_defaults: Vec<(String, String)>,
     /// Reads of the names functions nested in this one declare `nonlocal`,
     /// and of the names this one declares `nonlocal`.
     pub closure_reads: Vec<GlobalRead>,
@@ -150,6 +197,14 @@ pub struct FunctionFlow {
     /// offsets of every read of each in the whole body, nested functions
     /// included.
     pub nonlocal_names: BTreeMap<String, Vec<u32>>,
+    /// Only in a recorded flow (see `build_recorded`): every read of a name
+    /// whose value a node uses (offset, that node, argument slot).
+    pub name_uses: Vec<(u32, String, Option<String>)>,
+    /// Only in a recorded flow: calls by their offset.
+    pub calls_at: Vec<(u32, String, Option<String>)>,
+    /// Only in a recorded flow: what each node is written to (node, source
+    /// range of the assignment target), and each value node's own range.
+    pub written: Vec<(String, TextRange)>,
 }
 
 /// A read of a name that is not local to the function.
@@ -231,6 +286,9 @@ pub struct SelfWrite {
     /// the object itself (`self.items[k] = v`), 1 for an item or attribute
     /// of it (`self.items[k][j] = v`), and so on.
     pub depth: usize,
+    /// Written through another object whose class is known (`x.total = v`
+    /// after `x = Totals()`, or with `x: Totals`): that class, as written.
+    pub receiver: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -243,11 +301,22 @@ pub struct AttrRead {
     /// The node that uses the value read, with the argument slot.
     pub consumer: Option<String>,
     pub slot: Option<String>,
+    /// The class the object read from is an instance of, as written where
+    /// the name was bound (see `annotated_class`, `constructed_class`).
+    pub receiver: Option<String>,
+    /// That object is the one a parameter gives.
+    pub given: bool,
+    /// By computed name: what is known of it.
+    pub like: Option<super::names::Like>,
 }
 
 /// The attribute of a read by computed name (`vars(x)`, `getattr(x, name)`):
 /// any attribute.
 pub const ANY_ATTRIBUTE: &str = "*";
+
+/// The attribute of a read of every field of an object (see
+/// `whole_object`).
+pub const WHOLE_OBJECT: &str = "**";
 
 /// Reason for a write into an attribute or item; where it matters is told
 /// by `FunctionFlow::escapes`.
@@ -269,6 +338,9 @@ pub enum ParamKind {
     KeywordOnly,
     VarKwargs,
 }
+
+/// A parameter: name, node id, kind.
+pub type Param = (String, String, ParamKind);
 
 type State = BTreeMap<String, BTreeSet<String>>;
 
@@ -295,26 +367,98 @@ impl<'a> Visitor<'a> for ChildExprs<'a> {
     }
 }
 
-fn child_exprs(expr: &Expr) -> Vec<&Expr> {
+pub(super) fn child_exprs(expr: &Expr) -> Vec<&Expr> {
     let mut c = ChildExprs(Vec::new());
     walk_expr(&mut c, expr);
     c.0
 }
 
-/// Assignment expressions in evaluation order (inner ones first), not
-/// those in a lambda, which bind in the lambda's own scope.
-struct NamedExprs<'a>(Vec<&'a ruff_python_ast::ExprNamed>);
+/// The generators of a comprehension.
+fn generators_of(expr: &Expr) -> &[ruff_python_ast::Comprehension] {
+    match expr {
+        Expr::ListComp(c) => &c.generators,
+        Expr::SetComp(c) => &c.generators,
+        Expr::DictComp(c) => &c.generators,
+        Expr::Generator(c) => &c.generators,
+        _ => &[],
+    }
+}
+
+/// The names a target binds.
+pub(crate) fn target_names<'m>(t: &'m Expr, out: &mut Vec<&'m str>) {
+    match t {
+        Expr::Name(n) => out.push(n.id.as_str()),
+        Expr::Tuple(t) => t.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::List(l) => l.elts.iter().for_each(|e| target_names(e, out)),
+        Expr::Starred(s) => target_names(&s.value, out),
+        _ => {}
+    }
+}
+
+/// The names read in the calls of an expression.
+#[derive(Default)]
+struct GivenNames<'a> {
+    names: BTreeSet<&'a str>,
+    calls: usize,
+}
+
+impl<'a> Visitor<'a> for GivenNames<'a> {
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        match expr {
+            Expr::Name(n) if self.calls > 0 => {
+                self.names.insert(n.id.as_str());
+            }
+            Expr::Call(_) => {
+                self.calls += 1;
+                walk_expr(self, expr);
+                self.calls -= 1;
+            }
+            _ => walk_expr(self, expr),
+        }
+    }
+}
+
+/// Assignment expressions in evaluation order (inner ones first), with the
+/// comprehensions each is in, but not those in the body of a lambda, which
+/// bind in the lambda's own scope.
+#[derive(Default)]
+struct NamedExprs<'a> {
+    found: Vec<(&'a ruff_python_ast::ExprNamed, Vec<&'a Expr>)>,
+    within: Vec<&'a Expr>,
+}
 
 impl<'a> Visitor<'a> for NamedExprs<'a> {
     fn visit_expr(&mut self, expr: &'a Expr) {
-        if matches!(expr, Expr::Lambda(_)) {
-            return;
+        match expr {
+            Expr::Lambda(l) => {
+                let all = l
+                    .parameters
+                    .iter()
+                    .flat_map(|p| p.iter_non_variadic_params());
+                all.filter_map(|p| p.default.as_deref())
+                    .for_each(|d| self.visit_expr(d));
+            }
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                self.within.push(expr);
+                walk_expr(self, expr);
+                self.within.pop();
+            }
+            _ => walk_expr(self, expr),
         }
-        walk_expr(self, expr);
         if let Expr::Named(n) = expr {
-            self.0.push(n);
+            self.found.push((n, self.within.clone()));
         }
     }
+}
+
+/// What the body of a class assigns that is no literal.
+fn class_values(body: &[Stmt]) -> Vec<&Expr> {
+    let values = body.iter().filter_map(|s| match s {
+        Stmt::Assign(a) => Some(&*a.value),
+        Stmt::AnnAssign(a) => a.value.as_deref(),
+        _ => None,
+    });
+    values.filter(|v| !v.is_literal_expr()).collect()
 }
 
 /// The expressions a statement evaluates before anything else, where an
@@ -405,6 +549,314 @@ pub(super) enum Fresh {
     /// An array, a copy or anything else whose items may be views of it:
     /// only a few uses are known to keep no reference to it.
     Array,
+}
+
+/// The class an annotation names, as written (`Foo`, `models.Foo`, also
+/// `Optional[Foo]`, `Foo | None` and `"Foo"`): a name so annotated holds an
+/// instance of it. Whether the text names a class of the analyzed code is
+/// decided with the whole code (see `self_attributes` in the adapter).
+pub(super) fn annotated_class(e: &Expr) -> Option<String> {
+    use ruff_python_ast::Operator;
+    let none = |e: &Expr| matches!(e, Expr::NoneLiteral(_));
+    match e {
+        Expr::Name(_) | Expr::Attribute(_) => Some(super::enums::dotted(e)?.join(".")),
+        Expr::StringLiteral(s) => {
+            let text = s.value.to_str();
+            let part = |p: &str| {
+                p.chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && p.chars().all(|c| c.is_alphanumeric() || c == '_')
+            };
+            text.split('.').all(part).then(|| text.to_owned())
+        }
+        Expr::Subscript(s) if super::enums::dotted(&s.value)?.last() == Some(&"Optional") => {
+            annotated_class(&s.slice)
+        }
+        Expr::BinOp(b) if b.op == Operator::BitOr => match (none(&b.left), none(&b.right)) {
+            (true, false) => annotated_class(&b.right),
+            (false, true) => annotated_class(&b.left),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The container a `for` loop goes over the items of, and the name of
+/// its target that holds an item: `for row in rows` (also `sorted(rows)`,
+/// `reversed(rows)`, `list(rows)`, `rows.values()`), `for i, row in
+/// enumerate(rows)`, `for k, row in rows.items()`.
+fn loop_item_target<'e>(target: &'e Expr, iter: &'e Expr) -> Option<(&'e str, &'e str)> {
+    let name = |e: &'e Expr| match e {
+        Expr::Name(n) => Some(n.id.as_str()),
+        _ => None,
+    };
+    // The item is the whole target, or the second of two names.
+    let (source, pair) = match iter {
+        Expr::Name(n) => (n.id.as_str(), false),
+        Expr::Call(c) if c.arguments.keywords.is_empty() => {
+            match (c.func.as_ref(), c.arguments.args.as_ref()) {
+                (Expr::Name(f), [arg]) => match f.id.as_str() {
+                    "sorted" | "reversed" | "list" => (name(arg)?, false),
+                    "enumerate" => (name(arg)?, true),
+                    _ => return None,
+                },
+                (Expr::Attribute(a), []) => match a.attr.as_str() {
+                    "values" => (name(&a.value)?, false),
+                    "items" => (name(&a.value)?, true),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let row = match (target, pair) {
+        (Expr::Name(n), false) => n.id.as_str(),
+        (Expr::Tuple(t), true) => match t.elts.as_slice() {
+            [_, e] => name(e)?,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((source, row))
+}
+
+/// What a call names (`Foo(...)`, `models.Foo(...)`), as written: the class
+/// of the object it makes when it names a class.
+fn constructed_class(e: &Expr) -> Option<String> {
+    let Expr::Call(c) = e else { return None };
+    Some(super::enums::dotted(&c.func)?.join("."))
+}
+
+/// The object, the name and the value of a call that sets an attribute:
+/// `setattr(x, "rate", v)`, `object.__setattr__(x, "rate", v)`,
+/// `super().__setattr__("rate", v)`.
+pub(super) fn set_call(c: &ruff_python_ast::ExprCall) -> Option<[&Expr; 3]> {
+    let args = &*c.arguments.args;
+    if !c.arguments.keywords.is_empty() || args.iter().any(Expr::is_starred_expr) {
+        return None;
+    }
+    match (c.func.as_ref(), args) {
+        (Expr::Name(f), [x, name, v]) if f.id.as_str() == "setattr" => Some([x, name, v]),
+        (Expr::Attribute(a), [x, name, v]) if a.attr.as_str() == "__setattr__" => {
+            Some([x, name, v])
+        }
+        (Expr::Attribute(a), [name, v]) if a.attr.as_str() == "__setattr__" => {
+            Some([&a.value, name, v])
+        }
+        _ => None,
+    }
+}
+
+/// The object whose attributes `e` gives as a dict: `x.__dict__`, `vars(x)`.
+pub(super) fn attributes_of(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Attribute(a) if a.attr.as_str() == "__dict__" => Some(&a.value),
+        Expr::Call(c) => match (c.func.as_ref(), &*c.arguments.args) {
+            (Expr::Name(f), [x]) if f.id.as_str() == "vars" => Some(x),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The object a call gives every field of: `asdict(x)`, `x.model_dump()`;
+/// and whether the call says so only of an object of a known class.
+pub(super) fn whole_object(c: &ruff_python_ast::ExprCall) -> Option<(&Expr, bool)> {
+    let name = match c.func.as_ref() {
+        Expr::Name(f) => f.id.as_str(),
+        Expr::Attribute(m) => m.attr.as_str(),
+        _ => return None,
+    };
+    match (name, c.func.as_ref(), &*c.arguments.args) {
+        ("asdict" | "astuple", _, [x, ..]) => Some((x, false)),
+        ("model_dump" | "model_dump_json", Expr::Attribute(m), []) => Some((&m.value, false)),
+        ("dict" | "json", Expr::Attribute(m), []) => Some((&m.value, true)),
+        _ => None,
+    }
+}
+
+/// The object, the name and the default of a read of an attribute by name:
+/// `getattr(x, "rate", 0)`, `x.__getattribute__("rate")`,
+/// `object.__getattribute__(x, "rate")`.
+pub(super) fn get_call(c: &ruff_python_ast::ExprCall) -> Option<(&Expr, &Expr, Option<&Expr>)> {
+    match (c.func.as_ref(), &*c.arguments.args) {
+        (Expr::Name(f), [object, name, default @ ..]) if f.id.as_str() == "getattr" => {
+            Some((object, name, default.first()))
+        }
+        (Expr::Attribute(m), args) if m.attr.as_str() == "__getattribute__" => match args {
+            [name] => Some((&m.value, name, None)),
+            [object, name] => Some((object, name, None)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// An attribute the code sets on an object without naming it as one:
+/// `setattr(x, "rate", v)`, `vars(x)["rate"] = v`.
+pub(super) struct SetAttribute<'a> {
+    pub object: &'a Expr,
+    /// Absent: any.
+    pub name: Option<&'a str>,
+    pub value: Option<&'a Expr>,
+}
+
+/// Which uses of an object's attributes as a dict may set some: every
+/// expression is told to it before those in it (what a loop goes over by
+/// `reads`).
+#[derive(Default)]
+pub(super) struct DictUses {
+    /// Expressions whose use changes nothing in what they give.
+    only_read: crate::fast::HashSet<TextRange>,
+}
+
+impl DictUses {
+    /// The use of `e` changes nothing in what it gives.
+    pub fn reads(&mut self, e: &Expr) {
+        if attributes_of(e).is_some() {
+            self.only_read.insert(e.range());
+        }
+    }
+
+    /// What the expression sets, not those in it. `outside`: whether a
+    /// function is from outside the analyzed code.
+    pub fn expr<'a>(
+        &mut self,
+        e: &'a Expr,
+        outside: impl FnOnce(&Expr) -> bool,
+    ) -> Vec<SetAttribute<'a>> {
+        let mut out = Vec::new();
+        match e {
+            Expr::Call(c) => {
+                out = sets(c);
+                self.given(c, outside);
+            }
+            Expr::Subscript(s) => {
+                self.reads(&s.value);
+                if s.ctx == ruff_python_ast::ExprContext::Store
+                    && let Some(object) = attributes_of(&s.value)
+                {
+                    let name = text(&s.slice);
+                    out.push(SetAttribute {
+                        object,
+                        name,
+                        value: None,
+                    });
+                }
+            }
+            Expr::Compare(c) => c.operands.iter().for_each(|e| self.reads(e)),
+            // `{**vars(x)}`
+            Expr::Dict(d) => {
+                let spread = d.items.iter().filter(|i| i.key.is_none());
+                spread.for_each(|i| self.reads(&i.value));
+            }
+            Expr::FString(f) => {
+                for i in f.value.elements().filter_map(|e| e.as_interpolation()) {
+                    self.reads(&i.expression);
+                }
+            }
+            _ => {}
+        }
+        // `d = x.__dict__`, `fill(vars(x))`: other code may set any.
+        if let Some(object) = attributes_of(e)
+            && !self.only_read.contains(&e.range())
+        {
+            out.push(SetAttribute {
+                object,
+                name: None,
+                value: None,
+            });
+        }
+        out
+    }
+
+    /// What a call is called on and given.
+    fn given(&mut self, c: &ruff_python_ast::ExprCall, outside: impl FnOnce(&Expr) -> bool) {
+        let args = &c.arguments;
+        for k in args.keywords.iter().filter(|k| k.arg.is_none()) {
+            self.reads(&k.value);
+        }
+        let name = match c.func.as_ref() {
+            Expr::Name(n) => n.id.as_str(),
+            Expr::Attribute(m) => {
+                // What the method sets is in `sets`.
+                self.reads(&m.value);
+                m.attr.as_str()
+            }
+            _ => return,
+        };
+        let values = || {
+            args.args
+                .iter()
+                .chain(args.keywords.iter().map(|k| &k.value))
+        };
+        if values().any(|e| attributes_of(e).is_some())
+            && (super::sharing::keeps_nothing(name) || outside(&c.func))
+        {
+            values().for_each(|e| self.reads(e));
+        }
+    }
+}
+
+fn text(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::StringLiteral(s) => Some(s.value.to_str()),
+        _ => None,
+    }
+}
+
+/// The attributes a call sets: `setattr(x, "rate", v)`,
+/// `x.__dict__.update(rate=v)`, `vars(x).setdefault("rate", v)`.
+pub(super) fn sets(c: &ruff_python_ast::ExprCall) -> Vec<SetAttribute<'_>> {
+    let args = &c.arguments;
+    if let Some([object, name, v]) = set_call(c) {
+        let (name, value) = (text(name), Some(v));
+        return vec![SetAttribute {
+            object,
+            name,
+            value,
+        }];
+    }
+    let Expr::Attribute(m) = c.func.as_ref() else {
+        return Vec::new();
+    };
+    let Some(object) = attributes_of(&m.value) else {
+        return Vec::new();
+    };
+    let one = |name, value| SetAttribute {
+        object,
+        name,
+        value,
+    };
+    match (adder(m.attr.as_str()), &*args.args) {
+        (Some("setdefault" | "__setitem__"), [name, v]) => vec![one(text(name), Some(v))],
+        (Some("update" | "__ior__"), given) => {
+            let mut out: Vec<SetAttribute> = args
+                .keywords
+                .iter()
+                .map(|k| one(k.arg.as_ref().map(|n| n.as_str()), Some(&k.value)))
+                .collect();
+            for a in given {
+                match a {
+                    Expr::Dict(d) => out.extend(d.items.iter().map(|i| {
+                        let name = i.key.as_ref().and_then(text);
+                        one(name, Some(&i.value))
+                    })),
+                    _ => out.push(one(None, None)),
+                }
+            }
+            out
+        }
+        (Some(_), _) => vec![one(None, None)],
+        (None, _) => Vec::new(),
+    }
+}
+
+/// `super()`.
+pub(super) fn is_super(e: &Expr) -> bool {
+    matches!(e, Expr::Call(c) if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super"))
 }
 
 pub(super) fn fresh_kind(e: &Expr) -> Option<Fresh> {
@@ -498,11 +950,77 @@ enum Use<'e> {
     Keep,
     /// An item is read (`d[k]`).
     Item,
-    /// A method is called (`d.get(k)`); whether the result is used up.
-    Method(&'e str, bool),
+    /// A method is called (`d.get(k)`); whether the result is used up, and
+    /// the call (the object is its receiver).
+    Method(&'e str, bool, CallArg<'e>),
     /// An attribute is read without a call.
     Attr(&'e str),
+    /// The object is given to a call as an argument: the callee may keep a
+    /// reference to it.
+    Arg(CallArg<'e>),
 }
+
+/// An argument of a call: the call expression's range, the argument
+/// (`args[0]`, `kw:x`, `receiver`), and whether the call is awaited right
+/// away (a coroutine not awaited holds its arguments).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CallArg<'e> {
+    call: TextRange,
+    slot: Slot<'e>,
+    awaited: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot<'e> {
+    Pos(usize),
+    Kw(&'e str),
+    Receiver,
+}
+
+impl Slot<'_> {
+    /// As in the slots of call nodes (see `FlowNode::args`).
+    fn name(&self) -> String {
+        match self {
+            Slot::Pos(i) => format!("args[{i}]"),
+            Slot::Kw(k) => format!("kw:{k}"),
+            Slot::Receiver => "receiver".into(),
+        }
+    }
+}
+
+/// A cause of a kept mark (see `kept_key`) other than a call of the
+/// analyzed code (`call id\tslot\tawaited`).
+const KEPT_ELSEWHERE: &str = "*";
+
+/// Methods that store their arguments in their receiver (`out.append(d)`):
+/// a reference to them is kept, whatever the receiver is.
+const STORING_METHODS: &[&str] = &[
+    "append",
+    "appendleft",
+    "add",
+    "insert",
+    "extend",
+    "extendleft",
+    "update",
+    "setdefault",
+    "put",
+    "put_nowait",
+    "push",
+    "__setitem__",
+];
+
+/// Logging methods: they format their arguments and keep no reference to
+/// them.
+const LOG_METHODS: &[&str] = &[
+    "debug",
+    "info",
+    "warning",
+    "warn",
+    "error",
+    "exception",
+    "critical",
+    "log",
+];
 
 /// Builtins that read their arguments without keeping them.
 const PURE_BUILTINS: &[&str] = &[
@@ -537,6 +1055,10 @@ const PURE_BUILTINS: &[&str] = &[
     "callable",
     "bytes",
 ];
+
+/// Builtins that give an iterator over their arguments: used up where it
+/// is made (a loop, `list(...)`), they keep no reference to them.
+const LAZY_WRAPPERS: &[&str] = &["enumerate", "zip", "reversed", "iter", "map", "filter"];
 
 /// Methods of dicts, lists, sets and their `collections` relatives that
 /// keep no reference to the container (views excepted, see `VIEWS`).
@@ -584,6 +1106,9 @@ const ARRAY_SAFE: &[&str] = &[
 
 /// Methods that add values to the object they are called on.
 const ADDS_ITEMS: &[&str] = &[
+    "__setitem__",
+    "__iadd__",
+    "__ior__",
     "append",
     "appendleft",
     "extend",
@@ -591,8 +1116,127 @@ const ADDS_ITEMS: &[&str] = &[
     "insert",
     "add",
     "update",
+    "symmetric_difference_update",
+    "subtract",
     "setdefault",
+    "push",
+    "put",
+    "put_nowait",
+    "set",
+    "write",
+    "writelines",
+    "writerow",
+    "writerows",
 ];
+
+/// Methods that change what the object they are called on holds, and put
+/// nothing into it.
+const REMOVES_ITEMS: &[&str] = &[
+    "clear",
+    "difference_update",
+    "discard",
+    "intersection_update",
+    "move_to_end",
+    "pop",
+    "popitem",
+    "popleft",
+    "remove",
+    "reverse",
+    "rotate",
+    "sort",
+];
+
+/// The name of a method that adds values to its object.
+pub(super) fn adder(name: &str) -> Option<&'static str> {
+    ADDS_ITEMS.iter().find(|n| **n == name).copied()
+}
+
+/// The name of a method that changes what its object holds.
+pub(super) fn changer(name: &str) -> Option<&'static str> {
+    let removes = REMOVES_ITEMS.iter().find(|n| **n == name);
+    adder(name).or(removes.copied())
+}
+
+/// Methods that give what the object they are called on holds.
+const GIVES_ITEMS: &[&str] = &[
+    "__getitem__",
+    "__iter__",
+    "__next__",
+    "copy",
+    "get",
+    "get_nowait",
+    "items",
+    "pop",
+    "popitem",
+    "popleft",
+    "setdefault",
+    "values",
+];
+
+/// The name of a method that gives what its object holds.
+pub(super) fn giver(name: &str) -> Option<&'static str> {
+    GIVES_ITEMS.iter().find(|n| **n == name).copied()
+}
+
+/// Functions that change the object of their first argument with the others.
+const ADDS_TO_FIRST: &[&str] = &[
+    "heappush",
+    "heappushpop",
+    "heapreplace",
+    "insort",
+    "insort_left",
+    "insort_right",
+    "iadd",
+    "iconcat",
+    "ior",
+    "setitem",
+];
+
+/// The object a call changes, and the values it is given: `rows.append(v)`,
+/// `list.append(rows, v)`, `heappush(rows, v)`, `json.dump(v, f)`,
+/// `print(v, file=f)`, `rows.remove(v)`.
+pub(super) fn added(c: &ruff_python_ast::ExprCall) -> Option<(&Expr, Vec<&Expr>)> {
+    fn values<'e>(args: &'e [Expr], c: &'e ruff_python_ast::ExprCall) -> Vec<&'e Expr> {
+        let args = args.iter().map(|a| match a {
+            Expr::Starred(s) => s.value.as_ref(),
+            a => a,
+        });
+        let keywords = c.arguments.keywords.iter().map(|k| &k.value);
+        args.chain(keywords).collect()
+    }
+    let args = &*c.arguments.args;
+    let callee = match c.func.as_ref() {
+        Expr::Name(n) => n.id.as_str(),
+        Expr::Attribute(a) => {
+            let name = a.attr.as_str();
+            let class = matches!(a.value.as_ref(), Expr::Name(n)
+                if matches!(n.id.as_str(), "list" | "dict" | "set" | "deque" | "OrderedDict"));
+            let adds = changer(name).is_some();
+            if let (true, true, [object, rest @ ..]) = (class, adds, args) {
+                return Some((object, values(rest, c)));
+            }
+            if adds {
+                return Some((&a.value, values(args, c)));
+            }
+            name
+        }
+        _ => return None,
+    };
+    match args {
+        [object, rest @ ..] if ADDS_TO_FIRST.contains(&callee) && !rest.is_empty() => {
+            Some((object, values(rest, c)))
+        }
+        [v, file, ..] if callee == "dump" => Some((file, vec![v])),
+        [_, ..] if callee == "print" => {
+            let file = |k: &&ruff_python_ast::Keyword| {
+                k.arg.as_ref().is_some_and(|n| n.id.as_str() == "file")
+            };
+            let file = c.arguments.keywords.iter().find(file)?;
+            Some((&file.value, args.iter().collect()))
+        }
+        _ => None,
+    }
+}
 
 /// Collect the uses of names in `expr` (see `Use`), not looking into
 /// lambdas, whose names are in `Builder::captured`.
@@ -614,33 +1258,11 @@ fn name_uses<'e>(expr: &'e Expr, ctx: Ctx, out: &mut Vec<(&'e str, Use<'e>)>) {
             Expr::Name(n) => out.push((n.id.as_str(), Use::Attr(a.attr.as_str()))),
             v => name_uses(v, Ctx::Value, out),
         },
-        Expr::Call(c) => {
-            let consumed = match c.func.as_ref() {
-                Expr::Attribute(a) => {
-                    match a.value.as_ref() {
-                        Expr::Name(n) => out.push((
-                            n.id.as_str(),
-                            Use::Method(a.attr.as_str(), ctx != Ctx::Value),
-                        )),
-                        v => name_uses(v, Ctx::Value, out),
-                    }
-                    // `", ".join(parts)` uses its argument up.
-                    a.attr.as_str() == "join" && matches!(a.value.as_ref(), Expr::StringLiteral(_))
-                }
-                Expr::Name(f) => PURE_BUILTINS.contains(&f.id.as_str()),
-                f => {
-                    name_uses(f, Ctx::Value, out);
-                    false
-                }
-            };
-            let actx = if consumed { Ctx::Consumed } else { Ctx::Value };
-            for a in &c.arguments.args {
-                name_uses(a, actx, out);
-            }
-            for k in &c.arguments.keywords {
-                name_uses(&k.value, actx, out);
-            }
-        }
+        Expr::Call(c) => call_uses(c, ctx, false, out),
+        Expr::Await(a) => match a.value.as_ref() {
+            Expr::Call(c) => call_uses(c, ctx, true, out),
+            v => name_uses(v, ctx, out),
+        },
         Expr::Compare(c) => {
             for e in &c.operands {
                 name_uses(e, Ctx::Consumed, out);
@@ -694,6 +1316,169 @@ fn name_uses<'e>(expr: &'e Expr, ctx: Ctx, out: &mut Vec<(&'e str, Use<'e>)>) {
         _ => {
             for c in child_exprs(expr) {
                 name_uses(c, Ctx::Value, out);
+            }
+        }
+    }
+}
+
+/// The uses of names in a call (see `name_uses`), awaited right away or not.
+fn call_uses<'e>(
+    c: &'e ruff_python_ast::ExprCall,
+    ctx: Ctx,
+    awaited: bool,
+    out: &mut Vec<(&'e str, Use<'e>)>,
+) {
+    let at = |slot| CallArg {
+        call: c.range(),
+        slot,
+        awaited,
+    };
+    let consumed = match c.func.as_ref() {
+        Expr::Attribute(a) => {
+            match a.value.as_ref() {
+                Expr::Name(n) => out.push((
+                    n.id.as_str(),
+                    Use::Method(a.attr.as_str(), ctx != Ctx::Value, at(Slot::Receiver)),
+                )),
+                v => name_uses(v, Ctx::Value, out),
+            }
+            // `", ".join(parts)` uses its argument up, and `log.info("%s",
+            // d)` formats it.
+            (a.attr.as_str() == "join" && matches!(a.value.as_ref(), Expr::StringLiteral(_)))
+                || (LOG_METHODS.contains(&a.attr.as_str())
+                    && super::enums::dotted(&a.value).is_some_and(|parts| {
+                        parts.last().is_some_and(|r| {
+                            let r = r.to_ascii_lowercase();
+                            r == "logging" || r.ends_with("log") || r.ends_with("logger")
+                        })
+                    }))
+        }
+        Expr::Name(f) => {
+            PURE_BUILTINS.contains(&f.id.as_str())
+                // `for i, x in enumerate(items)`: an iterator over the
+                // argument, used up here.
+                || (ctx != Ctx::Value && LAZY_WRAPPERS.contains(&f.id.as_str()))
+        }
+        f => {
+            name_uses(f, Ctx::Value, out);
+            false
+        }
+    };
+    let actx = if consumed { Ctx::Consumed } else { Ctx::Value };
+    // `max(rows, [])` gives one of its arguments, and `dict(rows=rows)`
+    // holds them.
+    let (args, keywords) = (&c.arguments.args, &c.arguments.keywords);
+    let (gives, holds) = match c.func.as_ref() {
+        Expr::Name(f) => match f.id.as_str() {
+            "max" | "min" => (args.len() > 1, true),
+            "dict" => (false, true),
+            _ => (false, false),
+        },
+        _ => (false, false),
+    };
+    let (actx, kctx) = (
+        if gives { Ctx::Value } else { actx },
+        if holds { Ctx::Value } else { actx },
+    );
+    let storing =
+        matches!(c.func.as_ref(), Expr::Attribute(a) if STORING_METHODS.contains(&a.attr.as_str()));
+    // `next(k for k, v in d.items() if v)`, `next(it)`: the iterator is
+    // used here and not kept (a default is given back).
+    let next = matches!(c.func.as_ref(), Expr::Name(f) if f.id.as_str() == "next");
+    let mut starred = false;
+    for (i, a) in args.iter().enumerate() {
+        let ctx = if next && i == 0 { Ctx::Consumed } else { actx };
+        starred |= matches!(a, Expr::Starred(_));
+        match a {
+            // After `*xs` the position of an argument is not known.
+            Expr::Name(n) if ctx == Ctx::Value && !starred && n.ctx == ExprContext::Load => {
+                let u = if storing {
+                    Use::Keep
+                } else {
+                    Use::Arg(at(Slot::Pos(i)))
+                };
+                out.push((n.id.as_str(), u))
+            }
+            a => name_uses(a, ctx, out),
+        }
+    }
+    for k in keywords {
+        match (&k.arg, &k.value) {
+            (Some(kw), Expr::Name(n)) if kctx == Ctx::Value && n.ctx == ExprContext::Load => {
+                let u = if storing {
+                    Use::Keep
+                } else {
+                    Use::Arg(at(Slot::Kw(kw.as_str())))
+                };
+                out.push((n.id.as_str(), u))
+            }
+            (_, v) => name_uses(v, kctx, out),
+        }
+    }
+}
+
+/// The uses of names in a statement's own expressions (see `name_uses`):
+/// its value, test, iterable, context managers; the objects and keys an
+/// assignment target reads.
+fn statement_uses<'s>(stmt: &'s Stmt, uses: &mut Vec<(&'s str, Use<'s>)>) {
+    match stmt {
+        Stmt::If(i) => name_uses(&i.test, Ctx::Test, uses),
+        Stmt::While(w) => name_uses(&w.test, Ctx::Test, uses),
+        Stmt::Assert(a) => {
+            name_uses(&a.test, Ctx::Test, uses);
+            if let Some(m) = &a.msg {
+                name_uses(m, Ctx::Value, uses);
+            }
+        }
+        Stmt::For(f) => name_uses(&f.iter, Ctx::Consumed, uses),
+        Stmt::Assign(a) => {
+            name_uses(&a.value, Ctx::Value, uses);
+            for t in &a.targets {
+                target_uses(t, uses);
+            }
+        }
+        Stmt::AnnAssign(a) => {
+            if let Some(v) = &a.value {
+                name_uses(v, Ctx::Value, uses);
+            }
+            target_uses(&a.target, uses);
+        }
+        Stmt::AugAssign(a) => {
+            name_uses(&a.value, Ctx::Value, uses);
+            target_uses(&a.target, uses);
+        }
+        Stmt::Delete(_) => {}
+        Stmt::FunctionDef(f) => {
+            for d in &f.decorator_list {
+                name_uses(&d.expression, Ctx::Value, uses);
+            }
+            for p in f.parameters.iter_non_variadic_params() {
+                if let Some(d) = &p.default {
+                    name_uses(d, Ctx::Value, uses);
+                }
+            }
+        }
+        Stmt::ClassDef(c) => {
+            for d in &c.decorator_list {
+                name_uses(&d.expression, Ctx::Value, uses);
+            }
+            if let Some(a) = &c.arguments {
+                for e in a.args.iter().chain(a.keywords.iter().map(|k| &k.value)) {
+                    name_uses(e, Ctx::Value, uses);
+                }
+            }
+            for e in class_values(&c.body) {
+                name_uses(e, Ctx::Value, uses);
+            }
+        }
+        Stmt::Raise(r) => {
+            for e in r.exc.iter().chain(r.cause.iter()) {
+                name_uses(e, Ctx::Value, uses);
+            }
+        }
+        _ => {
+            for e in own_exprs(stmt) {
+                name_uses(e, Ctx::Value, uses);
             }
         }
     }
@@ -775,6 +1560,164 @@ pub(super) fn is_literal(e: &Expr) -> bool {
         | Expr::EllipsisLiteral(_) => true,
         Expr::Tuple(t) => t.elts.iter().all(is_literal),
         Expr::UnaryOp(u) => is_literal(&u.operand),
+        _ => false,
+    }
+}
+
+/// Functions outside the analyzed code that call a function they get.
+pub(super) const CALLS_BACK: [&str; 32] = [
+    "Process",
+    "Thread",
+    "Timer",
+    "accumulate",
+    "add_done_callback",
+    "agg",
+    "aggregate",
+    "apply",
+    "apply_async",
+    "applymap",
+    "call_later",
+    "call_soon",
+    "call_soon_threadsafe",
+    "filter",
+    "groupby",
+    "imap",
+    "imap_unordered",
+    "map",
+    "map_async",
+    "max",
+    "min",
+    "partial",
+    "pipe",
+    "reduce",
+    "run_in_executor",
+    "sort",
+    "sorted",
+    "starmap",
+    "submit",
+    "sum",
+    "to_thread",
+    "transform",
+];
+
+/// The place of the function among the positional arguments of a call of one
+/// of `CALLS_BACK`.
+pub(super) fn called_argument(callee: &str) -> Option<usize> {
+    match callee {
+        "max" | "min" | "sort" | "sorted" | "sum" => None,
+        "Process" | "Thread" | "Timer" | "accumulate" | "call_later" | "groupby"
+        | "run_in_executor" => Some(1),
+        _ => CALLS_BACK.contains(&callee).then_some(0),
+    }
+}
+
+/// Whether a call calls what it gets for a parameter by a name.
+pub(super) fn calls_named(callee: &str, name: &str) -> bool {
+    match name {
+        "callback" | "default_factory" | "fn" | "func" | "function" | "initializer"
+        | "object_hook" => true,
+        "default" => matches!(callee, "dump" | "dumps"),
+        "key" => matches!(
+            callee,
+            "groupby" | "max" | "merge" | "min" | "nlargest" | "nsmallest" | "sort" | "sorted"
+        ),
+        "target" => matches!(callee, "Process" | "Thread" | "Timer"),
+        _ => false,
+    }
+}
+
+/// The method a function of the module `operator` calls of its first
+/// argument.
+pub(super) fn operator_method(func: &Expr) -> Option<&'static str> {
+    let Expr::Attribute(a) = func else {
+        return None;
+    };
+    if !matches!(a.value.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "operator" | "op")) {
+        return None;
+    }
+    Some(match a.attr.as_str() {
+        "add" | "concat" => "__add__",
+        "and_" => "__and__",
+        "contains" => "__contains__",
+        "delitem" => "__delitem__",
+        "eq" => "__eq__",
+        "floordiv" => "__floordiv__",
+        "ge" => "__ge__",
+        "getitem" => "__getitem__",
+        "gt" => "__gt__",
+        "iadd" => "__iadd__",
+        "invert" | "inv" => "__invert__",
+        "le" => "__le__",
+        "lshift" => "__lshift__",
+        "lt" => "__lt__",
+        "matmul" => "__matmul__",
+        "mod" => "__mod__",
+        "mul" => "__mul__",
+        "ne" => "__ne__",
+        "neg" => "__neg__",
+        "or_" => "__or__",
+        "pos" => "__pos__",
+        "pow" => "__pow__",
+        "rshift" => "__rshift__",
+        "setitem" => "__setitem__",
+        "sub" => "__sub__",
+        "truediv" => "__truediv__",
+        "xor" => "__xor__",
+        _ => return None,
+    })
+}
+
+/// An argument of a call that may be a method of an object, or an object that
+/// is called.
+pub(super) struct HandedArg<'e> {
+    pub slot: String,
+    pub value: &'e Expr,
+    /// The method the call calls of the argument (`operator.getitem(x, k)`).
+    pub method: Option<&'static str>,
+    /// The call calls what the argument is, whatever it is.
+    pub called: bool,
+}
+
+/// The arguments of a call that may be a method of an object, or an object
+/// that is called.
+pub(super) fn handed_args(call: &ruff_python_ast::ExprCall) -> impl Iterator<Item = HandedArg<'_>> {
+    let method = operator_method(&call.func);
+    let callee = match call.func.as_ref() {
+        Expr::Name(n) => n.id.as_str(),
+        Expr::Attribute(a) => a.attr.as_str(),
+        _ => "",
+    };
+    let called = called_argument(callee);
+    let positional = call.arguments.args.iter().enumerate();
+    let named = call.arguments.keywords.iter();
+    let named = named.filter_map(|k| Some((k.arg.as_ref()?.as_str(), &k.value)));
+    positional
+        .map(move |(i, value)| HandedArg {
+            slot: format!("args[{i}]"),
+            value,
+            method: method.filter(|_| i == 0),
+            called: called == Some(i),
+        })
+        .chain(named.map(move |(k, value)| HandedArg {
+            slot: format!("kw:{k}"),
+            value,
+            method: None,
+            called: calls_named(callee, k),
+        }))
+        .filter(move |a| match a.value {
+            Expr::Attribute(_) => method.is_none() || a.method.is_some(),
+            Expr::Name(_) | Expr::Call(_) | Expr::Subscript(_) | Expr::If(_) => {
+                a.called || a.method.is_some()
+            }
+            _ => false,
+        })
+}
+
+/// `x`, `x.y`, `x.y.z`.
+fn dotted(e: &Expr) -> bool {
+    match e {
+        Expr::Name(_) => true,
+        Expr::Attribute(a) => dotted(&a.value),
         _ => false,
     }
 }
@@ -943,7 +1886,7 @@ fn global_names(body: &[Stmt]) -> BTreeSet<String> {
 /// nested functions and classes, match captures, `:=`), except those it
 /// declares `global` or `nonlocal`. Names bound only in comprehensions
 /// and lambdas are not counted (their own scopes).
-pub(super) fn local_names(def: &StmtFunctionDef) -> BTreeSet<String> {
+pub(crate) fn local_names(def: &StmtFunctionDef) -> BTreeSet<String> {
     use ruff_python_ast::visitor::walk_stmt;
     struct Bound(BTreeSet<String>);
     impl<'a> Visitor<'a> for Bound {
@@ -1049,7 +1992,7 @@ struct Builder<'a> {
     guards: Vec<String>,
     /// Assignment expressions (`(m := f(x))`) bound before their
     /// statement's own expressions are read, with their value nodes.
-    walrus: std::collections::HashMap<TextRange, String>,
+    walrus: crate::fast::HashMap<TextRange, String>,
     /// Names the function declares `global` or `nonlocal`: a write to one
     /// leaves the function.
     outer: BTreeSet<String>,
@@ -1057,23 +2000,23 @@ struct Builder<'a> {
     captured: BTreeSet<String>,
     /// Value nodes that are a container made in this function (and the
     /// writes into one), with its kind.
-    containers: std::collections::HashMap<String, Fresh>,
+    containers: crate::fast::HashMap<String, Fresh>,
     /// Parameter nodes and the writes into the objects they give, with the
     /// parameter node: the object came from the caller.
-    param_of: std::collections::HashMap<String, String>,
+    param_of: crate::fast::HashMap<String, String>,
     /// Kept marks (see `kept_key`) the statement being built added.
     marked_now: BTreeSet<String>,
     /// Value nodes that hold what a call returned (`d = f(x)`), and the
     /// writes into it, with the call nodes.
-    held: std::collections::HashMap<String, BTreeSet<String>>,
+    held: crate::fast::HashMap<String, BTreeSet<String>>,
     /// Call nodes by the range of their call expression.
-    call_ids: std::collections::HashMap<TextRange, String>,
+    call_ids: crate::fast::HashMap<TextRange, String>,
     /// Calls whose result a `return` gives (see `FunctionFlow::fresh_return`).
     returned_calls: Vec<TextRange>,
     /// Definitions of names bound to what an attribute holds (`info =
     /// im.info`) or to an object in it (`state = self.states[m]`): the
     /// attribute, whether through the first parameter, and how deep.
-    attr_alias: std::collections::HashMap<String, (String, bool, usize)>,
+    attr_alias: crate::fast::HashMap<String, (String, bool, usize)>,
     /// Which objects in the function's own containers other code may hold
     /// (for writes into an item of an item, `d[a][b] = v`).
     items: super::sharing::Sharing,
@@ -1083,6 +2026,32 @@ struct Builder<'a> {
     literals: BTreeSet<String>,
     /// Names whose reads are `closure_reads`.
     closure_names: BTreeSet<String>,
+    /// Definitions of names that hold an instance of a class, with the
+    /// class as written (see `annotated_class`, `constructed_class`).
+    types: crate::fast::HashMap<String, String>,
+    /// Definitions of `for` targets that hold an item of a container named
+    /// by the loop (`for row in rows`), with the name and how deep in it.
+    item_alias: crate::fast::HashMap<String, (String, usize)>,
+    /// Values that escape for another reason than a container given only
+    /// to calls (see `FunctionFlow::kept_escapes`).
+    other_escapes: crate::fast::HashSet<String>,
+    /// The call a statement is (`rows.append(v)`), while it is read.
+    adding: Option<TextRange>,
+    /// The sources of the implicit calls of functions of the analyzed code
+    /// in the function (see `FunctionFlow::operands`).
+    sites: &'a crate::fast::HashSet<TextRange>,
+    /// How many slots of `FunctionFlow::operands` each node has.
+    operand_slots: crate::fast::HashMap<String, usize>,
+    /// Links the values of a part of such a source.
+    in_operand: bool,
+    /// The function is a `__setattr__`: what it does with the value, and
+    /// for the tests that only decide whether to keep it (by their nodes)
+    /// the nodes that stand for what else they decide by.
+    hook: Option<super::hooks::Setter>,
+    keep_tests: crate::fast::HashMap<String, String>,
+    /// Record the uses of names and the targets written to (see
+    /// `build_recorded`).
+    record: bool,
 }
 
 /// Outcome of a block: the state at its normal end (`None` if every path
@@ -1154,7 +2123,7 @@ impl<'a> Builder<'a> {
 
     fn expr_node(&mut self, expr: &Expr, label: String) -> String {
         let path = self.path(expr.range(), &|_| true);
-        self.node(
+        let id = self.node(
             FlowKind::Expression,
             "expr",
             path,
@@ -1162,7 +2131,11 @@ impl<'a> Builder<'a> {
             label,
             hash_of(ComparableExpr::from(expr)),
             false,
-        )
+        );
+        if self.record {
+            self.flow.written.push((id.clone(), expr.range()));
+        }
+        id
     }
 
     fn cond_node(&mut self, test: &Expr) -> String {
@@ -1197,6 +2170,13 @@ impl<'a> Builder<'a> {
     ) {
         let name = n.id.as_str();
         let offset = n.range().start().to_u32();
+        if self.record
+            && let Some(c) = consumer
+        {
+            self.flow
+                .name_uses
+                .push((offset, c.to_owned(), slot.clone()));
+        }
         if self.closure_names.contains(name) {
             self.flow.closure_reads.push(GlobalRead {
                 name: name.to_owned(),
@@ -1250,6 +2230,94 @@ impl<'a> Builder<'a> {
     /// Connect every value `expr` reads to `consumer` (if any), creating
     /// call nodes for calls inside it.
     fn uses(&mut self, expr: &Expr, consumer: Option<&str>, slot: Option<String>, state: &State) {
+        self.uses_plain(expr, consumer, slot.clone(), state);
+        if !self.sites.is_empty() && !self.in_operand {
+            self.implicit_call(expr, consumer, slot, state);
+        }
+    }
+
+    /// Links the parts of the source of an implicit call to the node that
+    /// reads what it gives (see `FunctionFlow::operands`).
+    fn implicit_call(
+        &mut self,
+        expr: &Expr,
+        consumer: Option<&str>,
+        slot: Option<String>,
+        state: &State,
+    ) {
+        let mut parts = Vec::new();
+        implicit::parts_of(expr, self.sites, &mut parts);
+        if parts.is_empty() || consumer.is_none() && implicit::is_target(expr) {
+            return;
+        }
+        let own;
+        let to = match consumer {
+            Some(to) => to,
+            None => {
+                own = self.expr_node(expr, self.snippet(expr.range()));
+                &own
+            }
+        };
+        if self.record {
+            let at = expr.range().start().to_u32();
+            self.flow.calls_at.push((at, to.to_owned(), slot));
+        }
+        for (at, part, e) in parts {
+            // The links from the arguments of a call have their own slots.
+            if !matches!(part, Part::Argument(_)) {
+                self.operand(at, to, part, Some(e), state);
+            }
+        }
+    }
+
+    /// Links the values of a part of the implicit call at `at` to the node
+    /// `to`; without its expression the value the node has.
+    fn operand(&mut self, at: TextRange, to: &str, part: Part, expr: Option<&Expr>, state: &State) {
+        let key = (at.start().to_u32(), at.end().to_u32(), to.to_owned());
+        let slots = self.flow.operands.entry(key).or_default();
+        let slot = match slots.iter().find(|(p, _)| *p == part) {
+            Some((_, slot)) => slot.clone(),
+            None => {
+                let n = self.operand_slots.entry(to.to_owned()).or_default();
+                let slot = format!("{OPERAND}{n}]");
+                *n += 1;
+                slots.push((part, slot.clone()));
+                slot
+            }
+        };
+        let Some(expr) = expr else {
+            self.def_use(to, to, Some(slot));
+            return;
+        };
+        let within = std::mem::replace(&mut self.in_operand, true);
+        match expr {
+            // `n += v` reads `n`.
+            Expr::Name(n) => self.name_read(n, Some(to), Some(slot), state),
+            Expr::Attribute(a) if a.ctx == ExprContext::Store => {
+                self.flow.attr_reads.insert(AttrRead {
+                    attr: a.attr.to_string(),
+                    via_self: self.is_self(&a.value, state),
+                    offset: a.range().start().to_u32(),
+                    consumer: Some(to.to_owned()),
+                    slot: Some(slot.clone()),
+                    receiver: self.receiver_class(&a.value, state),
+                    given: self.is_given(&a.value, state),
+                    like: None,
+                });
+                self.uses(&a.value, Some(to), Some(slot), state);
+            }
+            _ => self.uses(expr, Some(to), Some(slot), state),
+        }
+        self.in_operand = within;
+    }
+
+    fn uses_plain(
+        &mut self,
+        expr: &Expr,
+        consumer: Option<&str>,
+        slot: Option<String>,
+        state: &State,
+    ) {
         match expr {
             Expr::Name(n) => {
                 if n.ctx == ExprContext::Load {
@@ -1270,6 +2338,10 @@ impl<'a> Builder<'a> {
                     receiver,
                 );
                 self.call_ids.insert(expr.range(), id.clone());
+                if self.record {
+                    let at = expr.range().start().to_u32();
+                    self.flow.calls_at.push((at, id.clone(), None));
+                }
                 let mut arg_spans = Vec::new();
                 match call.func.as_ref() {
                     Expr::Attribute(a) => {
@@ -1291,6 +2363,13 @@ impl<'a> Builder<'a> {
                         .as_ref()
                         .map_or("kw:*".to_owned(), |n| format!("kw:{}", n.id));
                     arg_spans.push((slot, self.module.span(k.value.range())));
+                }
+                if !self.in_operand {
+                    self.note_named_args(call, &id);
+                    if self.adding != Some(expr.range()) {
+                        self.added_elsewhere(call, expr, state);
+                    }
+                    self.set_by_call(call, expr, state);
                 }
                 if let Some(n) = self.flow.nodes.get_mut(&id) {
                     n.args = arg_spans;
@@ -1315,6 +2394,10 @@ impl<'a> Builder<'a> {
                         && let Some(param) = self.owned_arg(n.id.as_str(), state)
                     {
                         self.flow.owned_args.insert((id.clone(), slot), param);
+                    } else if slot != "receiver" && fresh_kind(a).is_some() {
+                        // `send({"cmd": c, **params})`: a new container only
+                        // the callee holds.
+                        self.flow.owned_args.insert((id.clone(), slot), None);
                     } else if let Some(o) = self.held_arg(a, state) {
                         self.flow.attr_args.insert((id.clone(), slot), o);
                     }
@@ -1329,6 +2412,9 @@ impl<'a> Builder<'a> {
                             offset: a.range().start().to_u32(),
                             consumer: Some(id.clone()),
                             slot: Some("func".into()),
+                            receiver: self.receiver_class(&a.value, state),
+                            given: self.is_given(&a.value, state),
+                            like: None,
                         });
                         self.uses(&a.value, Some(&id), Some("receiver".into()), state)
                     }
@@ -1337,11 +2423,8 @@ impl<'a> Builder<'a> {
                 // A read by computed name (`vars(x)`, `getattr(x, name)`)
                 // may read any attribute (see `self_attributes` in the
                 // adapter).
-                if let Expr::Name(f) = call.func.as_ref()
-                    && f.id.as_str() == "getattr"
-                    && let (Some(object), Some(Expr::StringLiteral(name))) =
-                        (call.arguments.args.first(), call.arguments.args.get(1))
-                {
+                let read = get_call(call);
+                if let Some((object, Expr::StringLiteral(name), _)) = read {
                     // `getattr(x, "attr", default)` reads `x.attr`.
                     self.flow.attr_reads.insert(AttrRead {
                         attr: name.value.to_str().to_owned(),
@@ -1349,21 +2432,47 @@ impl<'a> Builder<'a> {
                         offset: expr.range().start().to_u32(),
                         consumer: Some(id.clone()),
                         slot: None,
+                        receiver: self.receiver_class(object, state),
+                        given: self.is_given(object, state),
+                        like: None,
                     });
                 }
-                if let Expr::Name(f) = call.func.as_ref() {
-                    let computed = match (f.id.as_str(), call.arguments.args.get(1)) {
-                        ("vars", _) => !call.arguments.args.is_empty(),
-                        ("getattr", Some(name)) => !matches!(name, Expr::StringLiteral(_)),
-                        _ => false,
-                    };
-                    if computed {
+                let computed = match (call.func.as_ref(), read) {
+                    (_, Some((_, Expr::StringLiteral(_), _))) => None,
+                    (_, Some((object, name, _))) => {
+                        let like = super::names::like(&self.module.ast.body, name);
+                        Some((object, like))
+                    }
+                    (Expr::Name(f), _) if f.id.as_str() == "vars" => {
+                        call.arguments.args.first().map(|a| (a, None))
+                    }
+                    _ => None,
+                };
+                if let Some((object, like)) = computed {
+                    self.flow.attr_reads.insert(AttrRead {
+                        attr: ANY_ATTRIBUTE.into(),
+                        via_self: self.is_self(object, state),
+                        offset: expr.range().start().to_u32(),
+                        consumer: Some(id.clone()),
+                        slot: None,
+                        receiver: self.receiver_class(object, state),
+                        given: self.is_given(object, state),
+                        like,
+                    });
+                }
+                if let Some((object, known)) = whole_object(call) {
+                    let via_self = self.is_self(object, state);
+                    let receiver = self.receiver_class(object, state);
+                    if !known || via_self || receiver.is_some() {
                         self.flow.attr_reads.insert(AttrRead {
-                            attr: ANY_ATTRIBUTE.into(),
-                            via_self: false,
+                            attr: WHOLE_OBJECT.into(),
+                            via_self,
                             offset: expr.range().start().to_u32(),
                             consumer: Some(id.clone()),
                             slot: None,
+                            receiver,
+                            given: self.is_given(object, state),
+                            like: None,
                         });
                     }
                 }
@@ -1398,6 +2507,33 @@ impl<'a> Builder<'a> {
                     self.def_use(&id, c, slot);
                 }
             }
+            // What a generator yields is what its caller gets.
+            Expr::Yield(_) | Expr::YieldFrom(_) => {
+                let is_yield = |n: AnyNodeRef<'_>| {
+                    matches!(n, AnyNodeRef::ExprYield(_) | AnyNodeRef::ExprYieldFrom(_))
+                };
+                let path = self.path(expr.range(), &is_yield);
+                let key = hash_of(ComparableExpr::from(expr));
+                let range = expr.range();
+                let id = self.node(
+                    FlowKind::Return,
+                    "ret",
+                    path,
+                    range,
+                    "yield".into(),
+                    key,
+                    false,
+                );
+                match expr {
+                    Expr::Yield(y) => {
+                        if let Some(v) = &y.value {
+                            self.uses(v, Some(&id), None, state);
+                        }
+                    }
+                    Expr::YieldFrom(y) => self.uses(&y.value, Some(&id), None, state),
+                    _ => {}
+                }
+            }
             Expr::Attribute(a) if a.ctx == ExprContext::Load => {
                 self.flow.attr_reads.insert(AttrRead {
                     attr: a.attr.to_string(),
@@ -1405,15 +2541,26 @@ impl<'a> Builder<'a> {
                     offset: a.range().start().to_u32(),
                     consumer: consumer.map(str::to_owned),
                     slot: slot.clone(),
+                    receiver: self.receiver_class(&a.value, state),
+                    given: self.is_given(&a.value, state),
+                    like: None,
                 });
                 self.uses(&a.value, consumer, slot, state);
             }
-            Expr::Lambda(_)
-            | Expr::ListComp(_)
-            | Expr::SetComp(_)
-            | Expr::DictComp(_)
-            | Expr::Generator(_) => {
+            Expr::Lambda(l) if l.parameters.is_some() => {
                 self.flow.incomplete.insert(APPROXIMATED.into());
+                self.lambda(l, consumer, slot, state);
+            }
+            Expr::Lambda(l) => {
+                self.flow.incomplete.insert(APPROXIMATED.into());
+                let mut within = state.clone();
+                self.bind_walrus_in(&l.body, &mut within);
+                self.uses(&l.body, consumer, slot, &within);
+            }
+            Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
+                self.flow.incomplete.insert(APPROXIMATED.into());
+                let within = self.comprehension(expr, state);
+                let state = within.as_ref().unwrap_or(state);
                 for c in child_exprs(expr) {
                     self.uses(c, consumer, slot.clone(), state);
                 }
@@ -1442,19 +2589,107 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Binds the targets of a comprehension that are given to a call in it
+    /// (`[show(row) for row in rows]`). What else it reads of them goes to
+    /// what reads the comprehension anyway.
+    fn comprehension(&mut self, expr: &Expr, state: &State) -> Option<State> {
+        let generators = generators_of(expr);
+        let mut given = GivenNames::default();
+        given.visit_expr(expr);
+        let binds = |g: &ruff_python_ast::Comprehension| {
+            let mut bound = Vec::new();
+            target_names(&g.target, &mut bound);
+            bound.iter().any(|n| given.names.contains(n))
+        };
+        let bound = generators.iter().any(binds);
+        bound.then(|| self.in_comprehension(expr, state))
+    }
+
+    /// `state` with the names a comprehension binds.
+    fn in_comprehension(&mut self, expr: &Expr, state: &State) -> State {
+        let mut within = state.clone();
+        for g in generators_of(expr) {
+            let id = self.expr_node(&g.iter, self.snippet(g.target.range()));
+            self.uses(&g.iter, Some(&id), None, &within);
+            let mut bound = Vec::new();
+            target_names(&g.target, &mut bound);
+            for n in bound {
+                within.remove(&kept_key(n));
+                within.insert(n.to_owned(), BTreeSet::from([id.clone()]));
+            }
+        }
+        within
+    }
+
+    /// A lambda with parameters: what its body reads goes to what reads the
+    /// lambda, and the parameters get what its calls give them (see
+    /// `lambda_links` in the adapter).
+    fn lambda(
+        &mut self,
+        l: &ruff_python_ast::ExprLambda,
+        consumer: Option<&str>,
+        slot: Option<String>,
+        state: &State,
+    ) {
+        let mut within = state.clone();
+        let mut params: Vec<Param> = Vec::new();
+        let Some(p) = &l.parameters else { return };
+        let plain = |p: &'_ ruff_python_ast::ParameterWithDefault, kind| {
+            (p.parameter.clone(), p.default.clone(), kind)
+        };
+        let positional = p.posonlyargs.iter().chain(&p.args);
+        let all: Vec<_> = positional
+            .map(|p| plain(p, ParamKind::Positional))
+            .chain(
+                p.vararg
+                    .iter()
+                    .map(|v| ((**v).clone(), None, ParamKind::VarArgs)),
+            )
+            .chain(
+                p.kwonlyargs
+                    .iter()
+                    .map(|p| plain(p, ParamKind::KeywordOnly)),
+            )
+            .chain(
+                p.kwarg
+                    .iter()
+                    .map(|v| ((**v).clone(), None, ParamKind::VarKwargs)),
+            )
+            .collect();
+        for (p, default, kind) in all {
+            let name = p.name.id.to_string();
+            let is_param = |n: AnyNodeRef<'_>| matches!(n, AnyNodeRef::Parameter(_));
+            let path = self.path(p.range(), &is_param);
+            let id = self.node(
+                FlowKind::Expression,
+                "expr",
+                path,
+                p.range(),
+                format!("lambda {name}"),
+                hash_of(&name),
+                false,
+            );
+            if let Some(d) = default {
+                self.uses(&d, Some(&id), None, state);
+            }
+            within.remove(&kept_key(&name));
+            within.insert(name.clone(), BTreeSet::from([id.clone()]));
+            params.push((name, id, kind));
+        }
+        if let Some(c) = consumer {
+            let key = (c.to_owned(), slot.clone(), l.range().start().to_u32());
+            self.flow.lambdas.insert(key, params);
+        }
+        self.bind_walrus_in(&l.body, &mut within);
+        self.uses(&l.body, consumer, slot, &within);
+    }
+
     /// Bind the assignment expressions of a statement's own expressions
     /// (`if (m := pattern.match(s)):`), in evaluation order, before the
     /// statement reads them.
     fn bind_walrus(&mut self, stmt: &Stmt, state: &mut State) {
-        let mut found = NamedExprs(Vec::new());
         for e in own_exprs(stmt) {
-            found.visit_expr(e);
-        }
-        for n in found.0 {
-            let id = self.expr_node(&n.value, self.snippet(n.target.range()));
-            self.uses(&n.value, Some(&id), None, state);
-            self.bind(&n.target, &id, state);
-            self.walrus.insert(n.range(), id);
+            self.bind_walrus_in(e, state);
         }
     }
 
@@ -1462,11 +2697,14 @@ impl<'a> Builder<'a> {
     /// later than its statement's own expressions (an `elif` test, a case
     /// guard).
     fn bind_walrus_in(&mut self, expr: &Expr, state: &mut State) {
-        let mut found = NamedExprs(Vec::new());
-        found.visit_expr(expr);
-        for n in found.0 {
+        let mut named = NamedExprs::default();
+        named.visit_expr(expr);
+        for (n, comprehensions) in named.found {
             let id = self.expr_node(&n.value, self.snippet(n.target.range()));
-            self.uses(&n.value, Some(&id), None, state);
+            let within = comprehensions
+                .iter()
+                .fold(state.clone(), |s, c| self.in_comprehension(c, &s));
+            self.uses(&n.value, Some(&id), None, &within);
             self.bind(&n.target, &id, state);
             self.walrus.insert(n.range(), id);
         }
@@ -1486,8 +2724,312 @@ impl<'a> Builder<'a> {
         )
     }
 
+    /// `x.append(v)` inside an expression, or on an object the builder does
+    /// not follow.
+    fn added_elsewhere(&mut self, c: &ruff_python_ast::ExprCall, at: &Expr, state: &State) {
+        let Some((_, values)) = added(c) else {
+            return;
+        };
+        self.changed_elsewhere(&values, at, state);
+    }
+
+    fn changed_elsewhere(&mut self, values: &[&Expr], at: &Expr, state: &State) {
+        // Without values only a condition matters (`if v: rows.clear()`).
+        if values.is_empty() && self.guards.is_empty() {
+            return;
+        }
+        let w = self.expr_node(at, self.snippet(at.range()));
+        for v in values {
+            self.uses(v, Some(&w), None, state);
+        }
+        self.written_by(at, &w);
+        self.flow.added_escapes.insert(w);
+    }
+
+    /// A statement that changes the object `object` with what `reads` reads:
+    /// a call (`rows.append(v)`) or `del rows[k]`.
+    fn changes(&mut self, object: &Expr, reads: &[&Expr], at: &Expr, s: &mut State) {
+        if reads.is_empty() && self.guards.is_empty() {
+            return;
+        }
+        if let Some((attr, into, depth)) = self.held_by_self(object, s) {
+            let w = self.expr_node(at, self.snippet(at.range()));
+            for r in reads {
+                self.uses(r, Some(&w), None, s);
+            }
+            self.written_by(at, &w);
+            self.flow.self_writes.push(SelfWrite {
+                attr,
+                node: w,
+                into,
+                assigned: false,
+                via_self: true,
+                param: None,
+                depth,
+                receiver: self.first_param_class(),
+            });
+        } else if self.container_write(at, object, &[], reads, s) {
+            let w = self.expr_node(at, self.snippet(at.range()));
+            self.written_by(at, &w);
+        } else if let Expr::Name(n) = object
+            && (self.globals.contains(n.id.as_str())
+                || (!s.contains_key(n.id.as_str())
+                    && !self.flow.locals.contains(n.id.as_str())
+                    && !self.outer.contains(n.id.as_str())))
+        {
+            // `CACHE.append(v)` on a module-level name.
+            let w = self.expr_node(at, self.snippet(at.range()));
+            for r in reads {
+                self.uses(r, Some(&w), None, s);
+            }
+            self.written_by(at, &w);
+            self.flow.global_writes.push(GlobalWrite {
+                name: n.id.to_string(),
+                node: w,
+                rebind: false,
+                fresh: false,
+                assigned: false,
+                depth: 0,
+            });
+        } else {
+            self.changed_elsewhere(reads, at, s);
+        }
+    }
+
+    /// The parameter of the `__getattr__(name)` of a module.
+    fn module_getattr(&self) -> Option<&'a str> {
+        let AnyNodeRef::StmtFunctionDef(f) = self.root else {
+            return None;
+        };
+        let mut params = f.parameters.iter_non_variadic_params();
+        match (f.name.id.as_str(), params.next(), params.next()) {
+            ("__getattr__", Some(p), None) => Some(p.name().id.as_str()),
+            _ => None,
+        }
+    }
+
+    /// `globals()[name] = value` in the `__getattr__(name)` of a module: the
+    /// next reads of the name get what this one gives.
+    fn keeps_own_answer(&self, target: &Expr) -> bool {
+        let Expr::Subscript(s) = target else {
+            return false;
+        };
+        matches!(s.value.as_ref(), Expr::Call(c) if c.arguments.is_empty()
+            && matches!(c.func.as_ref(), Expr::Name(f) if f.id.as_str() == "globals"))
+            && self.module_getattr().is_some()
+            && self.module_getattr() == s.slice.as_name_expr().map(|n| n.id.as_str())
+    }
+
+    /// `setattr(x, "rate", v)`: as `x.rate = v`; by a computed name, a
+    /// write to follow through the references to the object.
+    fn set_by_call(&mut self, c: &ruff_python_ast::ExprCall, at: &Expr, state: &State) {
+        let Some([object, name, value]) = set_call(c) else {
+            return;
+        };
+        let w = if self.keeps_attribute(at.range()) {
+            self.kept_node(at)
+        } else {
+            let w = self.expr_node(at, self.snippet(at.range()));
+            self.uses(value, Some(&w), None, state);
+            w
+        };
+        self.written_by(at, &w);
+        if self.module_getattr().is_some()
+            && self.module_getattr() == name.as_name_expr().map(|n| n.id.as_str())
+            && matches!(object, Expr::Subscript(s) if matches!(s.value.as_ref(),
+                Expr::Attribute(a) if a.attr.as_str() == "modules"))
+        {
+            return;
+        }
+        let Expr::StringLiteral(attr) = name else {
+            self.uses(name, Some(&w), None, state);
+            self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
+            self.flow.escapes.insert(w.clone());
+            self.other_escapes.insert(w);
+            return;
+        };
+        let own = self.is_self(object, state) || is_super(object);
+        self.flow.self_writes.push(SelfWrite {
+            attr: attr.value.to_str().to_owned(),
+            node: w,
+            into: WriteInto::Attribute,
+            assigned: true,
+            via_self: own,
+            param: match object {
+                Expr::Name(n) if !own => self.param_object(n.id.as_str(), state),
+                _ => None,
+            },
+            depth: 0,
+            receiver: match own {
+                true => self.first_param_class(),
+                false => self.receiver_class(object, state),
+            },
+        });
+    }
+
+    /// `rows += [v]`, `d |= {k: v}`: a write into the object of the name.
+    fn extended(&mut self, a: &ruff_python_ast::StmtAugAssign, node: &str, state: &State) {
+        use ruff_python_ast::Operator;
+        let Expr::Name(n) = a.target.as_ref() else {
+            return;
+        };
+        let name = n.id.as_str();
+        let container = match a.value.as_ref() {
+            Expr::Name(v) => self.container_kind(v.id.as_str(), state).is_some(),
+            v => fresh_kind(v).is_some(),
+        };
+        use Operator::{Add, BitAnd, BitOr, BitXor, Sub};
+        if !container || !matches!(a.op, Add | BitOr | Sub | BitAnd | BitXor) {
+            return;
+        }
+        if let Some(kind) = self.own_container(name, state) {
+            self.containers.insert(node.to_owned(), kind);
+        }
+        if let Some(p) = self.param_object(name, state) {
+            self.flow.param_writes.push((node.to_owned(), p.clone()));
+            self.flow.added_writes.insert(node.to_owned());
+            self.param_of.insert(node.to_owned(), p);
+        } else if self.own_container(name, state).is_none() && self.flow.locals.contains(name) {
+            self.flow.added_escapes.insert(node.to_owned());
+        }
+    }
+
+    /// Notes the write a call makes into the object of its method.
+    fn written_by(&mut self, call: &Expr, node: &str) {
+        if self.record {
+            self.flow.written.push((node.to_owned(), call.range()));
+        }
+    }
+
+    /// Arguments that may name a function, and displays (see
+    /// `FunctionFlow::named_args`).
+    fn note_named_args(&mut self, call: &ruff_python_ast::ExprCall, id: &str) {
+        let positional = call.arguments.args.iter().enumerate();
+        let keywords = call.arguments.keywords.iter();
+        let args = positional
+            .map(|(i, a)| (format!("args[{i}]"), a))
+            .chain(keywords.filter_map(|k| Some((format!("kw:{}", k.arg.as_ref()?.id), &k.value))));
+        for (slot, a) in args {
+            let key = (id.to_owned(), slot);
+            match a {
+                Expr::Name(_) | Expr::Attribute(_) if dotted(a) => {
+                    let text = self.module.text[a.range()].to_owned();
+                    self.flow.named_args.insert(key, text);
+                }
+                Expr::Tuple(_) | Expr::List(_) | Expr::Dict(_) => {
+                    self.flow.packed_args.insert(key);
+                }
+                _ => {}
+            }
+        }
+        for a in handed_args(call) {
+            let method = match (a.method, a.value) {
+                (Some(m), _) => Some(m.to_owned()),
+                (_, Expr::Attribute(a)) => Some(a.attr.to_string()),
+                _ => None,
+            };
+            let key = (id.to_owned(), a.slot);
+            self.flow.held_args.insert(key, (method, a.called));
+        }
+    }
+
+    /// Notes what gives the names used by nested code their values.
+    fn note_captured(&mut self, state: &State) {
+        for name in &self.captured {
+            let Some(defs) = state.get(name) else {
+                continue;
+            };
+            let known = self.flow.captured_defs.entry(name.clone()).or_default();
+            for d in defs {
+                if !known.contains(d) {
+                    known.insert(d.clone());
+                }
+            }
+        }
+    }
+
+    /// The call or target in a `__setattr__` keeps the value under the name
+    /// of the attribute.
+    fn keeps_attribute(&self, at: TextRange) -> bool {
+        self.hook.as_ref().is_some_and(|h| h.own.contains(&at))
+    }
+
+    /// The node of a write in a `__setattr__` that keeps the value: that is
+    /// followed from where the attribute is set, and so are the tests of it.
+    /// Here only what else decides whether and where it is kept.
+    fn kept_node(&mut self, at: &Expr) -> String {
+        let label = self.snippet(at.range());
+        self.kept_guard(|b| b.expr_node(at, label))
+    }
+
+    /// Makes a node guarded by what a test decides by besides the value.
+    fn kept_guard(&mut self, make: impl FnOnce(&mut Self) -> String) -> String {
+        let other = self.guards.last().and_then(|g| self.keep_tests.get(g));
+        let Some(other) = other.cloned() else {
+            return make(self);
+        };
+        let guard = self.guards.pop();
+        self.guards.push(other);
+        let made = make(self);
+        self.guards.pop();
+        self.guards.extend(guard);
+        made
+    }
+
+    /// Notes what a test in a `__setattr__` decides by besides the value.
+    fn note_keep_test(&mut self, test: &Expr, cond: &str, state: &State) {
+        let looks =
+            |h: &super::hooks::Setter| h.looks.iter().any(|r| test.range().contains_range(*r));
+        if !self.hook.as_ref().is_some_and(looks) {
+            return;
+        }
+        let path = self.path(test.range(), &|_| true);
+        let key = hash_of(ComparableExpr::from(test));
+        let kind = FlowKind::Condition;
+        let node =
+            self.kept_guard(|b| b.node(kind, "keep", path, test.range(), "if".into(), key, false));
+        for e in super::hooks::looked_at(test) {
+            let looks = |h: &super::hooks::Setter| h.looks.contains(&e.range());
+            if !self.hook.as_ref().is_some_and(looks) {
+                self.uses(e, Some(&node), None, state);
+            }
+        }
+        self.keep_tests.insert(cond.to_owned(), node);
+    }
+
     /// Bind assignment targets to the node that produced the value.
     fn bind(&mut self, target: &Expr, node: &str, state: &mut State) {
+        if self.keeps_attribute(target.range()) {
+            // As in `set_by_call`.
+            let w = self.kept_node(target);
+            self.uses(target, Some(&w), None, state);
+            self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
+            self.flow.escapes.insert(w.clone());
+            self.other_escapes.insert(w);
+            return;
+        }
+        if self.record {
+            self.flow.written.push((node.to_owned(), target.range()));
+        }
+        if !self.sites.is_empty() && self.sites.contains(&target.range()) {
+            let at = target.range();
+            let (object, key) = match target {
+                Expr::Attribute(a) => (Some(a.value.as_ref()), None),
+                Expr::Subscript(s) => (Some(s.value.as_ref()), Some(s.slice.as_ref())),
+                _ => (None, None),
+            };
+            for (part, e) in [(Part::Left, object), (Part::Right, key)] {
+                if e.is_some() {
+                    self.operand(at, node, part, e, state);
+                }
+            }
+            // `a, b = rows` goes through `rows`.
+            let part = match object {
+                Some(_) => Part::Value,
+                None => Part::Whole,
+            };
+            self.operand(at, node, part, None, state);
+        }
         match target {
             Expr::Name(n) => {
                 if self.globals.contains(n.id.as_str()) {
@@ -1530,6 +3072,7 @@ impl<'a> Builder<'a> {
                         via_self: true,
                         param: None,
                         depth,
+                        receiver: self.first_param_class(),
                     });
                     return;
                 }
@@ -1552,7 +3095,31 @@ impl<'a> Builder<'a> {
                         }
                         _ => false,
                     };
-                if !self.container_write(target, object, &values, &reads, state) && !local_nested {
+                // `for row in rows: row[k] = v`: as `rows[i][k] = v`.
+                let loop_item = matches!(target, Expr::Subscript(_))
+                    .then(|| self.loop_item(object, state))
+                    .flatten();
+                if let Some((rows, alias)) = &loop_item {
+                    let w = self.expr_node(target, self.snippet(target.range()));
+                    self.def_use(node, &w, None);
+                    for r in &reads {
+                        self.uses(r, Some(&w), None, state);
+                    }
+                    if let Some(k) = self.own_container(rows, state) {
+                        self.containers.insert(w.clone(), k);
+                    }
+                    self.item_alias.insert(w.clone(), alias.clone());
+                    let row = base_name(object).map(|(n, _)| n.to_owned());
+                    for n in std::iter::once(rows.as_str()).chain(row.as_deref()) {
+                        if let Some(defs) = state.get_mut(n) {
+                            defs.insert(w.clone());
+                        }
+                    }
+                }
+                if loop_item.is_none()
+                    && !self.container_write(target, object, &values, &reads, state)
+                    && !local_nested
+                {
                     // An attribute of another object (`state.total = v`), or
                     // the object one holds (`cfg.items[k] = v`) or an object
                     // in it (`cfg.items[k][j] = v`): whether the reads of the
@@ -1614,6 +3181,16 @@ impl<'a> Builder<'a> {
                         },
                         _ => None,
                     };
+                    // `x.total = v` or `x.items[k] = v` on an instance of a
+                    // known class.
+                    let receiver = match target {
+                        Expr::Attribute(a) => self.receiver_class(&a.value, state),
+                        Expr::Subscript(s) if !via_self => match s.value.as_ref() {
+                            Expr::Attribute(a) => self.receiver_class(&a.value, state),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
                     match (named, global) {
                         (Some((attr, into, depth)), _) => self.flow.self_writes.push(SelfWrite {
                             attr,
@@ -1623,6 +3200,7 @@ impl<'a> Builder<'a> {
                             via_self,
                             param,
                             depth,
+                            receiver,
                         }),
                         (None, Some((name, depth))) => {
                             let w = self.expr_node(target, self.snippet(target.range()));
@@ -1639,9 +3217,11 @@ impl<'a> Builder<'a> {
                                 depth,
                             });
                         }
+                        (None, None) if self.keeps_own_answer(target) => {}
                         (None, None) => {
                             self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
                             self.flow.escapes.insert(node.to_owned());
+                            self.other_escapes.insert(node.to_owned());
                         }
                     }
                 }
@@ -1667,6 +3247,65 @@ impl<'a> Builder<'a> {
                 .is_some_and(|d| d.len() == 1 && d.contains(id))
     }
 
+    /// The class (as written) of the instance `e` gives, when it is a name
+    /// every definition of which here holds an instance of that class.
+    fn receiver_class(&self, e: &Expr, state: &State) -> Option<String> {
+        let Expr::Name(n) = e else { return None };
+        if self.outer.contains(n.id.as_str()) {
+            return None;
+        }
+        let mut found: Option<&String> = None;
+        for d in state.get(n.id.as_str())? {
+            let t = self.types.get(d)?;
+            match found {
+                Some(f) if f != t => return None,
+                _ => found = Some(t),
+            }
+        }
+        found.cloned()
+    }
+
+    /// A name that holds what parameters of the function give.
+    fn is_given(&self, e: &Expr, state: &State) -> bool {
+        let Expr::Name(n) = e else { return false };
+        let defs = state.get(n.id.as_str());
+        defs.is_some_and(|ds| {
+            let node = |d| self.flow.nodes.get(d).map(|n| n.kind);
+            ds.iter().all(|d| node(d) == Some(FlowKind::Parameter))
+        })
+    }
+
+    /// `row` (or `row[k]`) where every definition of `row` is the target
+    /// of a loop over a container the function made and no other code
+    /// holds (`for row in rows`): the container's name and the alias.
+    fn loop_item(&self, object: &Expr, state: &State) -> Option<(String, (String, usize))> {
+        let (name, depth) = name_chain(object)?;
+        if self.outer.contains(name) || self.captured.contains(name) {
+            return None;
+        }
+        let mut found: Option<&(String, usize)> = None;
+        for d in state.get(name)? {
+            let a = self.item_alias.get(d)?;
+            match found {
+                Some(f) if f != a => return None,
+                _ => found = Some(a),
+            }
+        }
+        let (rows, d) = found?;
+        (rows != name
+            && self.own_container(rows, state).is_some()
+            && self.params_of(rows, state).is_empty()
+            && self.items.loop_item_ok(rows, d + depth))
+        .then(|| (rows.clone(), (rows.clone(), *d)))
+    }
+
+    /// The class (as written) the first parameter is annotated with
+    /// (`def update(m: Meter, n)`): for writes through it (see `is_self`).
+    fn first_param_class(&self) -> Option<String> {
+        let (_, id, _) = self.flow.params.first()?;
+        self.types.get(id).cloned()
+    }
+
     /// `e` is the first parameter, or a display or starred value with it.
     fn holds_self(&self, e: &Expr, state: &State) -> bool {
         match e {
@@ -1682,18 +3321,18 @@ impl<'a> Builder<'a> {
     /// The attribute of the first parameter a write target writes into
     /// (`self.total`) or through (`self.items[k]`), and how.
     fn self_target(&self, target: &Expr, state: &State) -> Option<(String, WriteInto, usize)> {
-        let mut object = match target {
+        match target {
             Expr::Attribute(a) if self.is_self(&a.value, state) => {
-                return Some((a.attr.to_string(), WriteInto::Attribute, 0));
+                Some((a.attr.to_string(), WriteInto::Attribute, 0))
             }
-            Expr::Attribute(a) => a.value.as_ref(),
-            Expr::Subscript(s) => s.value.as_ref(),
-            Expr::Call(c) => match c.func.as_ref() {
-                Expr::Attribute(a) => a.value.as_ref(),
-                _ => return None,
-            },
-            _ => return None,
-        };
+            Expr::Attribute(a) => self.held_by_self(&a.value, state),
+            Expr::Subscript(s) => self.held_by_self(&s.value, state),
+            _ => None,
+        }
+    }
+
+    /// The same of a write into `object`.
+    fn held_by_self(&self, mut object: &Expr, state: &State) -> Option<(String, WriteInto, usize)> {
         let mut into = WriteInto::Object;
         let mut depth = 0;
         loop {
@@ -1720,10 +3359,15 @@ impl<'a> Builder<'a> {
     /// that reaches is a container made in this function and no reference
     /// to it may have been kept elsewhere.
     fn own_container(&self, name: &str, state: &State) -> Option<Fresh> {
-        if self.outer.contains(name)
-            || self.captured.contains(name)
-            || state.contains_key(&kept_key(name))
-        {
+        if state.contains_key(&kept_key(name)) {
+            return None;
+        }
+        self.container_kind(name, state)
+    }
+
+    /// The same, whether or not a reference may have been kept.
+    fn container_kind(&self, name: &str, state: &State) -> Option<Fresh> {
+        if self.outer.contains(name) || self.captured.contains(name) {
             return None;
         }
         let defs = state.get(name)?;
@@ -1743,10 +3387,15 @@ impl<'a> Builder<'a> {
     /// returned (and nothing kept it since): the container is new if each
     /// call returns a new one (see `FunctionFlow::held_writes`).
     fn call_held(&self, name: &str, state: &State) -> Option<BTreeSet<String>> {
-        if self.outer.contains(name)
-            || self.captured.contains(name)
-            || state.contains_key(&kept_key(name))
-        {
+        if state.contains_key(&kept_key(name)) {
+            return None;
+        }
+        self.calls_held(name, state)
+    }
+
+    /// The same, whether or not a reference may have been kept.
+    fn calls_held(&self, name: &str, state: &State) -> Option<BTreeSet<String>> {
+        if self.outer.contains(name) || self.captured.contains(name) {
             return None;
         }
         let mut calls = BTreeSet::new();
@@ -1918,33 +3567,124 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// Mark the names whose container a reference may now be kept to.
+    /// Why a use of a container of kind `kind` may keep a reference to it:
+    /// `KEPT_ELSEWHERE`, or the call it is given to (see `call_cause`).
+    fn kept_cause(&self, u: Use<'_>, kind: Fresh) -> Option<String> {
+        let elsewhere = || Some(KEPT_ELSEWHERE.to_owned());
+        match (u, kind) {
+            (Use::Keep, _) => elsewhere(),
+            (Use::Arg(a), _) => Some(self.call_cause(a)),
+            (Use::Item, k) => (k == Fresh::Array).then(|| KEPT_ELSEWHERE.to_owned()),
+            (Use::Method(m, consumed, a), Fresh::Builtin) => (!(BUILTIN_SAFE.contains(&m)
+                || (consumed && VIEWS.contains(&m))))
+            .then(|| self.call_cause(a)),
+            (Use::Method(m, _, a), Fresh::Array) => {
+                (!ARRAY_SAFE.contains(&m)).then(|| self.call_cause(a))
+            }
+            (Use::Attr(a), Fresh::Array) => (!matches!(a, "shape" | "dtype" | "size" | "ndim"))
+                .then(|| KEPT_ELSEWHERE.to_owned()),
+            (Use::Attr(_), Fresh::Builtin) => elsewhere(),
+        }
+    }
+
+    /// `call id\tslot\tawaited` of a call argument: the call node of the
+    /// call (see `Builder::node`).
+    fn call_cause(&self, a: CallArg<'_>) -> String {
+        let path = self.path(a.call, &|n| matches!(n, AnyNodeRef::ExprCall(_)));
+        format!(
+            "{}:call:{}@{path}\t{}\t{}",
+            self.prefix,
+            self.symbol,
+            a.slot.name(),
+            u8::from(a.awaited)
+        )
+    }
+
+    /// Mark the names whose container a reference may now be kept to, with
+    /// why (see `kept_cause`).
     fn mark_kept(&mut self, uses: Vec<(&str, Use<'_>)>, state: &mut State) {
         for (name, u) in uses {
             let Some(kind) = self
-                .own_container(name, state)
-                .or_else(|| self.call_held(name, state).map(|_| Fresh::Builtin))
+                .container_kind(name, state)
+                .or_else(|| self.calls_held(name, state).map(|_| Fresh::Builtin))
             else {
                 continue;
             };
-            let kept = match (u, kind) {
-                (Use::Keep, _) => true,
-                (Use::Item, k) => k == Fresh::Array,
-                (Use::Method(m, consumed), Fresh::Builtin) => {
-                    !(BUILTIN_SAFE.contains(&m) || (consumed && VIEWS.contains(&m)))
-                }
-                (Use::Method(m, _), Fresh::Array) => !ARRAY_SAFE.contains(&m),
-                (Use::Attr(a), Fresh::Array) => !matches!(a, "shape" | "dtype" | "size" | "ndim"),
-                (Use::Attr(_), Fresh::Builtin) => true,
-            };
-            if kept {
+            if let Some(cause) = self.kept_cause(u, kind) {
                 let key = kept_key(name);
                 if !state.contains_key(&key) {
                     self.marked_now.insert(key.clone());
                 }
-                state.insert(key, BTreeSet::new());
+                state.entry(key).or_default().insert(cause);
             }
         }
+    }
+
+    /// For each parameter, the calls it is given to when only they may keep
+    /// a reference to its object (see `FunctionFlow::param_keeps`): every
+    /// other use reads it (items, attributes, methods that keep nothing,
+    /// iteration, builtins). A generator holds its arguments.
+    fn param_keeps(&self, def: &StmtFunctionDef) -> Vec<(String, Option<BTreeSet<String>>)> {
+        use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+        struct Uses<'s>(Vec<(&'s str, Use<'s>)>);
+        impl<'s> StatementVisitor<'s> for Uses<'s> {
+            fn visit_stmt(&mut self, stmt: &'s Stmt) {
+                statement_uses(stmt, &mut self.0);
+                match stmt {
+                    // Their bodies run elsewhere: names they use are
+                    // captured (see `Builder::captured`).
+                    Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                    Stmt::Match(m) => {
+                        for case in &m.cases {
+                            if let Some(g) = &case.guard {
+                                name_uses(g, Ctx::Test, &mut self.0);
+                            }
+                            self.visit_body(&case.body);
+                        }
+                    }
+                    _ => walk_stmt(self, stmt),
+                }
+            }
+        }
+        let generator = super::eval::is_generator(&def.body);
+        let mut uses = Uses(Vec::new());
+        uses.visit_body(&def.body);
+        self.flow
+            .params
+            .iter()
+            .map(|(name, id, kind)| {
+                let mut calls = Some(BTreeSet::new());
+                if generator
+                    || matches!(kind, ParamKind::VarArgs | ParamKind::VarKwargs)
+                    || self.captured.contains(name)
+                    || self.outer.contains(name)
+                {
+                    calls = None;
+                }
+                for (_, u) in uses.0.iter().filter(|(n, _)| n == name) {
+                    let Some(c) = calls.as_mut() else { break };
+                    // An attribute read gives the attribute's object.
+                    if matches!(u, Use::Attr(_)) {
+                        continue;
+                    }
+                    match self.kept_cause(*u, Fresh::Builtin) {
+                        Some(k) if k == KEPT_ELSEWHERE => calls = None,
+                        Some(k) => {
+                            c.insert(k);
+                        }
+                        None => {}
+                    }
+                }
+                (id.clone(), calls)
+            })
+            .collect()
+    }
+
+    /// The calls (see `call_cause`) a reference to what `name` holds was
+    /// given to, when it was kept only by them.
+    fn kept_by_calls(&self, name: &str, state: &State) -> Option<BTreeSet<String>> {
+        let causes = state.get(&kept_key(name))?;
+        (!causes.is_empty() && !causes.contains(KEPT_ELSEWHERE)).then(|| causes.clone())
     }
 
     /// Mark what a statement's own expressions may keep references to,
@@ -1952,64 +3692,7 @@ impl<'a> Builder<'a> {
     fn mark_statement(&mut self, stmt: &Stmt, state: &mut State) {
         self.marked_now.clear();
         let mut uses = Vec::new();
-        match stmt {
-            Stmt::If(i) => name_uses(&i.test, Ctx::Test, &mut uses),
-            Stmt::While(w) => name_uses(&w.test, Ctx::Test, &mut uses),
-            Stmt::Assert(a) => {
-                name_uses(&a.test, Ctx::Test, &mut uses);
-                if let Some(m) = &a.msg {
-                    name_uses(m, Ctx::Value, &mut uses);
-                }
-            }
-            Stmt::For(f) => name_uses(&f.iter, Ctx::Consumed, &mut uses),
-            Stmt::Assign(a) => {
-                name_uses(&a.value, Ctx::Value, &mut uses);
-                for t in &a.targets {
-                    target_uses(t, &mut uses);
-                }
-            }
-            Stmt::AnnAssign(a) => {
-                if let Some(v) = &a.value {
-                    name_uses(v, Ctx::Value, &mut uses);
-                }
-                target_uses(&a.target, &mut uses);
-            }
-            Stmt::AugAssign(a) => {
-                name_uses(&a.value, Ctx::Value, &mut uses);
-                target_uses(&a.target, &mut uses);
-            }
-            Stmt::Delete(_) => {}
-            Stmt::FunctionDef(f) => {
-                for d in &f.decorator_list {
-                    name_uses(&d.expression, Ctx::Value, &mut uses);
-                }
-                for p in f.parameters.iter_non_variadic_params() {
-                    if let Some(d) = &p.default {
-                        name_uses(d, Ctx::Value, &mut uses);
-                    }
-                }
-            }
-            Stmt::ClassDef(c) => {
-                for d in &c.decorator_list {
-                    name_uses(&d.expression, Ctx::Value, &mut uses);
-                }
-                if let Some(a) = &c.arguments {
-                    for e in a.args.iter().chain(a.keywords.iter().map(|k| &k.value)) {
-                        name_uses(e, Ctx::Value, &mut uses);
-                    }
-                }
-            }
-            Stmt::Raise(r) => {
-                for e in r.exc.iter().chain(r.cause.iter()) {
-                    name_uses(e, Ctx::Value, &mut uses);
-                }
-            }
-            _ => {
-                for e in own_exprs(stmt) {
-                    name_uses(e, Ctx::Value, &mut uses);
-                }
-            }
-        }
+        statement_uses(stmt, &mut uses);
         self.mark_kept(uses, state);
     }
 
@@ -2036,12 +3719,30 @@ impl<'a> Builder<'a> {
         if self.outer.contains(name) || matches!(name, "self" | "cls") {
             return false;
         }
+        // Not a call or `del rows[k]`.
+        let assigned = match at {
+            Expr::Subscript(s) => s.ctx != ExprContext::Del,
+            at => !matches!(at, Expr::Call(_)),
+        };
+        // `f(d); d[k] = v`: a container a reference to which was given only
+        // to calls is followed as one made here, and an escape unless no
+        // callee keeps it (see `FunctionFlow::kept_escapes`).
+        let kept_by = (direct && matches!(at, Expr::Subscript(_)) && !values.is_empty())
+            .then(|| self.kept_by_calls(name, state))
+            .flatten();
+        let unkept = kept_by.is_some();
         // A container made here, or what a call returned: followed as one
         // made here, an escape unless the call returns a new container.
-        let (kind, held) = match self.own_container(name, state) {
+        let own = self
+            .own_container(name, state)
+            .or_else(|| unkept.then(|| self.container_kind(name, state)).flatten());
+        let (kind, held) = match own {
             Some(k) => (k, None),
             // An attribute of it is followed by name (see `SelfWrite`).
-            None => match self.call_held(name, state) {
+            None => match self
+                .call_held(name, state)
+                .or_else(|| unkept.then(|| self.calls_held(name, state)).flatten())
+            {
                 Some(calls) if !matches!(at, Expr::Attribute(_)) => (Fresh::Builtin, Some(calls)),
                 _ => return false,
             },
@@ -2065,8 +3766,9 @@ impl<'a> Builder<'a> {
                 self.containers.insert(w.clone(), kind);
             }
             Some(calls) => {
-                // A method that adds items is no escape on any object.
-                if direct && !matches!(at, Expr::Call(_)) {
+                if direct && !assigned {
+                    self.flow.added_escapes.insert(w.clone());
+                } else if direct {
                     self.flow.held_writes.push(HeldWrite {
                         write: w.clone(),
                         values: values.to_vec(),
@@ -2079,11 +3781,20 @@ impl<'a> Builder<'a> {
         if let Some(p) = params.into_iter().next() {
             if direct {
                 self.flow.param_writes.push((w.clone(), p.clone()));
-                if matches!(at, Expr::Call(_)) {
+                if !assigned {
                     self.flow.added_writes.insert(w.clone());
                 }
             }
             self.param_of.insert(w.clone(), p);
+        }
+        if let Some(calls) = kept_by {
+            self.flow.incomplete.insert(ATTRIBUTE_WRITE.into());
+            for v in values {
+                self.flow.escapes.insert(v.clone());
+                self.flow
+                    .kept_escapes
+                    .push((v.clone(), w.clone(), calls.clone()));
+            }
         }
         if let Some(defs) = state.get_mut(name) {
             defs.insert(w);
@@ -2166,8 +3877,8 @@ impl<'a> Builder<'a> {
         let mut state = Some(state);
         let guards_at_entry = self.guards.len();
         for stmt in body {
-            let Some(current) = state.clone() else { break };
-            let mut s = current;
+            let Some(mut s) = state.take() else { break };
+            self.note_captured(&s);
             self.bind_walrus(stmt, &mut s);
             // Before the `return` itself counts as keeping the value.
             if let Stmt::Return(r) = stmt {
@@ -2210,6 +3921,9 @@ impl<'a> Builder<'a> {
                     if let [Expr::Name(_)] = a.targets.as_slice() {
                         self.hold_call_result(&a.value, &id);
                         self.note_attr_alias(&a.value, &id, &s);
+                        if let Some(t) = constructed_class(&a.value) {
+                            self.types.insert(id.clone(), t);
+                        }
                     }
                     for t in &a.targets {
                         self.bind(t, &id, &mut s);
@@ -2225,6 +3939,11 @@ impl<'a> Builder<'a> {
                         if let Expr::Name(_) = a.target.as_ref() {
                             self.hold_call_result(v, &id);
                             self.note_attr_alias(v, &id, &s);
+                            if let Some(t) =
+                                annotated_class(&a.annotation).or_else(|| constructed_class(v))
+                            {
+                                self.types.insert(id.clone(), t);
+                            }
                         }
                         self.bind(&a.target, &id, &mut s);
                     }
@@ -2264,63 +3983,27 @@ impl<'a> Builder<'a> {
                             offset: t.range().start().to_u32(),
                             consumer: Some(id.clone()),
                             slot: None,
+                            receiver: self.receiver_class(&t.value, &s),
+                            given: self.is_given(&t.value, &s),
+                            like: None,
                         });
                     }
+                    if self.sites.contains(&stmt.range()) {
+                        self.operand(stmt.range(), &id, Part::Left, Some(&a.target), &s);
+                        self.operand(stmt.range(), &id, Part::Right, Some(&a.value), &s);
+                    }
+                    self.extended(a, &id, &s);
                     self.bind(&a.target, &id, &mut s);
                 }
                 Stmt::Expr(e) => {
+                    self.adding = Some(e.value.range());
                     self.uses(&e.value, None, None, &s);
-                    // `items.append(value)`: a write into `items`. Followed
-                    // or not, as before it does not make the flow incomplete.
+                    self.adding = None;
+                    // `items.append(value)`: a write into `items`.
                     if let Expr::Call(c) = e.value.as_ref()
-                        && let Expr::Attribute(a) = c.func.as_ref()
-                        && ADDS_ITEMS.contains(&a.attr.as_str())
+                        && let Some((object, reads)) = added(c)
                     {
-                        let reads: Vec<&Expr> = c
-                            .arguments
-                            .args
-                            .iter()
-                            .map(|a| match a {
-                                Expr::Starred(st) => st.value.as_ref(),
-                                a => a,
-                            })
-                            .chain(c.arguments.keywords.iter().map(|k| &k.value))
-                            .collect();
-                        if let Some((attr, into, depth)) = self.self_target(&e.value, &s) {
-                            let w = self.expr_node(&e.value, self.snippet(e.value.range()));
-                            for r in &reads {
-                                self.uses(r, Some(&w), None, &s);
-                            }
-                            self.flow.self_writes.push(SelfWrite {
-                                attr,
-                                node: w,
-                                into,
-                                assigned: false,
-                                via_self: true,
-                                param: None,
-                                depth,
-                            });
-                        } else if !self.container_write(&e.value, &a.value, &[], &reads, &mut s)
-                            && let Expr::Name(n) = a.value.as_ref()
-                            && (self.globals.contains(n.id.as_str())
-                                || (!s.contains_key(n.id.as_str())
-                                    && !self.flow.locals.contains(n.id.as_str())
-                                    && !self.outer.contains(n.id.as_str())))
-                        {
-                            // `CACHE.append(v)` on a module-level name.
-                            let w = self.expr_node(&e.value, self.snippet(e.value.range()));
-                            for r in &reads {
-                                self.uses(r, Some(&w), None, &s);
-                            }
-                            self.flow.global_writes.push(GlobalWrite {
-                                name: n.id.to_string(),
-                                node: w,
-                                rebind: false,
-                                fresh: false,
-                                assigned: false,
-                                depth: 0,
-                            });
-                        }
+                        self.changes(object, &reads, &e.value, &mut s);
                     }
                 }
                 Stmt::Return(r) => {
@@ -2341,7 +4024,12 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 Stmt::Raise(r) => {
-                    for e in r.exc.iter().chain(r.cause.iter()) {
+                    if let Some(e) = &r.exc {
+                        let id = self.expr_node(e, self.snippet(stmt.range()));
+                        self.uses(e, Some(&id), None, &s);
+                        self.flow.raised.insert(id);
+                    }
+                    if let Some(e) = &r.cause {
                         self.uses(e, None, None, &s);
                     }
                     state = None;
@@ -2371,6 +4059,7 @@ impl<'a> Builder<'a> {
                             }
                             let c = self.cond_node(t);
                             self.uses(t, Some(&c), None, &s);
+                            self.note_keep_test(t, &c, &s);
                             self.guards.push(c);
                             guards_pushed += 1;
                         }
@@ -2421,6 +4110,11 @@ impl<'a> Builder<'a> {
                     let it = self.expr_node(&f.iter, label);
                     self.uses(&f.iter, Some(&it), None, &s);
                     self.bind(&f.target, &it, &mut s);
+                    if let Some((source, row)) = loop_item_target(&f.target, &f.iter) {
+                        for d in s.get(row).into_iter().flatten() {
+                            self.item_alias.insert(d.clone(), (source.to_owned(), 1));
+                        }
+                    }
                     self.guards.push(it.clone());
                     // Iterating a container sees what the body adds to it.
                     let live = match f.iter.as_ref() {
@@ -2543,11 +4237,14 @@ impl<'a> Builder<'a> {
                                 Expr::Subscript(x) => {
                                     self.uses(&x.value, None, None, &s);
                                     self.uses(&x.slice, None, None, &s);
+                                    self.changes(&x.value, &[&x.slice], t, &mut s);
                                 }
-                                Expr::Attribute(x) => self.uses(&x.value, None, None, &s),
+                                Expr::Attribute(x) => {
+                                    self.uses(&x.value, None, None, &s);
+                                    self.flow.incomplete.insert(DELETE.into());
+                                }
                                 _ => {}
                             }
-                            self.flow.incomplete.insert(DELETE.into());
                         }
                     }
                 }
@@ -2555,10 +4252,31 @@ impl<'a> Builder<'a> {
                     for d in &f.decorator_list {
                         self.uses(&d.expression, None, None, &s);
                     }
+                    for p in f.parameters.iter_non_variadic_params() {
+                        if let Some(d) = p.default.as_deref().filter(|d| !d.is_literal_expr()) {
+                            let id = self.expr_node(d, self.snippet(d.range()));
+                            self.uses(d, Some(&id), None, &s);
+                            let param = format!(
+                                "{}:param:{}.{}@args.{}",
+                                self.prefix, self.symbol, f.name.id, p.parameter.name.id
+                            );
+                            self.flow.nested_defaults.push((id, param));
+                        }
+                    }
                     s.remove(f.name.id.as_str());
                 }
                 Stmt::ClassDef(c) => {
-                    s.remove(c.name.id.as_str());
+                    // The class holds what its body assigns.
+                    let mut held = BTreeSet::new();
+                    for e in class_values(&c.body) {
+                        let id = self.expr_node(e, self.snippet(e.range()));
+                        self.uses(e, Some(&id), None, &s);
+                        held.insert(id);
+                    }
+                    match held.is_empty() {
+                        true => s.remove(c.name.id.as_str()),
+                        false => s.insert(c.name.id.to_string(), held),
+                    };
                 }
                 Stmt::Import(i) => {
                     for a in &i.names {
@@ -2595,6 +4313,10 @@ impl<'a> Builder<'a> {
                             if self.outer.contains(name) {
                                 self.flow.incomplete.insert(GLOBAL_WRITE.into());
                                 self.flow.escapes.insert(subject.clone());
+                                self.other_escapes.insert(subject.clone());
+                                self.flow
+                                    .escape_kinds
+                                    .insert(subject.clone(), WriteGap::Enclosing);
                             }
                             cs.insert(name.to_owned(), BTreeSet::from([subject.clone()]));
                             cs.remove(&kept_key(name));
@@ -2646,6 +4368,9 @@ impl<'a> Builder<'a> {
             state = Some(s);
         }
         self.guards.truncate(guards_at_entry);
+        if let Some(s) = &state {
+            self.note_captured(s);
+        }
         out.state = state;
         out
     }
@@ -2691,6 +4416,33 @@ pub(super) fn build(
     root: AnyNodeRef<'_>,
     module: &ParsedModule,
     prefix: &str,
+    sites: &crate::fast::HashSet<TextRange>,
+) -> FunctionFlow {
+    build_with(symbol, def, root, module, (prefix, sites), false)
+}
+
+/// The same flow with what nodes read and write by source position (see
+/// `FunctionFlow::name_uses`): built again for the few functions whose
+/// reads of an object are asked for (see `alias`), as keeping it for every
+/// function would take more memory than the flow itself.
+pub(super) fn build_recorded(
+    symbol: &str,
+    def: &StmtFunctionDef,
+    root: AnyNodeRef<'_>,
+    module: &ParsedModule,
+    prefix: &str,
+    sites: &crate::fast::HashSet<TextRange>,
+) -> FunctionFlow {
+    build_with(symbol, def, root, module, (prefix, sites), true)
+}
+
+fn build_with(
+    symbol: &str,
+    def: &StmtFunctionDef,
+    root: AnyNodeRef<'_>,
+    module: &ParsedModule,
+    (prefix, sites): (&str, &crate::fast::HashSet<TextRange>),
+    record: bool,
 ) -> FunctionFlow {
     let mut b = Builder {
         symbol,
@@ -2699,20 +4451,30 @@ pub(super) fn build(
         root,
         flow: FunctionFlow::default(),
         guards: Vec::new(),
-        walrus: std::collections::HashMap::new(),
+        walrus: crate::fast::HashMap::default(),
         outer: outer_names(&def.body),
         captured: captured_names(&def.body),
-        containers: std::collections::HashMap::new(),
-        param_of: std::collections::HashMap::new(),
+        containers: crate::fast::HashMap::default(),
+        param_of: crate::fast::HashMap::default(),
         marked_now: BTreeSet::new(),
-        held: std::collections::HashMap::new(),
-        call_ids: std::collections::HashMap::new(),
+        held: crate::fast::HashMap::default(),
+        call_ids: crate::fast::HashMap::default(),
         returned_calls: Vec::new(),
-        attr_alias: std::collections::HashMap::new(),
+        attr_alias: crate::fast::HashMap::default(),
         items: super::sharing::Sharing::of_function(def),
         globals: global_names(&def.body),
         literals: BTreeSet::new(),
         closure_names: BTreeSet::new(),
+        types: crate::fast::HashMap::default(),
+        item_alias: crate::fast::HashMap::default(),
+        other_escapes: crate::fast::HashSet::default(),
+        adding: None,
+        sites,
+        operand_slots: crate::fast::HashMap::default(),
+        in_operand: false,
+        hook: super::hooks::Setter::of(def),
+        keep_tests: crate::fast::HashMap::default(),
+        record,
     };
     b.flow.locals = local_names(def);
     b.flow.nonlocal_names = nested_nonlocals(&def.body);
@@ -2757,6 +4519,9 @@ pub(super) fn build(
         b.containers.insert(id.clone(), Fresh::Builtin);
         if matches!(kind, ParamKind::Positional | ParamKind::KeywordOnly) {
             b.param_of.insert(id.clone(), id.clone());
+            if let Some(t) = param.annotation.as_deref().and_then(annotated_class) {
+                b.types.insert(id.clone(), t);
+            }
         }
         state.insert(name, BTreeSet::from([id]));
     };
@@ -2773,6 +4538,9 @@ pub(super) fn build(
         add(&mut b, k, ParamKind::VarKwargs, &mut state);
     }
     b.block(&def.body, state);
+    b.flow.param_keeps = b.param_keeps(def);
+    let other = std::mem::take(&mut b.other_escapes);
+    b.flow.kept_escapes.retain(|(v, _, _)| !other.contains(v));
     // A generator returns a new generator, whatever its `return` gives.
     if super::eval::is_generator(&def.body) {
         b.flow.fresh_return = None;
@@ -2796,22 +4564,21 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ruff_source_file::LineIndex;
 
     fn flow_of(src: &str) -> FunctionFlow {
-        let ast = ruff_python_parser::parse_module(src)
-            .expect("parse")
-            .into_syntax();
-        let module = ParsedModule {
-            path: "m.py".into(),
-            text: src.into(),
-            index: LineIndex::from_source_text(src),
-            ast: ast.clone(),
-        };
+        let parsed = ruff_python_parser::parse_module(src).expect("parse");
+        let module = ParsedModule::new("m.py".into(), src.into(), parsed);
         let Stmt::FunctionDef(f) = &module.ast.body[0] else {
             panic!("def")
         };
-        build("m.f", f, AnyNodeRef::from(f), &module, "h")
+        build(
+            "m.f",
+            f,
+            AnyNodeRef::from(f),
+            &module,
+            "h",
+            &Default::default(),
+        )
     }
 
     fn has(flow: &FunctionFlow, from: &str, to: &str, kind: FlowEdgeKind) -> bool {

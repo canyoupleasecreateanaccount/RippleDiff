@@ -1,0 +1,164 @@
+Objects whose constructors read the clock, and queues.
+=== base m.py
+import datetime
+import queue
+import time
+
+
+def limit():
+    return 1
+
+
+class Rec:
+    def __init__(self, size):
+        self.q = queue.Queue(size)
+        self.running = {}
+
+    def add(self, item, *args):
+        cur = {"cmd": item}
+        if self.q.full():
+            self.q.get()
+        self.q.put(cur)
+        return cur
+
+
+class Base:
+    def __init__(self):
+        self.rec = Rec(10)
+        self.today = datetime.date.today()
+        self.n = 0
+
+    def plain(self):
+        return self.n + limit()
+
+    def day(self):
+        return self.today.year + limit()
+
+    def adds(self, x):
+        cur = self.rec.add("x", x)
+        self.n += 1
+        return cur, self.n + limit()
+
+
+def full(n):
+    q = queue.Queue(n)
+    if q.full():
+        return 0
+    return limit()
+=== base k.py
+import datetime
+
+
+def limit():
+    return 1
+
+
+class A:
+    def __init__(self):
+        self.today = datetime.date.today()
+
+    def day(self):
+        return self.today.year + limit()
+
+
+class B:
+    def __init__(self, n):
+        self.now = datetime.datetime.now()
+        self.n = n
+
+    def year(self, k):
+        return self.now.year + limit() + k
+
+
+def here(k):
+    return datetime.date.today().year + limit() + k
+
+
+def made(k):
+    return A().today.year + limit() + k
+=== head m.py
+import datetime
+import queue
+import time
+
+
+def limit():
+    return 2
+
+
+class Rec:
+    def __init__(self, size):
+        self.q = queue.Queue(size)
+        self.running = {}
+
+    def add(self, item, *args):
+        cur = {"cmd": item}
+        if self.q.full():
+            self.q.get()
+        self.q.put(cur)
+        return cur
+
+
+class Base:
+    def __init__(self):
+        self.rec = Rec(10)
+        self.today = datetime.date.today()
+        self.n = 0
+
+    def plain(self):
+        return self.n + limit()
+
+    def day(self):
+        return self.today.year + limit()
+
+    def adds(self, x):
+        cur = self.rec.add("x", x)
+        self.n += 1
+        return cur, self.n + limit()
+
+
+def full(n):
+    q = queue.Queue(n)
+    if q.full():
+        return 0
+    return limit()
+=== head k.py
+import datetime
+
+
+def limit():
+    return 2
+
+
+class A:
+    def __init__(self):
+        self.today = datetime.date.today()
+
+    def day(self):
+        return self.today.year + limit()
+
+
+class B:
+    def __init__(self, n):
+        self.now = datetime.datetime.now()
+        self.n = n
+
+    def year(self, k):
+        return self.now.year + limit() + k
+
+
+def here(k):
+    return datetime.date.today().year + limit() + k
+
+
+def made(k):
+    return A().today.year + limit() + k
+=== expect
+m.Base.plain: output_changed
+m.Base.day: output_changed
+m.Base.adds: output_changed
+m.full: same output_changed
+k.A.day: output_changed
+k.B.year: output_changed
+k.here: output_changed
+k.made: output_changed

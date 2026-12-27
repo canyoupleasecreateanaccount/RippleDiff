@@ -31,23 +31,23 @@ Annotated edges: precision=TP/(TP+FP), recall=TP/(TP+FN), report unknown separat
 Line coverage of the Rust code is measured with
 [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) over the whole
 test suite (`cargo llvm-cov --release --summary-only`); the CI job summary
-shows it. At v0.5: 77% of lines overall; at v0.7: 80.5%. At v0.8: 85.0%
-of lines and 91% of functions over 48,600 lines: the value model
-(`value.rs`) 87%, exploration 90%, Decimal 90%, dates 95%, the evaluator
-(`eval.rs`) 81%, the standard library models 80%, `match` 68%, `re` 71%,
-analysis, diff and report modules above 90%, the CLI 88%. Two table-like
-modules stay lowest: attributes of builtin values (`builtin_attrs.rs`,
-50%) and comparison of function values (`simulation/funcs.rs`, 66%), long
-tables of cases that the tests reach only in part.
+shows it. At v0.5: 77% of lines overall; at v0.7: 80.5%; at v0.8: 85.0%
+over 48,600 lines. At v0.9: 88.3% of lines and 91% of functions over
+101,700 lines: the value model (`value.rs`) 90%, exploration 91%, Decimal
+90%, dates 96%, `pathlib` 93%, the evaluator (`eval.rs`) 84%, the
+standard library models 84%, attributes of builtin values 96%, comparison
+of function values (`simulation/funcs.rs`) 84%, the CLI 92%. Lowest are
+`match` (60%), the search for the objects behind a name
+(`alias/found.rs`, 64%), and `re` (64% and 72%).
 
 Semantics of the evaluator are checked case by case against CPython: the
 `*_match_cpython` tests and `tests/batteries/*.py`. A battery is a Python
 module whose `CASES = [(function, [args]), ...]` lists calls;
 `batteries_match_cpython` runs every case through RippleDiff and CPython
 (one process per module) and requires the same value (type and repr) or
-exception type. About 1,000 cases: builtins and str methods, formatting,
-numbers and big ints, containers, statements and calls, classes,
-operators, module constants, Enum, Decimal and dates. To cover a new
+exception type. At v0.9: 7,511 cases in 181 files, about 5,300 functions
+and classes, from builtins, formatting and numbers to generators, `async`,
+classes with metaclasses, `match`, Decimal and dates. To cover a new
 construct, add cases that settle; cases the evaluator leaves UNKNOWN do
 not belong in a battery.
 
@@ -63,3 +63,14 @@ a few hundred seeds. The first 260 seeds (about 60,000 cases) found unbound
 locals and undefined names read as unknown instead of raising, lists
 changed while iterated, big-int slice bounds and Unicode whitespace; the
 cases are kept in `tests/batteries/fuzz_regressions.py`.
+
+The value flow has the same two. The cases of `tests/flows/*.txt` name the
+functions whose return value a changed `predict(n)` must reach, in a report
+that is complete (`changed_values_reach_the_functions_that_return_them`).
+`scripts/fuzz/flows.py BINARY SEED COUNT [--reduce]` writes random programs
+that hand dicts around (lists, attributes, module names, closures, lambdas,
+`partial`, methods taken by name, and the ways of the standard library to
+build, change and read containers) and write into them, runs each in CPython
+with two versions of `predict`, and lists those where a function's result
+differs and a complete report does not reach it. Run it for a few thousand
+programs after a change of the flow; reduced programs go to `tests/flows/`.

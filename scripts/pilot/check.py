@@ -21,7 +21,7 @@ import glob
 import json
 import sys
 
-KINDS = ("same", "same_error", "output_changed", "error_changed", "branch_changed", "unknown")
+KINDS = ("same", "same_error", "output_changed", "error_changed", "branch_changed", "outside_changed", "unknown")
 
 
 def load(d):
@@ -44,7 +44,9 @@ def totals(r):
 
 
 def share(c):
-    known = sum(c[k] for k in ("same", "same_error", "output_changed", "error_changed"))
+    known = sum(
+        c[k] for k in ("same", "same_error", "output_changed", "error_changed", "outside_changed")
+    )
     return c["unknown"] / max(1, known + c["unknown"])
 
 

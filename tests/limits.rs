@@ -269,10 +269,10 @@ fn deep_nesting_is_not_walked() {
     let bodies = [
         nest(4500, "    return 1"),
         nest(4500, "    return a == b"),
-        nest(100, "    return a"),
-        nest(100, "    return str(a)"),
-        nest(100, "    return copy.deepcopy(a)"),
-        nest(60, "    return len(str(a))"),
+        nest(300, "    return a"),
+        nest(300, "    return str(a)"),
+        nest(300, "    return copy.deepcopy(a)"),
+        nest(240, "    return len(str(a))"),
         "    a = ()\n    for i in range(9999):\n        a = (a,)\n    return 1".to_owned(),
     ];
     let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
@@ -290,8 +290,8 @@ fn deep_nesting_is_not_walked() {
     assert_eq!(after(&r[2]), TOO_DEEP);
     assert_eq!(after(&r[3]), TOO_DEEP);
     assert_eq!(after(&r[4]), TOO_DEEP);
-    // 60 levels are within the limit.
-    assert_eq!(after(&r[5]), "VALUE 122");
+    // 240 levels are within the limit.
+    assert_eq!(after(&r[5]), "VALUE 482");
     assert!(unrecorded(&r[5]).is_empty());
     assert_eq!(after(&r[6]), "VALUE 1");
 }
@@ -498,6 +498,23 @@ fn comparing_shared_flat_containers_is_counted() {
     assert_eq!(after(&r[3]), "VALUE True");
 }
 
+/// With a value from outside the analyzed code in them, containers compare
+/// item by item in the evaluator: the items are counted there too.
+#[test]
+fn comparing_shared_containers_of_outside_values_is_counted() {
+    let r = runs(
+        "import tool",
+        &[
+            "    v = tool.make()\n    a = [[[0] * 9999 + [v]] * 9999] * 9999\n    b = [[[0] * 9999 + [v]] * 9999] * 9999\n    return a == b",
+            "    v = tool.make()\n    a = [[0] * 999 + [v]] * 9\n    b = [[0] * 999 + [v]] * 9\n    return a == b",
+            "    v = tool.make()\n    xs = [v]\n    for i in range(200):\n        xs = [xs, xs]\n    ys = [v]\n    for i in range(200):\n        ys = [ys, ys]\n    return xs == ys",
+        ],
+    );
+    assert_eq!(after(&r[0]), WALK);
+    assert_eq!(after(&r[1]), "VALUE True");
+    assert_eq!(after(&r[2]), WALK);
+}
+
 /// Set items and dict keys are found by comparing with each in turn, where
 /// CPython hashes: `len(set(xs))` in a loop that grows `xs` is quadratic
 /// work in each step (found by the differential fuzzer, it ran for hours).
@@ -515,6 +532,32 @@ fn set_and_dict_lookups_are_counted() {
     assert_eq!(after(&r[0]), LOOKUPS);
     assert_eq!(after(&r[1]), LOOKUPS);
     assert_eq!(after(&r[2]), "VALUE (3000, True, True)");
+}
+
+/// A step can make thousands of items: `repeat` copies of a long pool, or
+/// a row of a table. Neither the size of one container nor the step budget
+/// kept the memory small (12 GB for the product), and nothing times a huge
+/// count went over the count.
+#[test]
+fn items_made_are_counted() {
+    let r = runs(
+        "import itertools\nfrom collections import deque",
+        &[
+            "    n = 0\n    for t in itertools.product(range(10000), repeat=9000):\n        n += len(t)\n        if n > 20000:\n            break\n    return n + x",
+            "    out = []\n    for t in itertools.product(range(2), repeat=9000):\n        out.append(t)\n    return len(out)",
+            "    out = []\n    for i in range(9000):\n        out.append([i] * 9000)\n    return len(out)",
+            "    out = []\n    for i in range(9000):\n        row = []\n        row.extend(range(9000))\n        out.append(row)\n    return len(out)",
+            "    d = deque() * 10 ** 15\n    return len(d) + len([] * 10 ** 15)",
+        ],
+    );
+    assert_eq!(after(&r[0]), "VALUE 27001");
+    for run in &r[1..4] {
+        assert_eq!(
+            after(run),
+            "UNKNOWN making containers of more than 20000000 items in all is outside the subset"
+        );
+    }
+    assert_eq!(after(&r[4]), "VALUE 0");
 }
 
 /// Counts and sizes at the end of the 64-bit ints: refused or computed,
@@ -578,5 +621,29 @@ fn counts_at_the_end_of_the_int_range() {
     );
     for (run, (body, expected)) in r.iter().zip(cases) {
         assert_eq!(after(run), *expected, "{body}");
+    }
+}
+
+/// What the static search keeps must not grow with every step of the code it
+/// reads.
+#[test]
+fn the_static_search_does_not_grow_without_end() {
+    // Each call of `walk` hands a longer path on.
+    let shown: String = (0..12)
+        .map(|i| format!("    outside.show(error.part{i})\n"))
+        .collect();
+    let calls_itself = format!(
+        "import outside\n\nERROR = outside.make()\n\n\ndef walk(error, depth):\n{shown}    walk(error.cause, depth + 1)\n\n\nwalk(ERROR, 0)\n"
+    );
+    // Each statement gives a name what another one holds, one deeper.
+    let steps: String = (0..4000)
+        .map(|i| format!("        n{} = n{}.a{}\n", i % 30, (i * 7 + 3) % 30, i % 40))
+        .collect();
+    let names = format!(
+        "class C:\n    def __init__(self):\n        self.rows = {{}}\n\n    def add(self, k, v):\n        self.rows[k] = v\n\n    def work(self):\n        n3 = self.rows\n{steps}"
+    );
+    for module in [&calls_itself, &names] {
+        let run = runs(module, &["    return x + 1"]);
+        assert_eq!(after(&run[0]), "VALUE 2");
     }
 }

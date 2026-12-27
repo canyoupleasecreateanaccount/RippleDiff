@@ -1,0 +1,101 @@
+Methods of builtin values held in variables, dunder methods called by name,
+str(bytes, encoding), translate, json.dumps of enums and of other objects.
+=== file m.py
+import enum
+import json
+import re
+
+PAT = re.compile(r"a(\d)")
+
+
+def held(n):
+    out = []
+    add = out.append
+    add(n)
+    add(NNN)
+    f = "x{}y".format
+    g = PAT.sub
+    m = PAT.match
+    return out, f(n), g(r"<\1>", "a1 a2"), m("a7").group(1), list(map(str.upper, ["a"]))
+
+
+def in_lists(n):
+    fs = [(4.0).is_integer, [3, 1].__len__, {"a": NNN}.__getitem__]
+    return [f() for f in fs[:2]], fs[2]("a"), {"a": NNN}.get("b", n)
+
+
+def by_name(n):
+    return [1, 2].__len__() + NNN, {"a": 1}.__contains__("a"), (1, 2).__getitem__(0), "a".__eq__("a")
+
+
+def asked(n: int):
+    x = [n, NNN]
+    if getattr(x, "__iter__", False) and len(x) == 2:
+        return x[1], hasattr(x, "append"), getattr(n, "__iter__", False)
+    return None
+
+
+def numbers(n):
+    return n.real, (2.5).is_integer(), (n + NNN).denominator, getattr(1.5, "imag"), (5).bit_length()
+
+
+def decoded(n):
+    return str(b"abc", "utf-8"), str(b"abc", encoding="ascii") + str(NNN)
+
+
+def translated(n):
+    t = {7: None, 97: "b", 98: NNN + 98}
+    return (
+        "abc\x07".translate(t),
+        "abc".translate(str.maketrans("ab", "xy")),
+        "abc".translate(str.maketrans("", "", "a")),
+        "ab".translate(str.maketrans({"a": "zz", 98: None})),
+    )
+
+
+class Color(str, enum.Enum):
+    RED = "red"
+
+
+class Num(enum.IntEnum):
+    ONE = 1
+
+
+class Plain:
+    pass
+
+
+def dumped(n):
+    return json.dumps({"c": Color.RED, "n": Num.ONE, "k": NNN})
+
+
+def refused(n):
+    return json.dumps({"c": Plain(), "k": NNN})
+=== values
+m.held(1)
+  before: ([1, 1], 'x1y', '<1> <2>', '7', ['A'])
+  after: ([1, 2], 'x1y', '<1> <2>', '7', ['A'])
+m.in_lists(1)
+  before: ([True, 2], 1, 1)
+  after: ([True, 2], 2, 1)
+m.by_name(1)
+  before: (3, True, 1, True)
+  after: (4, True, 1, True)
+m.asked(1)
+  before: (1, True, False)
+  after: (2, True, False)
+m.numbers(1)
+  before: (1, False, 1, 0.0, 3)
+  after: (1, False, 1, 0.0, 3)
+m.decoded(1)
+  before: ('abc', 'abc1')
+  after: ('abc', 'abc2')
+m.translated(1)
+  before: ('bcc', 'xyc', 'bc', 'zz')
+  after: ('bdc', 'xyc', 'bc', 'zz')
+m.dumped(1)
+  before: '{"c": "red", "n": 1, "k": 1}'
+  after: '{"c": "red", "n": 1, "k": 2}'
+m.refused(1)
+  before: raises TypeError: Object of type Plain is not JSON serializable
+  after: raises TypeError: Object of type Plain is not JSON serializable

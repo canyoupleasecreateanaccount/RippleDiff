@@ -3,11 +3,12 @@
 //! outside the source root), and the rows of `@pytest.mark.parametrize`
 //! tests that pass their parameters on to it. The code is only read.
 
-use std::collections::{BTreeMap, HashMap};
+use crate::fast::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{self as ast, Expr, Stmt};
+use ruff_python_ast::{self as ast, Expr, ModModule, Stmt};
 
 use crate::languages::python::enums::dotted;
 use crate::languages::python::eval::{SimEnv, literal_default};
@@ -28,9 +29,17 @@ struct Signature {
     keyword: Vec<String>,
 }
 
-/// Collect samples for `entries` from the `.py` files under `root`.
-pub fn mine(root: &Path, files: &[String], entries: &[String], env: &dyn SimEnv) -> Samples {
-    let mut sigs: HashMap<&str, Signature> = HashMap::new();
+/// Collect samples for `entries` from the `.py` files under `root`;
+/// `named` gives the module of a file that has another name than its path,
+/// and reads such names in the imports of the file.
+pub fn mine(
+    root: &Path,
+    files: &[String],
+    entries: &[String],
+    env: &dyn SimEnv,
+    named: &dyn Fn(&str, &mut ModModule) -> Option<String>,
+) -> Samples {
+    let mut sigs: HashMap<&str, Signature> = HashMap::default();
     for entry in entries {
         // Instance methods need a receiver whose class a call site does not
         // say; plain functions, static and class methods are mined.
@@ -90,17 +99,18 @@ pub fn mine(root: &Path, files: &[String], entries: &[String], env: &dyn SimEnv)
         let Ok(parsed) = ruff_python_parser::parse_module(&text) else {
             continue;
         };
-        let module = module_name(rel);
+        let mut ast = parsed.into_syntax();
+        let module = named(rel, &mut ast).unwrap_or_else(|| module_name(rel));
         let mut v = Calls {
             env,
             sigs: &sigs,
             module: &module,
             package: rel.ends_with("__init__.py"),
-            imports: vec![HashMap::new()],
+            imports: vec![HashMap::default()],
             params: Vec::new(),
             out: &mut out,
         };
-        v.visit_body(&parsed.syntax().body);
+        v.visit_body(&ast.body);
     }
     out
 }
@@ -294,7 +304,7 @@ impl Calls<'_> {
 
 /// `@pytest.mark.parametrize("a, b", [(1, 2), (3, 4)])`: values by name.
 fn parametrized(def: &ast::StmtFunctionDef) -> HashMap<String, Vec<Value>> {
-    let mut out: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut out: HashMap<String, Vec<Value>> = HashMap::default();
     for d in &def.decorator_list {
         let Expr::Call(c) = &d.expression else {
             continue;
@@ -370,7 +380,7 @@ impl Visitor<'_> for Calls<'_> {
                 for d in &f.decorator_list {
                     self.visit_expr(&d.expression);
                 }
-                self.imports.push(HashMap::new());
+                self.imports.push(HashMap::default());
                 self.params.push(parametrized(f));
                 self.visit_body(&f.body);
                 self.params.pop();

@@ -1,0 +1,101 @@
+A parameter without an annotation has the kind the functions it is handed to declare.
+=== base m.py
+def inner(name: str, xs: list[str]):
+    return name + xs[0]
+
+
+def deep(a):
+    return a.upper()
+
+
+def middle(b):
+    return deep(b)
+
+
+def outer(name, xs):
+    return inner(name, xs), 1
+
+
+def top(c):
+    return middle(c), 1
+
+
+def star(d, *rest):
+    return g(d, *rest), 1
+
+
+def g(*args):
+    return f(*args)
+
+
+def f(x, y=2):
+    return x * y
+
+
+class Box:
+    def __init__(self, label, size):
+        self.label = label
+        self.size = size
+
+    def show(self):
+        return inner(self.label, []) if self.size > 3 else deep(self.label)
+
+
+def opt(p=None):
+    if p is None:
+        return 1
+    return inner(p, ["a"]), 1
+
+=== head m.py
+def inner(name: str, xs: list[str]):
+    return name + xs[0]
+
+
+def deep(a):
+    return a.upper()
+
+
+def middle(b):
+    return deep(b)
+
+
+def outer(name, xs):
+    return inner(name, xs), 2
+
+
+def top(c):
+    return middle(c), 2
+
+
+def star(d, *rest):
+    return g(d, *rest), 2
+
+
+def g(*args):
+    return f(*args)
+
+
+def f(x, y=2):
+    return x * y
+
+
+class Box:
+    def __init__(self, label, size):
+        self.label = label
+        self.size = size
+
+    def show(self):
+        return inner(self.label, []) if self.size > 4 else deep(self.label)
+
+
+def opt(p=None):
+    if p is None:
+        return 1
+    return inner(p, ["a"]), 2
+
+=== expect
+m.Box.show: same outside_changed branch_changed error_changed
+m.opt: same output_changed
+m.outer: same_error output_changed
+m.star: output_changed
+m.top: output_changed

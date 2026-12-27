@@ -5,8 +5,9 @@
 //! request). The call graph PyCG gives depends only on the Python files
 //! analyzed, the source root and the object cap: an entry is keyed by a
 //! digest of those and of the versions of RippleDiff and PyCG, and holds
-//! the graph and the diagnostics PyCG gave. A missing, unreadable or
-//! mismatched entry is computed again; a failed analysis is not stored.
+//! the graph and the diagnostics PyCG gave, as gzipped JSON (about a
+//! twelfth of its size: ids repeat). A missing, unreadable or mismatched
+//! entry is computed again; a failed analysis is not stored.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -20,7 +21,7 @@ use crate::model::{
 };
 
 /// Changes whenever what is stored or how PyCG's output is read changes.
-const FORMAT: &str = "rd-callgraph-1";
+const FORMAT: &str = "rd-callgraph-5";
 /// The PyCG revision RippleDiff builds with (Cargo.toml).
 const PYCG_REV: &str = "b9c8fdfc6ce1b62ed2c3c46a4b6d93b321edcd1f";
 
@@ -85,8 +86,14 @@ pub(super) struct Cached {
 }
 
 /// Digest of what the call graph depends on (two FNV-1a 64-bit hashes
-/// with different offsets: 128 bits).
-pub(super) fn key(modules: &BTreeMap<String, ParsedModule>, source_root: &str, cap: u32) -> String {
+/// with different offsets: 128 bits). `read_as` holds the modules PyCG
+/// reads with another text (see `descriptors`).
+pub(super) fn key(
+    modules: &BTreeMap<String, ParsedModule>,
+    read_as: &BTreeMap<String, String>,
+    source_root: &str,
+    cap: u32,
+) -> String {
     let mut a: u64 = 0xcbf2_9ce4_8422_2325;
     let mut b: u64 = 0x6c62_272e_07bb_0142;
     let mut feed = |bytes: &[u8]| {
@@ -103,18 +110,23 @@ pub(super) fn key(modules: &BTreeMap<String, ParsedModule>, source_root: &str, c
     for (name, m) in modules {
         feed(name.as_bytes());
         feed(m.path.as_bytes());
-        feed(m.text.as_bytes());
+        feed(read_as.get(name).unwrap_or(&m.text).as_bytes());
     }
     format!("{a:016x}{b:016x}")
 }
 
 fn file(dir: &Path, key: &str) -> PathBuf {
-    dir.join(format!("callgraph-{key}.json"))
+    dir.join(format!("callgraph-{key}.json.gz"))
 }
 
 /// The cached call graph for `key`, if there is a readable one.
 pub(super) fn load(dir: &Path, key: &str, side: Side) -> Option<Cached> {
-    let text = std::fs::read(file(dir, key)).ok()?;
+    use std::io::Read;
+    let gz = std::fs::File::open(file(dir, key)).ok()?;
+    let mut text = Vec::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_end(&mut text)
+        .ok()?;
     let entry: Entry = serde_json::from_slice(&text).ok()?;
     if entry.key != key {
         return None;
@@ -239,7 +251,11 @@ pub(super) fn store(dir: &Path, key: &str, graph: &SnapshotGraph, diagnostics: &
             })
             .collect(),
     };
-    let Ok(text) = serde_json::to_vec(&entry) else {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    if serde_json::to_writer(&mut gz, &entry).is_err() {
+        return;
+    }
+    let Ok(bytes) = gz.finish() else {
         return;
     };
     if std::fs::create_dir_all(dir).is_err() {
@@ -247,7 +263,7 @@ pub(super) fn store(dir: &Path, key: &str, graph: &SnapshotGraph, diagnostics: &
     }
     let target = file(dir, key);
     let tmp = dir.join(format!(".callgraph-{key}.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, text).is_ok() && std::fs::rename(&tmp, &target).is_err() {
+    if std::fs::write(&tmp, bytes).is_err() || std::fs::rename(&tmp, &target).is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::model::{AnalysisReport, ChangeSet, ImpactKind, StaticStatus, ValueFlow};
+use crate::simulation::explore::{HIDDEN_CHANGE, SAME_CODE};
 
 /// Most callers named per list; the rest are counted.
 const MAX_NAMES: usize = 6;
@@ -250,7 +251,8 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
         StaticStatus::Partial => {
             let _ = writeln!(
                 out,
-                "Analysis: **partial** ({})  ",
+                "Analysis: **partial**{} ({})  ",
+                crate::model::followed_text(&report.completeness.flow),
                 report.completeness.reasons.join("; ")
             );
         }
@@ -266,7 +268,13 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
     let status: BTreeMap<&str, String> = report
         .changed_symbols
         .iter()
-        .map(|c| (c.symbol.as_str(), format!("{:?}", c.status).to_lowercase()))
+        .map(|c| {
+            let mut status = format!("{:?}", c.status).to_lowercase();
+            if c.same_code {
+                status.push_str(" (docstrings or annotations only, the code is the same)");
+            }
+            (c.symbol.as_str(), status)
+        })
         .collect();
     for (i, set) in sets.iter().enumerate() {
         let _ = writeln!(out, "#### {}. {}\n", i + 1, code(&set.title));
@@ -360,6 +368,9 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
             })
             .partition(|e| e.skipped.is_some());
         if !explored.is_empty() {
+            // Functions whose findings are the most trusted first.
+            let mut explored = explored;
+            explored.sort_by_key(|e| std::cmp::Reverse(super::prompt::best_confidence(&e.cases)));
             let cases: usize = explored.iter().map(|e| e.cases.len()).sum();
             let _ = writeln!(
                 out,
@@ -385,13 +396,18 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                 }
                 let _ = writeln!(
                     out,
-                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, unknown {} of {}{}",
+                    "  - {}: output changed in {}, branch changed in {}, errors changed in {}, same exception type in {}, unchanged in {}, {}unknown {} of {}{}",
                     code(&e.entry),
                     c.output_changed,
                     c.branch_changed,
                     c.error_changed,
                     c.same_error,
                     c.same,
+                    if c.outside_changed > 0 {
+                        format!("outside code used differently in {}, ", c.outside_changed)
+                    } else {
+                        String::new()
+                    },
                     c.unknown,
                     e.cases.len(),
                     if c.external > 0 {
@@ -403,7 +419,45 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                         String::new()
                     }
                 );
+                for (what, n) in super::prompt::outside_changes(&e.cases, MAX_NAMES) {
+                    let _ = writeln!(out, "    - {} ({n} case(s))", code(&what));
+                }
+                for n in e.notes.iter().filter(|n| n.starts_with(HIDDEN_CHANGE)) {
+                    let _ = writeln!(out, "    - {}", code(n));
+                }
+                let levels = super::prompt::confidence_counts(&e.cases);
+                if !levels.is_empty() {
+                    let _ = writeln!(out, "    - changed output or error by confidence: {levels}");
+                }
             }
+        }
+        let (same, skipped): (Vec<_>, Vec<_>) = skipped.into_iter().partition(|e| e.same_code);
+        if !same.is_empty() {
+            let names: Vec<String> = same
+                .iter()
+                .take(MAX_NAMES)
+                .map(|e| code(&e.entry).to_string())
+                .collect();
+            let more = match same.len().saturating_sub(MAX_NAMES) {
+                0 => String::new(),
+                n => format!(", {n} more"),
+            };
+            let conditional = same
+                .iter()
+                .filter(|e| e.skipped.as_deref() != Some(SAME_CODE))
+                .count();
+            let _ = writeln!(
+                out,
+                "- {} function(s) not run, because the code they run is the same in both versions{}: {}{more}",
+                same.len(),
+                match conditional {
+                    0 => String::new(),
+                    n => format!(
+                        " ({n} of them unless they are given an object with a changed member, named in `analysis.json`)"
+                    ),
+                },
+                names.join(", ")
+            );
         }
         if !skipped.is_empty() {
             let _ = writeln!(out, "- Explore skipped {} function(s).", skipped.len());

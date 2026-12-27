@@ -1,0 +1,267 @@
+Names of functions the import binds again, and what is registered with a
+dispatcher: the runs use the last binding, and a changed one is no proof
+that both versions run the same code.
+=== base conf.py
+T = int
+FAST = True
+LOW, HIGH = min, max
+=== head conf.py
+T = str
+FAST = False
+LOW, HIGH = max, max
+=== base m.py
+import functools
+
+import conf
+from conf import FAST
+
+
+def twice(f):
+    def run(*a):
+        return f(*a) * 2
+
+    return run
+
+
+def thrice(f):
+    def run(*a):
+        return f(*a) * 3
+
+    return run
+
+
+def wrapped(x: int):
+    return x
+
+
+wrapped = twice(wrapped)
+
+
+def use_wrapped(x: int):
+    return wrapped(x)
+
+
+def by_lambda(x):
+    return 1
+
+
+by_lambda = lambda x: x + 1
+
+
+def use_lambda(x: int):
+    return by_lambda(x)
+
+
+def second(x):
+    return 1
+
+
+def second(x):
+    return 2
+
+
+def use_second(x: int):
+    return second(x)
+
+
+def in_branch(x):
+    return 1
+
+
+if FAST:
+
+    def in_branch(x):
+        return 2
+
+
+def use_branch(x: int):
+    return in_branch(x)
+
+
+@functools.singledispatch
+def show(x):
+    return "any"
+
+
+@show.register(int)
+def _(x):
+    return 1
+
+
+def use_int(x: int):
+    return show(x)
+
+
+def use_str(x: str):
+    return show(x)
+
+
+def base(x):
+    return "base"
+
+
+put = functools.singledispatch(base)
+put.register(int, lambda x: "one")
+
+
+def use_put(x: int):
+    return put(x)
+
+
+@functools.singledispatch
+def name(x):
+    return "any"
+
+
+@name.register(conf.T)
+def _named(x):
+    return "T"
+
+
+def use_name(x: int):
+    return name(x)
+
+
+def convert(x: str):
+    return conf.T(x)
+
+
+def lowest(x: int):
+    return conf.LOW(x, 2)
+
+
+def highest(x: int):
+    return conf.HIGH(x, 2)
+=== head m.py
+import functools
+
+import conf
+from conf import FAST
+
+
+def twice(f):
+    def run(*a):
+        return f(*a) * 2
+
+    return run
+
+
+def thrice(f):
+    def run(*a):
+        return f(*a) * 3
+
+    return run
+
+
+def wrapped(x: int):
+    return x
+
+
+wrapped = thrice(wrapped)
+
+
+def use_wrapped(x: int):
+    return wrapped(x)
+
+
+def by_lambda(x):
+    return 1
+
+
+by_lambda = lambda x: x + 2
+
+
+def use_lambda(x: int):
+    return by_lambda(x)
+
+
+def second(x):
+    return 1
+
+
+def second(x):
+    return 3
+
+
+def use_second(x: int):
+    return second(x)
+
+
+def in_branch(x):
+    return 1
+
+
+if FAST:
+
+    def in_branch(x):
+        return 2
+
+
+def use_branch(x: int):
+    return in_branch(x)
+
+
+@functools.singledispatch
+def show(x):
+    return "any"
+
+
+@show.register(int)
+def _(x):
+    return 2
+
+
+def use_int(x: int):
+    return show(x)
+
+
+def use_str(x: str):
+    return show(x)
+
+
+def base(x):
+    return "base"
+
+
+put = functools.singledispatch(base)
+put.register(str, lambda x: "one")
+
+
+def use_put(x: int):
+    return put(x)
+
+
+@functools.singledispatch
+def name(x):
+    return "any"
+
+
+@name.register(conf.T)
+def _named(x):
+    return "T"
+
+
+def use_name(x: int):
+    return name(x)
+
+
+def convert(x: str):
+    return conf.T(x)
+
+
+def lowest(x: int):
+    return conf.LOW(x, 2)
+
+
+def highest(x: int):
+    return conf.HIGH(x, 2)
+=== expect
+m.use_wrapped: same output_changed
+m.use_lambda: output_changed
+m.use_second: output_changed
+m.use_branch: output_changed
+m.use_int: output_changed
+m.use_put: output_changed
+m.use_name: output_changed
+m.convert: output_changed branch_changed error_changed
+m.lowest: same output_changed

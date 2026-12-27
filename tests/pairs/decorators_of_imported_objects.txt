@@ -1,0 +1,80 @@
+Decorators that are methods of objects of another module.
+=== base hh.py
+class Handler:
+    def __init__(self, version):
+        self.v = version
+
+    def __call__(self, f):
+        def inner(*a):
+            return f(*a), self.v
+        return inner
+
+    def argument(self, name):
+        def deco(f):
+            def inner(*a):
+                return f(*a), name
+            return inner
+        return deco
+
+
+h = Handler("1")
+=== base m.py
+from hh import h
+
+
+@h
+def u1(x):
+    return x
+
+
+@h.argument("q")
+def u2(x):
+    return x
+
+
+def e0():
+    return h.v, limit()
+
+
+def e1():
+    return u1(3), limit()
+
+
+def e2():
+    return u2(3), limit()
+
+
+def limit():
+    return 1
+=== head m.py
+from hh import h
+
+
+@h
+def u1(x):
+    return x
+
+
+@h.argument("q")
+def u2(x):
+    return x
+
+
+def e0():
+    return h.v, limit()
+
+
+def e1():
+    return u1(3), limit()
+
+
+def e2():
+    return u2(3), limit()
+
+
+def limit():
+    return 2
+=== expect
+m.e0: output_changed
+m.e1: output_changed
+m.e2: output_changed

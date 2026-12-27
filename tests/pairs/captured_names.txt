@@ -1,0 +1,84 @@
+Code given to outside calls that reads names of functions around it, builtins of modules with globals() and names that are missing.
+=== base m.py
+import atexit
+from textwrap import dedent
+
+from pack import gone, there
+
+__all__ = [n for n in globals() if not n.startswith("_")]
+
+
+def limit():
+    return 1
+
+
+def compiled(text):
+    exec(dedent(text))
+
+
+def given(args):
+    limit()
+
+    def inner():
+        return args, float("1"), __name__
+
+    return atexit.register(inner)
+
+
+def missing(x):
+    limit()
+
+    def inner():
+        return gone(x)
+
+    return atexit.register(inner)
+
+
+if __name__ == "__main__":
+    args = limit()
+=== base pack/__init__.py
+def there():
+    return 1
+=== head m.py
+import atexit
+from textwrap import dedent
+
+from pack import gone, there
+
+__all__ = [n for n in globals() if not n.startswith("_")]
+
+
+def limit():
+    return 2
+
+
+def compiled(text):
+    exec(dedent(text))
+
+
+def given(args):
+    limit()
+
+    def inner():
+        return args, float("1"), __name__
+
+    return atexit.register(inner)
+
+
+def missing(x):
+    limit()
+
+    def inner():
+        return gone(x)
+
+    return atexit.register(inner)
+
+
+if __name__ == "__main__":
+    args = limit()
+=== head pack/__init__.py
+def there():
+    return 1
+=== expect
+m.given: same
+m.missing: same

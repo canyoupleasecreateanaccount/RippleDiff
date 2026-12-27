@@ -1,23 +1,17 @@
 //! Change detection between two snapshots (SDD §7.1).
 //!
 //! Symbols are matched by canonical name (with redefinition ordinals). Code
-//! status compares syntax trees without positions (`ComparableStmt`), so
+//! status compares hashes of syntax trees without positions (`ComparableStmt`), so
 //! whitespace and comment edits are UNCHANGED with `formatting_only`, while
 //! docstrings, defaults and decorators count as changes.
 
 use std::collections::BTreeSet;
 
-use ruff_python_ast::comparable::ComparableStmt;
-
 use crate::languages::python::{Callable, PythonSnapshot};
 use crate::model::{ChangeStatus, ChangedSymbol, Match};
 
 fn same_syntax(a: &Callable, b: &Callable) -> bool {
-    a.fingerprint.len() == b.fingerprint.len()
-        && a.fingerprint
-            .iter()
-            .zip(&b.fingerprint)
-            .all(|(x, y)| ComparableStmt::from(x) == ComparableStmt::from(y))
+    a.fingerprint == b.fingerprint
 }
 
 pub fn compare(
@@ -56,6 +50,7 @@ pub fn compare(
                 status,
                 before_id: b.map(|c| c.id.clone()),
                 after_id: a.map(|c| c.id.clone()),
+                same_code: false,
             });
         }
     }
@@ -159,7 +154,7 @@ pub fn call_changes(
 ) -> Vec<crate::model::CallChange> {
     use crate::model::{CallChange, EdgeKind, SnapshotGraph};
     let relations = |g: &SnapshotGraph| -> BTreeSet<(String, String)> {
-        let symbol: std::collections::HashMap<&str, &str> = g
+        let symbol: crate::fast::HashMap<&str, &str> = g
             .nodes
             .iter()
             .map(|n| (n.id.as_str(), n.symbol.as_str()))

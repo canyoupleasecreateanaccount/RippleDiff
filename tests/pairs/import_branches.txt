@@ -1,0 +1,96 @@
+Imports that run only in one branch of the import: each condition gets an answer of its own
+(`which("a")`, `which("b")`), a name of a branch that did not run is a NameError, and answers
+that end in the `raise` of the last branch are no run at all.
+=== base m.py
+import shutil
+
+
+def has_first():
+    if shutil.which("first-smi"):
+        return True
+    return False
+
+
+if has_first():
+    import firstlib
+elif shutil.which("second-smi"):
+    import secondlib
+else:
+    raise RuntimeError("no backend")
+
+if has_first():
+    import extra
+
+
+def barrier(stream):
+    firstlib.core.barrier(1, stream=stream)
+    return limit()
+
+
+def use_extra(stream):
+    extra.go(stream)
+    return limit()
+
+
+def use_second(x):
+    y = limit()
+    return secondlib.go(x), y
+
+
+def either(x):
+    if has_first():
+        return firstlib.go(x), limit()
+    return secondlib.go(x), limit()
+
+
+def limit():
+    return 1
+=== head m.py
+import shutil
+
+
+def has_first():
+    if shutil.which("first-smi"):
+        return True
+    return False
+
+
+if has_first():
+    import firstlib
+elif shutil.which("second-smi"):
+    import secondlib
+else:
+    raise RuntimeError("no backend")
+
+if has_first():
+    import extra
+
+
+def barrier(stream):
+    firstlib.core.barrier(1, stream=stream)
+    return limit()
+
+
+def use_extra(stream):
+    extra.go(stream)
+    return limit()
+
+
+def use_second(x):
+    y = limit()
+    return secondlib.go(x), y
+
+
+def either(x):
+    if has_first():
+        return firstlib.go(x), limit()
+    return secondlib.go(x), limit()
+
+
+def limit():
+    return 2
+=== expect
+m.barrier: output_changed
+m.use_extra: output_changed
+m.use_second: output_changed
+m.either: output_changed

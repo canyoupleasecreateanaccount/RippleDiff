@@ -124,6 +124,7 @@ function ChangeSetPage({ data, index, sim, set }) {
             <li key={c.symbol}>
               <button className={c.symbol === symbol ? 'rd-active' : ''} aria-pressed={c.symbol === symbol} onClick={() => { setSymbol(c.symbol); setSelection(null); }}>
                 <span className={`rd-badge b-${c.status.toLowerCase()}`}>{c.status.toLowerCase()}</span> {c.symbol}
+                {c.same_code && <span className="rd-muted" data-testid="same-code"> (docstrings or annotations only)</span>}
                 <span className="rd-muted"> {c.kind.toLowerCase()}</span>
               </button>
             </li>

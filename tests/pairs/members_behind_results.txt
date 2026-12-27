@@ -1,0 +1,149 @@
+Changed members read from what a stopped function, the same in both versions, gives.
+=== base m.py
+def limit():
+    return 1
+
+
+class Box:
+    def __init__(self, k: int):
+        self.k = k
+        self.kids = []
+
+    def me(self, x: int):
+        if "%*d" % (5, x) > "3":
+            x += 1
+        return self
+
+    def keep(self, x: int, other):
+        if "%*d" % (5, x) > "3":
+            x += 1
+        self.kid = other
+
+    def other(self):
+        return limit()
+
+
+def first(xs, k: int):
+    if "%*d" % (5, k) > "3":
+        k += 1
+    return xs[0]
+
+
+def i1(k: int):
+    return Box(1).me(k).other()
+
+
+def i2(k: int):
+    return first([Box(1), Box(2)], k).other()
+
+
+def i3(k: int):
+    a, b = Box(1), Box(2)
+    a.keep(k, b)
+    limit()
+    return a.kid.other()
+
+
+def i4(k: int):
+    limit()
+    return Box(1).me(k)
+
+
+def call(o):
+    return o.other()
+
+
+def i5(k: int):
+    return call(first([Box(1), Box(2)], k))
+
+
+def i6(k: int):
+    limit()
+    return first([call, limit], k)
+
+
+def i7(k: int):
+    return first([limit, call], k)()
+
+
+def i8(k: int):
+    f = getattr(first([Box(1), Box(2)], k), "oth" + "er")
+    return f()
+=== head m.py
+def limit():
+    return 2
+
+
+class Box:
+    def __init__(self, k: int):
+        self.k = k
+        self.kids = []
+
+    def me(self, x: int):
+        if "%*d" % (5, x) > "3":
+            x += 1
+        return self
+
+    def keep(self, x: int, other):
+        if "%*d" % (5, x) > "3":
+            x += 1
+        self.kid = other
+
+    def other(self):
+        return limit()
+
+
+def first(xs, k: int):
+    if "%*d" % (5, k) > "3":
+        k += 1
+    return xs[0]
+
+
+def i1(k: int):
+    return Box(1).me(k).other()
+
+
+def i2(k: int):
+    return first([Box(1), Box(2)], k).other()
+
+
+def i3(k: int):
+    a, b = Box(1), Box(2)
+    a.keep(k, b)
+    limit()
+    return a.kid.other()
+
+
+def i4(k: int):
+    limit()
+    return Box(1).me(k)
+
+
+def call(o):
+    return o.other()
+
+
+def i5(k: int):
+    return call(first([Box(1), Box(2)], k))
+
+
+def i6(k: int):
+    limit()
+    return first([call, limit], k)
+
+
+def i7(k: int):
+    return first([limit, call], k)()
+
+
+def i8(k: int):
+    f = getattr(first([Box(1), Box(2)], k), "oth" + "er")
+    return f()
+=== expect
+m.i1: output_changed
+m.i2: output_changed
+m.i3: output_changed
+m.i4: same
+m.i5: output_changed
+m.i6: outside_changed
+m.i7: outside_changed

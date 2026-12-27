@@ -1,0 +1,117 @@
+Other outside values returned: the argument itself before, what a call
+gives after. Each is another use of outside code or, where the value
+holds the other or a plain value took its place, a changed output.
+=== base m.py
+import pandas
+
+def a1(y):
+    return y
+
+def a2(y):
+    return y.copy()
+
+def a3(y, z):
+    return y
+
+def a4(y):
+    return (y, 1)
+
+def a5(y):
+    return y.a
+
+def a6(y):
+    if y.empty:
+        return y
+    return y
+
+def a7(y):
+    return [y.load(), y.save()]
+
+def a8(y):
+    return (y.load(), y.save())
+
+def a9(y):
+    return y.load()
+
+def b1(y: pandas.DataFrame):
+    return y
+
+def b2(y: int):
+    return y
+
+def b3(y):
+    return y or None
+
+def b4(y):
+    return {"k": y}
+
+def b5(y):
+    return y.load()
+
+def b6(y):
+    return [y.load()]
+=== head m.py
+import pandas
+
+def a1(y):
+    return pandas.DataFrame(y)
+
+def a2(y):
+    return y
+
+def a3(y, z):
+    return z
+
+def a4(y):
+    return (pandas.DataFrame(y), 1)
+
+def a5(y):
+    return y
+
+def a6(y):
+    if y.empty:
+        return y
+    return y.drop()
+
+def a7(y):
+    return y.load()
+
+def a8(y):
+    return y.load()
+
+def a9(y):
+    return (y.load(), y.save())
+
+def b1(y: pandas.DataFrame):
+    return pandas.concat(y)
+
+def b2(y: int):
+    return pandas.to_numeric(y)
+
+def b3(y):
+    return y.load()
+
+def b4(y):
+    return {"k": pandas.DataFrame(y)}
+
+def b5(y):
+    return None
+
+def b6(y):
+    return [y.load(), 1]
+=== expect
+m.a1: output_changed
+m.a2: outside_changed
+m.a3: same output_changed
+m.a4: output_changed
+m.a5: output_changed
+m.a6: same outside_changed
+m.a7: output_changed
+m.a8: output_changed
+m.a9: output_changed
+m.b1: outside_changed
+m.b2: outside_changed output_changed
+m.b3: outside_changed
+m.b4: output_changed
+m.b5: outside_changed output_changed
+m.b6: output_changed

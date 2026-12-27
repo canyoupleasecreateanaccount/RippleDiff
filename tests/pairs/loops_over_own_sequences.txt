@@ -1,0 +1,224 @@
+Loops over own sequences whose items come from outside end after no item or one.
+=== base m.py
+from collections.abc import MutableSequence, Iterable
+from typing import Any
+import foreign
+
+
+def limit():
+    return 1
+
+
+class Turn:
+    def __init__(self, blocks: list[Any], role: str = "u"):
+        self.blocks = blocks
+        self.role = role
+
+    def __iter__(self):
+        return iter(self.blocks)
+
+
+class Memory:
+    def __init__(self):
+        self.memory: list[Turn] = []
+
+    def __iter__(self):
+        return iter(self.memory)
+
+    def __len__(self):
+        return len(self.memory)
+
+
+def b1(memory: Memory | None = None):
+    out = []
+    if memory:
+        for turn in memory:
+            for b in turn:
+                out.append(b)
+    return out, limit()
+
+
+class Bag(MutableSequence):
+    def __init__(self, items: Iterable[int] | None = None):
+        self._d = []
+        if items:
+            self.extend(items)
+
+    def __len__(self):
+        return len(self._d)
+
+    def __getitem__(self, i):
+        return self._d[i]
+
+    def __setitem__(self, i, v):
+        self._d[i] = v
+
+    def __delitem__(self, i):
+        del self._d[i]
+
+    def insert(self, i, v):
+        self._d.insert(i, v)
+
+    def total(self):
+        return [x for x in self], limit()
+
+
+def b2(items):
+    b = Bag()
+    b.extend(items)
+    return list(b), limit()
+
+
+def b3(items: Iterable[int]):
+    return list(Bag(items)), limit()
+
+
+def b4(items: Bag):
+    return list(Bag(items)), limit()
+
+
+def b5(n):
+    return list(Bag(foreign.load(n))), limit()
+
+
+class Old:
+    def __init__(self, names):
+        self.names = names
+
+    def __getitem__(self, i):
+        return self.names[i].upper()
+
+
+def b6(o: Old):
+    return [x for x in o], limit()
+
+
+def b7(n):
+    return [x for x in Old(foreign.load(n))], limit()
+
+
+def b8(o: Old):
+    a, b = o
+    return a, b, limit()
+
+
+def b9(o: Bag):
+    a, *b = o
+    return a, b, limit()
+=== head m.py
+from collections.abc import MutableSequence, Iterable
+from typing import Any
+import foreign
+
+
+def limit():
+    return 2
+
+
+class Turn:
+    def __init__(self, blocks: list[Any], role: str = "u"):
+        self.blocks = blocks
+        self.role = role
+
+    def __iter__(self):
+        return iter(self.blocks)
+
+
+class Memory:
+    def __init__(self):
+        self.memory: list[Turn] = []
+
+    def __iter__(self):
+        return iter(self.memory)
+
+    def __len__(self):
+        return len(self.memory)
+
+
+def b1(memory: Memory | None = None):
+    out = []
+    if memory:
+        for turn in memory:
+            for b in turn:
+                out.append(b)
+    return out, limit()
+
+
+class Bag(MutableSequence):
+    def __init__(self, items: Iterable[int] | None = None):
+        self._d = []
+        if items:
+            self.extend(items)
+
+    def __len__(self):
+        return len(self._d)
+
+    def __getitem__(self, i):
+        return self._d[i]
+
+    def __setitem__(self, i, v):
+        self._d[i] = v
+
+    def __delitem__(self, i):
+        del self._d[i]
+
+    def insert(self, i, v):
+        self._d.insert(i, v)
+
+    def total(self):
+        return [x for x in self], limit()
+
+
+def b2(items):
+    b = Bag()
+    b.extend(items)
+    return list(b), limit()
+
+
+def b3(items: Iterable[int]):
+    return list(Bag(items)), limit()
+
+
+def b4(items: Bag):
+    return list(Bag(items)), limit()
+
+
+def b5(n):
+    return list(Bag(foreign.load(n))), limit()
+
+
+class Old:
+    def __init__(self, names):
+        self.names = names
+
+    def __getitem__(self, i):
+        return self.names[i].upper()
+
+
+def b6(o: Old):
+    return [x for x in o], limit()
+
+
+def b7(n):
+    return [x for x in Old(foreign.load(n))], limit()
+
+
+def b8(o: Old):
+    a, b = o
+    return a, b, limit()
+
+
+def b9(o: Bag):
+    a, *b = o
+    return a, b, limit()
+=== expect
+m.b1: output_changed
+m.Bag.total: output_changed
+m.b2: output_changed
+m.b3: output_changed
+m.b4: output_changed
+m.b5: output_changed
+m.b6: output_changed
+m.b7: output_changed
+m.b8: same_error
+m.b9: same_error output_changed

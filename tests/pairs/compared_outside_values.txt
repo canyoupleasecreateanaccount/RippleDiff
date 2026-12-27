@@ -1,0 +1,181 @@
+Values that hold outside values, compared and used as keys.
+=== base m.py
+import foreign
+
+
+def limit():
+    return 1
+
+
+def m01():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".split(a), "a-b".startswith(a), "a-b".strip(a), "a-b".find(a), limit()
+
+
+def m02():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".count(a), "a-b".endswith(a), limit()
+
+
+def m03():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".partition(a), "a-b".removeprefix(a), "a-b".index(a), limit()
+
+
+def m04():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".ljust(a), "a-b".center(5, a), "a-b".translate(a), "a-b".encode(a), limit()
+
+
+def m05():
+    a, b = str(foreign.load(1)), str(foreign.load(2))
+    return "a-b".split(a), "a-b".strip(a), "a-b".find(a), "a-b".replace(a, b), limit()
+
+
+def m06():
+    a, b = str(foreign.load(1)), str(foreign.load(2))
+    return "a-b".join([a, b]), a.join(["x", "y"]), a.replace("x", b), a.split("x"), limit()
+
+
+def m07():
+    a = foreign.load(1)
+    return b"a-b".split(a), b"a".join([a]), b"a-b".startswith(a), limit()
+
+
+def two(a, b, c=3):
+    return a, b, c
+
+
+class Box:
+    def __init__(self, a, b, *c):
+        self.a = a
+        self.b = b
+        self.c = c
+
+    def put(self, x, y=2):
+        return x, y, self.a
+
+    @staticmethod
+    def make(x, y):
+        return x, y
+
+    @classmethod
+    def of(cls, x):
+        return cls(x, x)
+
+
+def m08():
+    r = foreign.load(1)
+    b = Box(1, 2)
+    return two(*r), two(1, *r), b.put(*r), limit()
+
+
+def m09():
+    r = foreign.load(1)
+    return Box(*r).b, Box.make(*r), Box.of(*r).a, limit()
+
+
+def m10():
+    r = foreign.load(1)
+    return two(1, 2, *r), limit()
+
+
+def m11():
+    r = foreign.load(1)
+    return two(*r, c=5), two(1, *r, **{}), limit()
+=== head m.py
+import foreign
+
+
+def limit():
+    return 2
+
+
+def m01():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".split(a), "a-b".startswith(a), "a-b".strip(a), "a-b".find(a), limit()
+
+
+def m02():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".count(a), "a-b".endswith(a), limit()
+
+
+def m03():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".partition(a), "a-b".removeprefix(a), "a-b".index(a), limit()
+
+
+def m04():
+    a, b = foreign.load(1), foreign.load(2)
+    return "a-b".ljust(a), "a-b".center(5, a), "a-b".translate(a), "a-b".encode(a), limit()
+
+
+def m05():
+    a, b = str(foreign.load(1)), str(foreign.load(2))
+    return "a-b".split(a), "a-b".strip(a), "a-b".find(a), "a-b".replace(a, b), limit()
+
+
+def m06():
+    a, b = str(foreign.load(1)), str(foreign.load(2))
+    return "a-b".join([a, b]), a.join(["x", "y"]), a.replace("x", b), a.split("x"), limit()
+
+
+def m07():
+    a = foreign.load(1)
+    return b"a-b".split(a), b"a".join([a]), b"a-b".startswith(a), limit()
+
+
+def two(a, b, c=3):
+    return a, b, c
+
+
+class Box:
+    def __init__(self, a, b, *c):
+        self.a = a
+        self.b = b
+        self.c = c
+
+    def put(self, x, y=2):
+        return x, y, self.a
+
+    @staticmethod
+    def make(x, y):
+        return x, y
+
+    @classmethod
+    def of(cls, x):
+        return cls(x, x)
+
+
+def m08():
+    r = foreign.load(1)
+    b = Box(1, 2)
+    return two(*r), two(1, *r), b.put(*r), limit()
+
+
+def m09():
+    r = foreign.load(1)
+    return Box(*r).b, Box.make(*r), Box.of(*r).a, limit()
+
+
+def m10():
+    r = foreign.load(1)
+    return two(1, 2, *r), limit()
+
+
+def m11():
+    r = foreign.load(1)
+    return two(*r, c=5), two(1, *r, **{}), limit()
+=== expect
+m.m01: output_changed
+m.m02: output_changed
+m.m03: output_changed
+m.m04: output_changed
+m.m05: output_changed
+m.m06: output_changed
+m.m07: output_changed
+m.m08: output_changed
+m.m09: unknown
+m.m10: output_changed
+m.m11: unknown

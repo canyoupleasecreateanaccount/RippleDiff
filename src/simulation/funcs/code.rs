@@ -17,6 +17,7 @@ use ruff_text_size::{Ranged, TextRange};
 use super::{Cause, Cx, Name, State, class_source, name_of_module};
 use crate::fast::HashMap;
 use crate::languages::python::PythonSnapshot;
+use crate::languages::python::changed_code::ChangedCode;
 use crate::languages::python::enums;
 use crate::languages::python::eval::{ReadNames, SimEnv, enclosing_function};
 use crate::languages::python::flow::target_names;
@@ -1341,6 +1342,12 @@ impl ChangedMembers {
                 }
             }
         }
+        let functions = (changed.iter())
+            .filter(|c| !c.same_code && c.kind == NodeKind::Function)
+            .map(|c| c.symbol.as_str());
+        let [old, new] = ChangedCode::of_versions(before, after, functions);
+        let _ = before.changed_code.set(old);
+        let _ = after.changed_code.set(new);
         let built = crate::simulation::explore::built_differently(&out.reached, [before, after]);
         out.built = std::sync::Arc::new(built);
         let mut add = |class: &str, name: &str| {
@@ -1385,6 +1392,21 @@ impl ChangedMembers {
                     }
                 }
                 _ => {}
+            }
+        }
+        out
+    }
+
+    /// The changed functions and callers of them `function` calls, on its
+    /// own or through others of them.
+    pub fn called_by(&self, function: &str) -> BTreeSet<&str> {
+        let mut out = BTreeSet::new();
+        let mut todo = vec![function];
+        while let Some(f) = todo.pop() {
+            for callee in self.calls.get(f).into_iter().flatten() {
+                if callee != function && out.insert(callee.as_str()) {
+                    todo.push(callee);
+                }
             }
         }
         out

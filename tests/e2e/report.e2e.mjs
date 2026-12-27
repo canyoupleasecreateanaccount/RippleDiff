@@ -201,6 +201,8 @@ async function waitDone(page) {
   assert.match(await page.textContent('[data-testid="explore-summary"]'), /2 of 2 explored function\(s\).*CLI run/);
   assert.match(await page.textContent('[data-testid="explore-table"] thead'), /Same exception type/);
   assert.match(await page.textContent('[data-testid="explore-table"] thead'), /Confidence of changes/);
+  assert.match(await page.textContent('[data-testid="explore-table"] thead'), /Changed statements run/);
+  assert.match(await page.locator('[data-entry="m.invoice"] [data-testid="explore-lines"]').textContent(), /^\d+ of \d+$/);
   const invoice = sets.explorations.find((ex) => ex.entry === 'm.invoice');
   // The page lists changed cases by confidence, highest first (a stable sort).
   const rank = { high: 3, medium: 2, low: 1 };
@@ -225,7 +227,10 @@ async function waitDone(page) {
   await page.waitForFunction(() => window.__RIPPLEDIFF__.lastExplore, null, { timeout: 60000 });
   const explored = await page.evaluate(() => window.__RIPPLEDIFF__.lastExplore);
   assert.deepEqual(Object.keys(explored).sort(), ['m.invoice', 'm.tax']);
-  assert.deepEqual(explored['m.tax'], sets.explorations.find((ex) => ex.entry === 'm.tax'));
+  // Which changed lines the cases ran is known to the CLI run only.
+  const { changed_lines: ranLines, ...tax } = sets.explorations.find((ex) => ex.entry === 'm.tax');
+  assert.equal(ranLines.ran, ranLines.statements);
+  assert.deepEqual(explored['m.tax'], tax);
   assertSharedCases(invoice, explored['m.invoice']);
   assert.doesNotMatch(await page.textContent('[data-testid="explore-summary"]'), /CLI run/);
   await page.click('[data-testid="explore-table"] tr[data-entry="m.invoice"]');

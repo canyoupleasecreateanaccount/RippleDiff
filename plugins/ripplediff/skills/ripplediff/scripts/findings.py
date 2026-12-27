@@ -212,6 +212,10 @@ def summarize(report, max_cases):
             if not e.get("new_code")
             and not any(differs(c) or incomparable(c) or c.get("outside_changed") for c in e["cases"])
         ],
+        # Functions with changed statements no case ran, those of which no
+        # case ran any first.
+        "changed_lines_not_run": sorted(
+            (n for n in map(not_run, explored) if n), key=lambda n: (n["ran"] > 0, n["entry"])),
         "changed_inputs_tried": {
             e["entry"]: tried(e) for e in explored if e["entry"] in changed
         },
@@ -223,6 +227,17 @@ def summarize(report, max_cases):
             e["entry"]: e["notes"] for e in skipped if e.get("notes") and not e.get("same_code")
         },
     }
+
+
+def not_run(e):
+    """The changed lines no case ran, by version (absent before schema 1.0)."""
+    lines = e.get("changed_lines")
+    if not lines or not lines["not_run"]:
+        return None
+    where = ["%s %s:%s%s" % (l["version"], l["function"], l["start"],
+                             "-%s" % l["end"] if l["end"] != l["start"] else "")
+             for l in lines["not_run"]]
+    return {"entry": e["entry"], "ran": lines["ran"], "statements": lines["statements"], "lines": where}
 
 
 def show_sample(c):
@@ -287,6 +302,11 @@ def show(s):
             print("  %s: %d of %d unknown" % (q["entry"], q["unknown"], q["cases"]))
             for name, vals in q["tried"].items():
                 print("    tried %s: %s" % (name, vals))
+    if s["changed_lines_not_run"]:
+        print("\nChanged lines no case ran (nothing above is about them; review them by reading):")
+        for q in s["changed_lines_not_run"]:
+            print("  %s: %d of %d changed statements ran; not run: %s" % (
+                q["entry"], q["ran"], q["statements"], ", ".join(q["lines"])))
     if s["top_unknown_reasons"]:
         print("\nTop UNKNOWN reasons:")
         for reason, n in s["top_unknown_reasons"]:

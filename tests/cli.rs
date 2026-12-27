@@ -14313,7 +14313,7 @@ fn explore_splits_urls_and_rates_findings_by_confidence() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let stdout = String::from_utf8_lossy(&o.stdout);
     let data = report(out.path());
-    assert_eq!(data["schema_version"], "0.9");
+    assert_eq!(data["schema_version"], "1.0");
     let e = exploration(&data, "m.app_url");
     let changed: Vec<&Value> = e["cases"]
         .as_array()
@@ -15451,6 +15451,102 @@ def other(n: int):
         "{told}"
     );
     assert_eq!(note("m.other"), None);
+}
+
+/// "The same" in every case says nothing about a change no case came to:
+/// the report counts the changed statements the cases ran, and names the
+/// lines of the others.
+#[test]
+fn changed_lines_no_case_ran_are_told() {
+    let before = "def guard(x: int):
+    try:
+        return x + 1
+    except OSError:
+        return 0
+
+
+def through(x: int):
+    return guard(x) * 2
+
+
+def part(x: int):
+    if x == 7:
+        return 1
+    try:
+        return x
+    except OSError:
+        return 0
+
+
+def whole(x: int):
+    \"\"\"One.\"\"\"
+    return x + 1
+";
+    let after = before
+        .replace(
+            "    except OSError:\n        return 0\n",
+            "    except OSError:\n        return 2\n",
+        )
+        .replace("        return 1\n", "        return 3\n")
+        .replace(
+            "One.\"\"\"\n    return x + 1",
+            "Two.\"\"\"\n    return 1 + x",
+        )
+        + "
+
+def fresh(x: int):
+    try:
+        return x
+    except OSError:
+        return 0
+";
+    let data = explore_files(&[("m.py", before, &after)]);
+    let lines = |entry: &str| exploration(&data, entry)["changed_lines"].clone();
+    let note = |entry: &str| {
+        (exploration(&data, entry)["notes"]
+            .as_array()
+            .into_iter()
+            .flatten())
+        .filter_map(|n| n.as_str())
+        .find(|n| n.starts_with("no case ran a changed line"))
+        .map(str::to_owned)
+    };
+    let line = |function: &str, version: &str, line: u32| serde_json::json!({"function": function, "version": version, "start": line, "end": line});
+    let guard = [line("m.guard", "after", 5), line("m.guard", "before", 5)];
+    assert_eq!(
+        lines("m.guard"),
+        serde_json::json!({"statements": 2, "ran": 0, "not_run": guard})
+    );
+    assert_eq!(
+        note("m.guard").as_deref(),
+        Some(
+            "no case ran a changed line (line 5 of the new version; line 5 of the old version), so the cases do not show what the change does"
+        )
+    );
+    // A caller has no changed line of its own: those of what it calls count.
+    assert_eq!(lines("m.through"), lines("m.guard"));
+    assert_eq!(
+        note("m.through").as_deref(),
+        Some(
+            "no case ran a changed line of m.guard, so the cases do not show what the change does"
+        )
+    );
+    // The changed branch ran, the changed handler did not.
+    assert_eq!(
+        lines("m.part"),
+        serde_json::json!({"statements": 4, "ran": 2, "not_run": [line("m.part", "after", 18), line("m.part", "before", 18)]})
+    );
+    assert_eq!(note("m.part"), None);
+    assert_eq!(
+        lines("m.whole"),
+        serde_json::json!({"statements": 2, "ran": 2, "not_run": []})
+    );
+    // New code: every statement of it.
+    assert_eq!(
+        lines("m.fresh"),
+        serde_json::json!({"statements": 3, "ran": 1, "not_run": [{"function": "m.fresh", "version": "after", "start": 29, "end": 30}]})
+    );
+    assert_eq!(note("m.fresh"), None);
 }
 
 /// Docstrings, comments and annotations change nothing a run does, unless

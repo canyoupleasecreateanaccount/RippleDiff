@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-pub const SCHEMA_VERSION: &str = "0.9";
+pub const SCHEMA_VERSION: &str = "1.0";
 
 #[derive(Serialize, Debug)]
 pub struct AnalysisReport {
@@ -625,6 +625,10 @@ pub struct SideRun {
     /// failed on.
     #[serde(skip)]
     pub none_place: Option<String>,
+    /// The changed statements the run came to, by their numbers in
+    /// `changed_code::ChangedCode`.
+    #[serde(skip)]
+    pub changed_ran: std::collections::BTreeSet<u32>,
 }
 
 /// A plain value looked up in a container (`HANDLERS[kind]`, `kind in
@@ -1130,6 +1134,10 @@ pub struct ExploreCase {
     /// Functions the change reaches that a stub stood in for.
     #[serde(skip)]
     pub hidden: Vec<String>,
+    /// The changed statements each version came to (see
+    /// [`SideRun::changed_ran`]).
+    #[serde(skip)]
+    pub changed_ran: [std::collections::BTreeSet<u32>; 2],
     /// How far a changed output or error can be trusted, for cases that
     /// have one (docs/SIMULATION.md, "Confidence of a finding").
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1189,6 +1197,30 @@ pub struct RanCase {
     pub same: bool,
 }
 
+/// How much of the changed code the cases of an entry ran: of its own
+/// changed statements or, when only what it calls changed, of those of the
+/// functions it calls. Cases with an unknown outcome do not count.
+#[derive(Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChangedLines {
+    /// Statements that differ, in both versions together.
+    pub statements: u32,
+    /// Those at least one case ran.
+    pub ran: u32,
+    /// Where the others are, the first of them.
+    pub not_run: Vec<LinesNotRun>,
+}
+
+/// Lines with changed statements that no case ran.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct LinesNotRun {
+    /// The function they are in.
+    pub function: String,
+    /// The version they are lines of: `before` or `after`.
+    pub version: &'static str,
+    pub start: u32,
+    pub end: u32,
+}
+
 /// Automatically generated scenarios for one entry function.
 #[derive(Serialize, Debug, Clone)]
 pub struct Exploration {
@@ -1224,6 +1256,10 @@ pub struct Exploration {
     /// checks differently, why Explore stopped before the case limit.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// How much of the changed code the cases with a known outcome ran.
+    /// Absent when the entry and what it calls have no changed statement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_lines: Option<ChangedLines>,
     pub dimensions: Vec<ExploreDimension>,
     /// Number of value combinations; only `cases.len()` of them were run.
     pub combinations: u64,
@@ -1242,6 +1278,7 @@ impl Exploration {
             cut_short: false,
             ran: Vec::new(),
             notes: Vec::new(),
+            changed_lines: None,
             dimensions: Vec::new(),
             combinations: 0,
             counts: ExploreCounts::default(),

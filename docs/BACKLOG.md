@@ -189,9 +189,6 @@ The rerun of the 3,821 commits with the code of 0.9.0 (PILOT.md, "Final
 rerun for 0.9.0"): 75.0% complete, 6.6% of the explored cases UNKNOWN.
 Left:
 
-- A function whose changed line no case runs is reported with "same" and
-  "same error" cases only. A note should say that the changed line did
-  not run.
 - Real changes that no case reaches (0.8.0 had findings for these 14):
   - IvyeaOps' `console_session_list`: the made-up list of sessions is
     empty in every case that returns, and the others end in

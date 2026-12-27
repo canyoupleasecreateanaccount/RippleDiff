@@ -1709,7 +1709,7 @@ fn explore_entries(
     /// What happened to one entry.
     enum Done {
         /// Explored, with the steps it took.
-        Ran(model::Exploration, u64),
+        Ran(Box<model::Exploration>, u64),
         /// Left out; `true` when the time was up.
         Left(bool),
     }
@@ -1786,7 +1786,7 @@ fn explore_entries(
                 )?;
                 let spent = simulation::explore::spent_steps();
                 replay.observe(&exploration);
-                Done::Ran(exploration, spent)
+                Done::Ran(Box::new(exploration), spent)
             };
             done.lock().unwrap_or_else(|p| p.into_inner())[i] = Some(outcome);
         }
@@ -1856,7 +1856,7 @@ fn explore_entries(
             Some(Done::Ran(e, s)) if explored < max_functions && steps < MAX_RUN_EXPLORE_STEPS => {
                 explored += usize::from(e.skipped.is_none());
                 steps += s;
-                explorations.push(e);
+                explorations.push(*e);
                 continue;
             }
             Some(Done::Left(true)) => true,
@@ -2168,6 +2168,14 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         }
         if found.len() > 5 {
             println!("  {} more in summary.md", found.len() - 5);
+        }
+        let not_run = (explored.iter())
+            .filter(|e| simulation::explore::ran::not_run_note(e).is_some())
+            .count();
+        if not_run > 0 {
+            println!(
+                "  in {not_run} function(s) no case ran a changed line: the cases do not show what the change does there (see summary.md)"
+            );
         }
     }
     for s in &report.scenario_runs {

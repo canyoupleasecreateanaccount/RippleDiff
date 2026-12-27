@@ -26,7 +26,7 @@
   ],
   "properties": {
     "schema_version": {
-      "const": "0.9"
+      "const": "1.0"
     },
     "tool": {
       "type": "object",
@@ -1322,6 +1322,39 @@
             "type": "array",
             "items": {
               "type": "string"
+            }
+          },
+          "changed_lines": {
+            "description": "How much of the changed code the cases with a known outcome ran: of the entry's own changed statements or, when only what it calls changed, of those of the changed functions it calls. Absent when there are none.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["statements", "ran", "not_run"],
+            "properties": {
+              "statements": {
+                "description": "Statements that differ, in both versions together. A compound statement counts by its first line and by the statements in its blocks.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "ran": {
+                "description": "Those at least one case ran. With 0 the cases do not show what the change does.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "not_run": {
+                "description": "Where the others are, at most 20 places.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["function", "version", "start", "end"],
+                  "properties": {
+                    "function": { "type": "string" },
+                    "version": { "enum": ["before", "after"] },
+                    "start": { "type": "integer", "minimum": 1 },
+                    "end": { "type": "integer", "minimum": 1 }
+                  }
+                }
+              }
             }
           },
           "dimensions": {

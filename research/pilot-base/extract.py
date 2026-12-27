@@ -56,6 +56,8 @@ if os.path.exists(path):
             d["new_code"] = True
         if e.get("notes"):
             d["notes"] = e["notes"][:12]
+        if e.get("changed_lines"):
+            d["lines"] = [e["changed_lines"]["ran"], e["changed_lines"]["statements"]]
         if e.get("skipped"):
             d["skipped"] = norm(e["skipped"])
         else:

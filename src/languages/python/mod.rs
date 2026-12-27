@@ -14,6 +14,7 @@ pub mod bundle;
 pub mod bytes;
 #[cfg(feature = "cli")]
 mod cache;
+pub mod changed_code;
 pub mod dates;
 pub mod decimal;
 #[cfg(feature = "cli")]
@@ -137,6 +138,9 @@ pub struct PythonSnapshot {
     pub(crate) mutations: mutation::SharedMutations,
     pub(crate) module_bindings: eval::ModuleBindings,
     pub(crate) lookups: eval::SharedLookups,
+    /// The changed statements of this version, once they are looked for
+    /// (see `simulation::funcs::ChangedMembers`).
+    pub(crate) changed_code: std::sync::OnceLock<changed_code::ChangedCode>,
     /// Calls without a target in the call graph that use the name of a
     /// changed function or of one of its callers, by callsite id: whether
     /// the analyzed code gives them something to call (see `find_callers`).
@@ -258,6 +262,11 @@ impl ParsedModule {
         let start = self.offset(span.start_line, span.start_column.checked_sub(1)?)?;
         let end = self.offset(span.end_line, span.end_column.checked_sub(1)?)?;
         self.text.get(usize::from(start)..usize::from(end))
+    }
+
+    /// The line `offset` is on, from 1.
+    pub(crate) fn line(&self, offset: TextSize) -> u32 {
+        self.index.line_index(offset).get() as u32
     }
 
     /// The place in the text of a span of this module.
@@ -3070,6 +3079,7 @@ impl Staged {
             mutations: Default::default(),
             module_bindings: Default::default(),
             lookups: Default::default(),
+            changed_code: Default::default(),
             traced_calls: HashMap::default(),
         }
         .with_followed_metaclasses()
@@ -3222,6 +3232,9 @@ impl eval::SimEnv for PythonSnapshot {
     }
     fn lookups(&self) -> Option<&eval::SharedLookups> {
         Some(&self.lookups)
+    }
+    fn changed_code(&self) -> Option<&changed_code::ChangedCode> {
+        self.changed_code.get()
     }
 }
 

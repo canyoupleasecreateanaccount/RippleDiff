@@ -1,0 +1,175 @@
+//! How much of the changed code the cases of an entry ran. "The same" in
+//! every case says nothing about a change none of them came to.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ruff_text_size::TextRange;
+
+use crate::languages::python::changed_code::ChangedCode;
+use crate::languages::python::eval::SimEnv;
+use crate::model::{ChangedLines, Exploration, LinesNotRun};
+use crate::simulation::funcs::ChangedMembers;
+
+/// Starts the note of an entry no case of which ran a changed line.
+pub const NOT_RUN: &str = "no case ran a changed line";
+
+/// Places [`ChangedLines::not_run`] lists.
+const LISTED: usize = 20;
+
+/// Fills in [`Exploration::changed_lines`], and says so when no case with a
+/// known outcome ran any of them.
+pub(super) fn note(
+    e: &mut Exploration,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    changed: Option<&ChangedMembers>,
+) {
+    let (Some(changed), Some(old), Some(new)) =
+        (changed, before.changed_code(), after.changed_code())
+    else {
+        return;
+    };
+    if e.skipped.is_some() {
+        return;
+    }
+    let is_changed = |f: &str| old.of.contains_key(f) || new.of.contains_key(f);
+    let own = is_changed(&e.entry);
+    let functions: BTreeSet<&str> = if own {
+        BTreeSet::from([e.entry.as_str()])
+    } else {
+        (changed.called_by(&e.entry).into_iter())
+            .filter(|f| is_changed(f))
+            .collect()
+    };
+    let of = |code: &'_ ChangedCode, f: &str| code.of.get(f).cloned().unwrap_or_default();
+    // Another default or decorator is no line a case comes to.
+    let elsewhere = |f: &&str| of(old, f).is_empty() && of(new, f).is_empty();
+    if functions.is_empty() || functions.iter().any(elsewhere) {
+        return;
+    }
+    let mut ran = [BTreeSet::new(), BTreeSet::new()];
+    let known = e.cases.iter().filter(|c| !c.unknown);
+    for case in known.clone() {
+        // New code runs alone: both versions of the case are the new one.
+        for (version, came_to) in case.changed_ran.iter().enumerate() {
+            ran[if e.new_code { 1 } else { version }].extend(came_to.iter().copied());
+        }
+    }
+    let mut out = ChangedLines::default();
+    for (version, code, env) in [("after", new, after), ("before", old, before)] {
+        let ran = &ran[usize::from(version == "after")];
+        let mut counted = BTreeSet::new();
+        for f in &functions {
+            let mut left = Vec::new();
+            for n in of(code, f) {
+                if !counted.insert(n) {
+                    continue;
+                }
+                out.statements += 1;
+                if ran.contains(&n) {
+                    out.ran += 1;
+                } else {
+                    left.push(code.places[n as usize]);
+                }
+            }
+            for (start, end) in lines(env, f, left) {
+                if out.not_run.len() < LISTED {
+                    out.not_run.push(LinesNotRun {
+                        function: (*f).to_owned(),
+                        version,
+                        start,
+                        end,
+                    });
+                }
+            }
+        }
+    }
+    let differs = |c: &crate::model::ExploreCase| {
+        c.output_changed || c.branch_changed || c.error_changed || c.outside_changed
+    };
+    if out.ran == 0 && !e.new_code && known.clone().next().is_some() && !e.cases.iter().any(differs)
+    {
+        let which = if own {
+            format!(" ({})", shown(&out.not_run))
+        } else {
+            const NAMED: usize = 3;
+            let mut names = Vec::from_iter(functions.iter().take(NAMED).copied()).join(", ");
+            if functions.len() > NAMED {
+                names.push_str(&format!(" and {} more", functions.len() - NAMED));
+            }
+            format!(" of {names}")
+        };
+        e.notes.push(format!(
+            "{NOT_RUN}{which}, so the cases do not show what the change does"
+        ));
+    }
+    e.changed_lines = Some(out);
+}
+
+/// The note of [`note`], if `e` has it.
+pub fn not_run_note(e: &Exploration) -> Option<&str> {
+    let note = e.notes.iter().find(|n| n.starts_with(NOT_RUN))?;
+    Some(note)
+}
+
+/// The changed lines no case of `e` ran when others ran, as text.
+pub fn left_out(e: &Exploration) -> Option<String> {
+    let lines = e.changed_lines.as_ref()?;
+    (lines.ran > 0 && !lines.not_run.is_empty()).then(|| shown(&lines.not_run))
+}
+
+/// The lines of `places` in the module of `function`, neighbors together.
+fn lines(env: &dyn SimEnv, function: &str, places: Vec<TextRange>) -> Vec<(u32, u32)> {
+    let Some((_, _, module)) = env.function(function) else {
+        return Vec::new();
+    };
+    let mut all: Vec<(u32, u32)> = places
+        .into_iter()
+        .map(|p| (module.line(p.start()), module.line(p.end())))
+        .collect();
+    all.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (start, end) in all {
+        match out.last_mut() {
+            Some(last) if start <= last.1 + 1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+/// `lines 14-17 of the new version, line 12 of the old one`.
+pub fn shown(places: &[LinesNotRun]) -> String {
+    const RANGES: usize = 5;
+    let mut by_version: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for p in places {
+        by_version
+            .entry(p.version)
+            .or_default()
+            .push(if p.start == p.end {
+                p.start.to_string()
+            } else {
+                format!("{}-{}", p.start, p.end)
+            });
+    }
+    let one = |version: &str, name: &str| {
+        by_version.get(version).map(|all| {
+            let more = match all.len().saturating_sub(RANGES) {
+                0 => String::new(),
+                n => format!(" and {n} more"),
+            };
+            let several = all.len() > 1 || all[0].contains('-');
+            format!(
+                "line{} {}{more} of the {name} version",
+                if several { "s" } else { "" },
+                all[..all.len().min(RANGES)].join(", ")
+            )
+        })
+    };
+    Vec::from_iter(
+        [one("after", "new"), one("before", "old")]
+            .into_iter()
+            .flatten(),
+    )
+    .join("; ")
+}

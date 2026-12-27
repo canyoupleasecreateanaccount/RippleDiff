@@ -93,6 +93,11 @@ pub trait SimEnv {
     fn lookups(&self) -> Option<&SharedLookups> {
         None
     }
+    /// The changed statements of this version, for the runs to say which
+    /// of them they ran.
+    fn changed_code(&self) -> Option<&super::changed_code::ChangedCode> {
+        None
+    }
 }
 
 /// What runs on one snapshot look up about its code alone, kept for the
@@ -577,6 +582,9 @@ pub struct RunResult {
     /// The attribute (`pkg.models.Predictor.model`) or name of a module
     /// that held the `None` the run failed on.
     pub none_place: Option<String>,
+    /// The changed statements the run came to (see
+    /// [`super::changed_code::ChangedCode`]).
+    pub changed_ran: std::collections::BTreeSet<u32>,
     /// What those questions mean, where it is plain (see
     /// [`crate::model::QuestionFact`]).
     pub facts: Vec<crate::model::QuestionFact>,
@@ -818,6 +826,8 @@ fn trace_free(v: &Value) -> bool {
 
 pub struct Interp<'s> {
     snap: &'s dyn SimEnv,
+    changed_code: Option<&'s super::changed_code::ChangedCode>,
+    changed_ran: std::collections::BTreeSet<u32>,
     /// Inputs to call what the entry returns with, one call after another
     /// (see [`Interp::then_call`]).
     then_calls: Vec<Vec<(String, Value)>>,
@@ -3892,6 +3902,8 @@ impl<'s> Interp<'s> {
             outside_sets: BTreeMap::new(),
             stopped: Vec::new(),
             given_unknown: BTreeMap::new(),
+            changed_code: snap.changed_code().filter(|c| !c.is_empty()),
+            changed_ran: Default::default(),
             body_ran: false,
             stop_around: Vec::new(),
             unlogged_calls: false,
@@ -4230,6 +4242,7 @@ impl<'s> Interp<'s> {
             questions: self.answered,
             lookups: std::mem::take(&mut self.lookups),
             none_place,
+            changed_ran: self.changed_ran,
             made_answers: self
                 .made_answers
                 .into_iter()
@@ -11523,6 +11536,14 @@ impl<'s> Interp<'s> {
             .unwrap_or(base)
     }
 
+    /// Notes that the run came to `node`, a statement or a clause, if it is
+    /// a changed one.
+    fn came_to<T>(&mut self, node: &T) {
+        if let Some(n) = self.changed_code.and_then(|c| c.number(node)) {
+            self.changed_ran.insert(n);
+        }
+    }
+
     fn block_inner(&mut self, f: &mut Frame<'s>, body: &'s [Stmt], depth: usize) -> R<Ctl> {
         for stmt in body {
             self.step()?;
@@ -11530,6 +11551,7 @@ impl<'s> Interp<'s> {
                 return Ok(Ctl::Blocked(reason));
             }
             f.current_stmt = Some(stmt.range());
+            self.came_to(stmt);
             match stmt {
                 Stmt::Pass(_) => {}
                 Stmt::FunctionDef(d) if f.class_body.is_some() => {
@@ -12134,6 +12156,9 @@ impl<'s> Interp<'s> {
                     );
                     for i in 0..clauses.len() {
                         let (test, body) = clauses[i];
+                        if i > 0 {
+                            self.came_to(&s.elif_else_clauses[i - 1]);
+                        }
                         let asked = self.asked();
                         let taken = match test {
                             Some(t) => {
@@ -12229,6 +12254,7 @@ impl<'s> Interp<'s> {
                         Err(Abort::Raise { exc, msg }) => {
                             let mut handled = None;
                             for h in &s.handlers {
+                                self.came_to(h);
                                 let ast::ExceptHandler::ExceptHandler(h) = h;
                                 // `except ValueError, e:`: Python 2 code, which
                                 // binds the exception to `e`; Python 3.14 (PEP

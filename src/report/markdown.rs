@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::model::{AnalysisReport, ChangeSet, ImpactKind, StaticStatus, ValueFlow};
-use crate::simulation::explore::{HIDDEN_CHANGE, SAME_CODE};
+use crate::simulation::explore::{HIDDEN_CHANGE, SAME_CODE, ran};
 
 /// Most callers named per list; the rest are counted.
 const MAX_NAMES: usize = 6;
@@ -392,6 +392,9 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                     for n in e.notes.iter().skip(1).take(MAX_NAMES) {
                         let _ = writeln!(out, "    - {}", code(n));
                     }
+                    if let Some(lines) = ran::left_out(e) {
+                        let _ = writeln!(out, "    - no case ran {lines}");
+                    }
                     continue;
                 }
                 let _ = writeln!(
@@ -424,6 +427,11 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
                 }
                 for n in e.notes.iter().filter(|n| n.starts_with(HIDDEN_CHANGE)) {
                     let _ = writeln!(out, "    - {}", code(n));
+                }
+                if let Some(note) = ran::not_run_note(e) {
+                    let _ = writeln!(out, "    - {}", code(note));
+                } else if let Some(lines) = ran::left_out(e) {
+                    let _ = writeln!(out, "    - changed lines no case ran: {lines}");
                 }
                 let levels = super::prompt::confidence_counts(&e.cases);
                 if !levels.is_empty() {

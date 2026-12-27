@@ -98,8 +98,10 @@ realistic. All are read off the held-out commits.
 
 From the final rerun for 0.9.0 (docs/BACKLOG.md has the details):
 
-- [ ] Say when no case ran the changed line. Such a function shows only
-      "same" and "same error" cases now, and reads as checked.
+- [x] Say when no case ran the changed line (`changed_lines`,
+      docs/SIMULATION.md). In a first look at 60 commits that is a third
+      of the functions whose known cases are all "same" or "same error":
+      find inputs that come to the line.
 - [ ] The 14 real changes 0.8.0 found and 0.9.0 does not reach.
 - [ ] Functions beyond Explore's budget in 1,158 of 3,767 runs: prove more
       of them to run the same code, or give large changes more time.

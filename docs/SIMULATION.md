@@ -1753,6 +1753,34 @@ up to five functions with a finding above low; `summary.md` and the
 verification prompt list functions by their best confidence, and the HTML
 report shows it per case, highest first.
 
+## Changed lines the cases ran
+
+"The same" in every case says nothing about a change no case came to. Each
+explored function with changed statements therefore has `changed_lines`:
+how many statements differ (`statements`, in both versions together), how
+many of them at least one case ran (`ran`), and the lines of the others
+(`not_run`, at most 20 places).
+
+- The two bodies are compared statement by statement as a call executes
+  them: docstrings, comments, formatting and annotations of local variables
+  do not count. A compound statement counts by its first line and by the
+  statements in its blocks; an `elif`, `except` or `case` clause by its own
+  line, which runs when it is looked at. Code put into a new block, or
+  taken out of one, is matched with where it was.
+- A function that did not change itself but calls changed ones counts
+  their changed statements. The field is absent when the change is not in a
+  statement of a function (a constant, a default, a decorator).
+- Of a new function every statement counts.
+- Only cases with a known outcome count: one that stopped as UNKNOWN does
+  not show what the change does, even if it came to it.
+- When no case ran any of them and none of the cases differ, the function
+  has a note: `no case ran a changed line (line 5 of the new version), so
+  the cases do not show what the change does`. The CLI counts such
+  functions; `summary.md`, the verification prompt and the HTML report
+  show the note, and the lines when only some of them ran.
+
+Exploration in the browser does not compute `changed_lines`.
+
 ## When state becomes unknown
 
 A value that depends on an unknown value is unknown. A container changed

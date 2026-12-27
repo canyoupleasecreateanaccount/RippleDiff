@@ -2,6 +2,16 @@
 
 All notable changes are listed here. Versions before 1.0 are development milestones; 0.5.0 and later are published on PyPI.
 
+## Unreleased
+
+### Added
+
+- Explore says how many of the changed statements its cases ran and which lines none of them came to (`changed_lines` of an exploration, the column "Changed statements run" in the report). A function in which no case ran a changed line and nothing differed used to read as checked; now the CLI, `summary.md`, the verification prompt and the report say that its cases do not show what the change does.
+
+### Changed
+
+- The schema of `analysis.json` is 1.0.
+
 ## 0.9.0
 
 Reports say more and leave less open: twice as many are complete, and the share of cases without an answer fell from a quarter to a fifteenth. In short:

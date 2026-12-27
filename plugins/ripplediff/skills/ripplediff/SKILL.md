@@ -86,7 +86,7 @@ For each function with a difference, take one or two sample cases of each kind a
 
 Then look at what the findings do not show:
 
-- **Was the intended change exercised?** Compare the values tried with the changed conditions. If the change moves a boundary (`> 50`) and no tried value lies past it (51), RippleDiff did not test that part: say so, and check it by reading. RippleDiff does not tell when no case ran the changed line, so ask this for every changed function without a finding.
+- **Was the intended change exercised?** Compare the values tried with the changed conditions. If the change moves a boundary (`> 50`) and no tried value lies past it (51), RippleDiff did not test that part: say so, and check it by reading. **Changed lines no case ran** lists the changed statements none of the cases came to (reports of 1.0 and later): RippleDiff says nothing about those, so review each of them by reading. With `0 of N` the function's cases do not show the change at all, whatever they returned.
 - **Changes nobody mentioned**: diff lines that the commit messages or the PR description do not explain (a new `.lower()` on a value sent outside). Report them with what they change.
 - **New code**: for each exception a new function raises when run alone, decide whether a caller can pass that input (a bug) or the exception is the function's contract.
 - **Changed values and tests**: for a changed constant or field, check that the functions listed as reading it still behave as intended with the new value. A changed test whose expected value changed together with a function it calls documents an intended change; a removed check, a removed `pytest.raises` or a new `skip` next to a changed function is a regression candidate hidden by the test change.

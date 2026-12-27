@@ -55,6 +55,7 @@ mod json_texts;
 mod lookups;
 mod objects;
 mod places;
+pub mod ran;
 mod receiver;
 pub mod samples;
 mod tables;
@@ -3851,6 +3852,7 @@ fn explore_unguarded(
         if exploration.skipped.is_none() {
             exploration.new_code = true;
             exploration.notes = new_code_notes(&exploration);
+            ran::note(&mut exploration, before, after, changed);
         }
         return Ok(exploration);
     }
@@ -3904,6 +3906,7 @@ fn explore_unguarded(
     call_returned_functions(before, after, &mut best, &options)?;
     name_outside_changes(&mut best);
     note_hidden(&mut best);
+    ran::note(&mut best, before, after, changed);
     Ok(best)
 }
 
@@ -8003,6 +8006,10 @@ fn explore_round(
                     .cloned()
                     .collect()
             }),
+            changed_ran: [
+                run.before.changed_ran.clone(),
+                run.after.changed_ran.clone(),
+            ],
             confidence: None,
             confidence_reason: None,
         };
@@ -8076,6 +8083,7 @@ fn explore_round(
         cut_short,
         ran,
         notes,
+        changed_lines: None,
         dimensions: dims
             .into_iter()
             .enumerate()
@@ -8961,6 +8969,7 @@ mod tests {
     fn the_rejected_keyword_of_an_input_is_read_from_the_reason() {
         let mut side = crate::model::SideRun {
             none_place: None,
+            changed_ran: Default::default(),
             status: RunStatus::Unknown,
             result: None,
             reason: None,
@@ -9001,6 +9010,7 @@ mod tests {
         use crate::languages::python::value::GenEnd;
         let side = |end: GenEnd| crate::model::SideRun {
             none_place: None,
+            changed_ran: Default::default(),
             status: RunStatus::Value,
             result: Some(crate::model::TypedValue::of(&Value::generator(
                 "tracks",
@@ -9116,6 +9126,7 @@ mod tests {
             outside_changed: false,
             other_deeds: None,
             hidden: Vec::new(),
+            changed_ran: Default::default(),
             difference: None,
             confidence: None,
             confidence_reason: None,
@@ -9275,6 +9286,7 @@ mod tests {
             outside_changed,
             other_deeds: None,
             hidden: Vec::new(),
+            changed_ran: Default::default(),
             difference: None,
             confidence: None,
             confidence_reason: None,

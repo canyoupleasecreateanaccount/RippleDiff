@@ -15,7 +15,7 @@ use crate::model::{
     AnalysisReport, CaseResult, ChangeStatus, ComparisonMode, Confidence, ExploreCase, NodeKind,
     RunStatus, SnapshotGraph, TypedValue,
 };
-use crate::simulation::explore::HIDDEN_CHANGE;
+use crate::simulation::explore::{HIDDEN_CHANGE, ran};
 
 /// Most functions with differences listed.
 const MAX_ENTRIES: usize = 12;
@@ -518,12 +518,20 @@ Answer briefly: one line per finding, then the bugs.\n"
     }
     let hidden: Vec<_> = explored
         .iter()
-        .filter_map(|e| Some((e, e.notes.iter().find(|n| n.starts_with(HIDDEN_CHANGE))?)))
+        .filter_map(|e| {
+            let hidden = e.notes.iter().find(|n| n.starts_with(HIDDEN_CHANGE));
+            Some((
+                e,
+                hidden
+                    .map(String::as_str)
+                    .or_else(|| ran::not_run_note(e))?,
+            ))
+        })
         .collect();
     if !hidden.is_empty() {
         let _ = writeln!(
             out,
-            "In these functions a case without a difference does not clear the change: check what the named functions do now.\n"
+            "In these functions a case without a difference does not clear the change: check what the named functions or lines do now.\n"
         );
         for (e, note) in hidden.iter().take(MAX_QUIET) {
             let _ = writeln!(out, "- {}: {note}", code(&e.entry));

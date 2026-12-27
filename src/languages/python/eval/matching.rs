@@ -38,6 +38,7 @@ impl<'s> Interp<'s> {
             )));
         };
         for case in &m.cases {
+            self.came_to(case);
             match self.pattern(f, &case.pattern, &subject, depth)? {
                 Err(reason) => return Ok(Ctl::Blocked(reason)),
                 Ok(false) => continue,

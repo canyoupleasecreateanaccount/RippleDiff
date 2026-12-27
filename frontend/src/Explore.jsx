@@ -10,6 +10,25 @@ import { check, editorValue, specToJson } from './values.js';
 const MAX_ROWS = 200;
 // Starts the note about stubs that stand in for functions the change reaches (src/simulation/explore.rs).
 const HIDDEN_CHANGE = 'a stub gave the result of a function the change reaches';
+const NOT_RUN = 'no case ran a changed line';
+
+/** The changed lines no case ran, as text ("line 12 of the new version"). */
+export function notRunText(lines) {
+  const by = { after: [], before: [] };
+  for (const l of lines?.not_run || []) by[l.version].push(l);
+  return [['after', 'new'], ['before', 'old']].filter(([v]) => by[v].length).map(([v, name]) => {
+    const ranges = by[v].map((l) => (l.start === l.end ? `${l.start}` : `${l.start}-${l.end}`));
+    const several = ranges.length > 1 || ranges[0].includes('-');
+    return `line${several ? 's' : ''} ${ranges.join(', ')} of the ${name} version`;
+  }).join('; ');
+}
+
+function ChangedLines({ ex }) {
+  const lines = ex.changed_lines;
+  if (!lines) return <span className="rd-muted" title="Not known for this function: what changed is not a statement it runs, or it was explored here in the report">–</span>;
+  const missed = notRunText(lines);
+  return <span title={missed ? `No case ran ${missed}` : 'The cases ran every changed line'}>{lines.ran} of {lines.statements}</span>;
+}
 const CASE_LIMITS = [64, 256, 1024];
 const FLAGS = [
   ['changed', 'any change'],
@@ -185,6 +204,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
   const rows = [...results.values()];
   const skippedCount = rows.filter((ex) => ex.skipped).length;
   const sameCodeCount = rows.filter((ex) => ex.same_code).length;
+  const notRunCount = rows.filter((ex) => (ex.notes || []).some((n) => n.startsWith(NOT_RUN))).length;
   const withChanges = rows.filter((ex) => !ex.new_code && ex.cases.some(changedCase));
   const current = selected && results.get(selected);
   const shown = current
@@ -235,10 +255,11 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
             {embedded.size > 0 && results === embedded ? ' (results from the CLI run)' : ''}.
             {sameCodeCount > 0 && ` ${sameCodeCount} not run: the code they run is the same in both versions.`}
             {' '}{skippedCount - sameCodeCount} skipped.
+            {notRunCount > 0 && ` In ${notRunCount} no case ran a changed line: their cases do not show what the change does there.`}
           </p>
           <table className="rd-table" data-testid="explore-table">
             <thead>
-              <tr><th>Function</th><th>Cases</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Outside code used differently</th><th>Same exception type</th><th>Unknown</th><th>Confidence of changes</th></tr>
+              <tr><th>Function</th><th>Cases</th><th>Changed statements run</th><th>Unchanged</th><th>Output changed</th><th>Branch changed</th><th>Error changed</th><th>Outside code used differently</th><th>Same exception type</th><th>Unknown</th><th>Confidence of changes</th></tr>
             </thead>
             <tbody>
               {rows.map((ex) => (
@@ -246,22 +267,24 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                   onClick={() => setSelected(ex.entry)} onKeyDown={(e) => e.key === 'Enter' && setSelected(ex.entry)} data-entry={ex.entry}>
                   <td title={ex.entry}>{shortSymbol(ex.entry)}</td>
                   {ex.skipped ? (
-                    <td colSpan={9} className="rd-muted">
+                    <td colSpan={10} className="rd-muted">
                       {ex.same_code ? 'not run' : 'skipped'}: {ex.skipped}
                       {(ex.notes || []).map((n) => <div key={n} data-testid="explore-note">{n}</div>)}
                     </td>
                   ) : ex.new_code ? (
-                    <td colSpan={9} data-testid="explore-new-code">
+                    <td colSpan={10} data-testid="explore-new-code">
                       new code, run alone (nothing to compare): returns a value in {ex.counts.same}, raises in {ex.counts.same_error},
                       unknown in {ex.counts.unknown} of {ex.cases.length}
                       {(ex.notes || []).slice(1).map((n) => <div key={n} className="rd-muted">{n}</div>)}
+                      {ex.changed_lines?.not_run.length > 0 && <div className="rd-muted" data-testid="explore-lines">no case ran {notRunText(ex.changed_lines)}</div>}
                     </td>
                   ) : (
                     <>
                       <td title={[ex.combinations > ex.cases.length ? `${ex.cases.length} sampled cases out of ${ex.combinations} combinations of the input and stub values` : 'every combination was run', ...(ex.notes || [])].join('\n')}>
                         {ex.cases.length}{ex.combinations > ex.cases.length ? ` of ${ex.combinations}` : ''}
-                        {(ex.notes || []).filter((n) => n.startsWith(HIDDEN_CHANGE)).map((n) => <div key={n} className="rd-muted" data-testid="explore-hidden">{n}</div>)}
+                        {(ex.notes || []).filter((n) => n.startsWith(HIDDEN_CHANGE) || n.startsWith(NOT_RUN)).map((n) => <div key={n} className="rd-muted" data-testid="explore-hidden">{n}</div>)}
                       </td>
+                      <td className={ex.changed_lines?.ran === 0 ? 'rd-hot' : ''} data-testid="explore-lines"><ChangedLines ex={ex} /></td>
                       <td>{sameCount(ex)}</td>
                       <td className={ex.counts.output_changed ? 'rd-hot' : ''}>{ex.counts.output_changed}</td>
                       <td className={ex.counts.branch_changed ? 'rd-hot' : ''}>{ex.counts.branch_changed}</td>
@@ -275,7 +298,7 @@ export function Explore({ data, sim, set, editor, nextRev, onOpenCase }) {
                 </tr>
               ))}
               {[...errors.entries()].map(([entry, err]) => (
-                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={9} className="rd-error">{err}</td></tr>
+                <tr key={entry}><td>{shortSymbol(entry)}</td><td colSpan={10} className="rd-error">{err}</td></tr>
               ))}
             </tbody>
           </table>

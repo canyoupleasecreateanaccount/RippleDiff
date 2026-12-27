@@ -49,14 +49,11 @@ def of(limits, n):
     return next(name for limit, name in limits if n <= limit)
 
 
-def found_by(path):
-    """By repository: the fields whose topics found it, and how many did."""
-    topics = defaultdict(Counter)
+def topics_of(path):
+    """The GitHub topics of every repository `search.py` found."""
     with open(path) as lines:
-        for line in lines:
-            name, _, repo = line.split("\t")[:3]
-            topics[repo][name] += 1
-    return topics
+        rows = (line.rstrip("\n").split("\t") for line in lines)
+        return {row[2]: row[-1].split(",") for row in rows}
 
 
 def candidates(picks, topics):
@@ -69,7 +66,7 @@ def candidates(picks, topics):
             continue
         if not d.get("prs"):
             continue
-        name, by = field(d["dependencies"], d["marks"], topics.get(d["repo"], {}))
+        name, by = field(d["dependencies"], d["marks"], topics.get(d["repo"], []))
         out.append({**d, "field": name, "by": by})
     return out
 
@@ -128,7 +125,7 @@ def choose(repos, wanted):
 def main():
     picks, found, at, out = sys.argv[1:5]
     at = int(at)
-    topics = found_by(found)
+    topics = topics_of(found)
     repos = without_copies(candidates(picks, topics))
     short, rows = {}, []
     for name in FIELDS:

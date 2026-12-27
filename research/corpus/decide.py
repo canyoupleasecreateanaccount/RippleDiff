@@ -2,12 +2,15 @@
 
 Every package a field lists speaks for that field; one that several fields
 list, or that many repositories of any field use (`numpy`, `click`,
-`pillow`), says less. The search that found the repository only decides
-between fields that are close, and where the files name nothing.
+`pillow`), says less. The package that says most counts in full and the
+others add a little: a bot that keeps its data in MongoDB is a bot, however
+many packages for that it names. The topics the maintainers gave the
+repository decide between fields that are close, and where the files name
+nothing.
 """
 import re
 import sys
-from collections import Counter, defaultdict
+from collections import Counter
 
 from fields import FIELDS
 
@@ -26,18 +29,37 @@ WEAK = {
     "scikit-learn": 0.5, "boto3": 0.5, "botocore": 0.4, "psutil": 0.3, "docker": 0.5, "gitpython": 0.4,
     "cryptography": 0.4, "pyjwt": 0.2, "passlib": 0.2, "bcrypt": 0.2, "lxml": 0.4, "beautifulsoup4": 0.6,
     "bs4": 0.6, "markdown": 0.3, "babel": 0.2, "notebook": 0.1, "ipywidgets": 0.3, "jupyterlab": 0.1,
-    "voluptuous": 0.5, "argcomplete": 0.3, "docopt": 0.4, "tomlkit": 0.4, "graphene": 0.8,
+    "argcomplete": 0.3, "docopt": 0.4, "tomlkit": 0.4, "graphene": 0.8,
     "pyarrow": 0.5, "dask": 0.6, "h5py": 0.4, "seaborn": 0.3, "plotly": 0.6, "streamlit": 0.6,
-    "openpyxl": 0.6, "xlsxwriter": 0.6, "transformers": 0.8, "datasets": 0.6, "wandb": 0.6,
+    "openpyxl": 0.4, "xlsxwriter": 0.5, "transformers": 0.8, "datasets": 0.6, "wandb": 0.6,
     "tiktoken": 0.6, "openai": 0.8, "pynput": 0.6, "pyautogui": 0.6, "opencv-python": 0.6,
     "opencv-python-headless": 0.6, "imageio": 0.5, "scikit-image": 0.6, "gym": 0.8, "cookiecutter": 0.4,
     "protobuf-compiler": 0.0, "tornado": 0.6, "gevent": 0.4, "anyio": 0.3, "pyopenssl": 0.3,
     "prometheus-client": 0.4, "geopy": 0.8, "feedparser": 0.8, "sympy": 0.6, "uvloop": 0.3, "onnxruntime": 0.7,
+    "aiodns": 0.2, "h11": 0.1, "h2": 0.2, "httpcore": 0.1, "ifaddr": 0.2, "trio": 0.5, "grpcio": 0.5,
+    "dnspython": 0.5, "netaddr": 0.6, "prompt-toolkit": 0.4, "pluggy": 0.2, "pycryptodome": 0.5,
+    "pycryptodomex": 0.5, "pynacl": 0.5, "pyasn1": 0.2, "asn1crypto": 0.4, "keyring": 0.3, "pypdf": 0.7,
+    "pypdf2": 0.7, "pdfplumber": 0.7, "pdfminer.six": 0.7, "pytesseract": 0.6, "moto": 0.3, "pymongo": 0.6,
+    "motor": 0.6, "asyncpg": 0.5, "psycopg": 0.5, "pymysql": 0.5, "mysqlclient": 0.5, "pygithub": 0.5,
+    "python-gitlab": 0.5, "weasyprint": 0.7, "azure-identity": 0.6, "google-cloud-storage": 0.6,
+    "jinja2": 0.1, "pre-commit": 0.0, "flask": 0.8, "websocket-client": 0.4, "voluptuous": 0.4,
+    "s3fs": 0.4, "fsspec": 0.3, "paramiko": 0.6, "xarray": 0.7, "nltk": 0.7, "statsmodels": 0.6,
 }
 # Files only projects of one kind have (see `pick.py`).
 MARKS = {"custom_components": "iot", "odoo": "web", "kodi": "media", "qgis": "maps", "ros": "iot"}
 # Topics that do not say what a package without known dependencies is for.
 PLAIN = {"library", "dev-tools", "documents"}
+# Further topics that say what a project is for, too broad or too rare to
+# search by.
+ALSO = {
+    "llm": "ai generative-ai gemini large-language-models llms claude-code ai-agent gpt openai codex",
+    "database": "nosql db databases mysql-database redis-client", "iot": "custom-component hacs-integration esphome homeassistant",
+    "science": "bioinformatics-pipeline astrophysics biology climate-science rna-seq", "finance": "crypto invest solidity stocks trading-bot",
+    "security": "infosec cybersecurity hacking bugbounty", "ui-games": "games pyqt pyside desktop", "media": "tts images videos",
+    "scraping": "web-scraper scrape", "ml": "machine-learning deep-neural-networks", "web": "rest django-rest webapp",
+    "bots": "discord bot", "cloud": "containers cloud google-cloud", "data-analysis": "data-science", "documents": "nlp",
+}
+TOPICS = {f: {*listed.split(), *ALSO.get(f, "").split()} for f, (_, _, listed, _) in FIELDS.items()}
 LISTED = {field: set(packages.split()) for field, (_, _, _, packages) in FIELDS.items()}
 OWNERS = Counter(p for packages in LISTED.values() for p in packages)
 
@@ -74,32 +96,33 @@ def names(dependencies):
 
 
 def scores(packages):
-    out = defaultdict(float)
+    out = {}
     for field, listed in LISTED.items():
-        for p in listed & packages:
-            out[field] += WEAK.get(p, 1.0) / OWNERS[p]
+        said = sorted((WEAK.get(p, 1.0) / OWNERS[p] for p in listed & packages), reverse=True)
+        if said and said[0] > 0:
+            out[field] = said[0] + min(0.5, 0.2 * sum(said[1:]))
     return out
 
 
-def field(dependencies, marks, searched):
-    """`searched`: the fields whose topics found it. Returns the field and
-    what decided: `files`, `files and topic`, `marks` or `topic`."""
+def field(dependencies, marks, topics):
+    """`topics`: those the repository has on GitHub. Returns the field and
+    what decided: `files`, `files and topics`, `topics` or `nothing`."""
     found = scores(names(dependencies))
     for mark in marks:
         if mark in MARKS:
-            found[MARKS[mark]] += 2
+            found[MARKS[mark]] = found.get(MARKS[mark], 0) + 2
+    chosen = Counter(f for t in topics for f, listed in TOPICS.items() if t in listed)
     if found:
-        # A topic the maintainers chose settles what the files leave open.
-        total = {f: s + (0.75 if f in searched else 0) for f, s in found.items()}
+        total = {f: found.get(f, 0) + 0.4 * min(2, chosen[f]) for f in {*found, *chosen}}
         best = max(total, key=lambda f: (total[f], f))
-        if found[best] >= 0.5:
-            alone = max(found, key=lambda f: (found[f], f)) == best
-            return best, "files" if alone else "files and topic"
-    if not found and set(searched) <= PLAIN and any(
-            p.rsplit("/", 1)[-1] in ("setup.py", "pyproject.toml", "setup.cfg") for p in dependencies):
+        if total[best] >= 0.5:
+            most = max(found, key=lambda f: (found[f], f))
+            return best, "files" if most == best else "files and topics" if best in found else "topics"
+    package = any(p.rsplit("/", 1)[-1] in ("setup.py", "pyproject.toml", "setup.cfg") for p in dependencies)
+    if not found and package and set(chosen) <= PLAIN:
         return "library", "a package without them"
-    if searched:
-        return max(searched, key=lambda f: (searched[f], f)), "topic"
+    if chosen:
+        return max(chosen, key=lambda f: (chosen[f], f)), "topics"
     return "library", "nothing"
 
 

@@ -534,6 +534,32 @@ fn set_and_dict_lookups_are_counted() {
     assert_eq!(after(&r[2]), "VALUE (3000, True, True)");
 }
 
+/// A step can make thousands of items: `repeat` copies of a long pool, or
+/// a row of a table. Neither the size of one container nor the step budget
+/// kept the memory small (12 GB for the product), and nothing times a huge
+/// count went over the count.
+#[test]
+fn items_made_are_counted() {
+    let r = runs(
+        "import itertools\nfrom collections import deque",
+        &[
+            "    n = 0\n    for t in itertools.product(range(10000), repeat=9000):\n        n += len(t)\n        if n > 20000:\n            break\n    return n + x",
+            "    out = []\n    for t in itertools.product(range(2), repeat=9000):\n        out.append(t)\n    return len(out)",
+            "    out = []\n    for i in range(9000):\n        out.append([i] * 9000)\n    return len(out)",
+            "    out = []\n    for i in range(9000):\n        row = []\n        row.extend(range(9000))\n        out.append(row)\n    return len(out)",
+            "    d = deque() * 10 ** 15\n    return len(d) + len([] * 10 ** 15)",
+        ],
+    );
+    assert_eq!(after(&r[0]), "VALUE 27001");
+    for run in &r[1..4] {
+        assert_eq!(
+            after(run),
+            "UNKNOWN making containers of more than 20000000 items in all is outside the subset"
+        );
+    }
+    assert_eq!(after(&r[4]), "VALUE 0");
+}
+
 /// Counts and sizes at the end of the 64-bit ints: refused or computed,
 /// without wrapping around and without a panic.
 #[test]

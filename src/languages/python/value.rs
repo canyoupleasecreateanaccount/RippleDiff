@@ -263,7 +263,8 @@ pub enum Lazy {
     /// make next; `None` once exhausted).
     Combo {
         kind: ComboKind,
-        pools: Vec<Vec<Value>>,
+        /// Shared: `product(xs, repeat=9000)` has 9000 times the same one.
+        pools: Vec<Rc<[Value]>>,
         idx: Option<Vec<usize>>,
     },
 }
@@ -318,7 +319,7 @@ impl Lazy {
 }
 
 /// The index tuple after `cur`, in itertools order.
-fn combo_next(kind: ComboKind, pools: &[Vec<Value>], mut cur: Vec<usize>) -> Option<Vec<usize>> {
+fn combo_next(kind: ComboKind, pools: &[Rc<[Value]>], mut cur: Vec<usize>) -> Option<Vec<usize>> {
     let r = cur.len();
     match kind {
         ComboKind::Product => {
@@ -1639,6 +1640,11 @@ pub const TOO_DEEP: &str = "nesting too deep for the simulation subset";
 /// quadratic work in every step, which the step budget does not see.
 pub const MAX_LOOKUPS: u64 = 20_000_000;
 
+/// Most items the lists, tuples and dicts one run makes may hold in all.
+/// A step can make [`MAX_ITEMS`] of them (`rows.append([0] * 9000)`), so
+/// neither that limit nor the step budget keeps the memory of a run small.
+pub const MAX_MADE: u64 = 20_000_000;
+
 /// Why the walks over values stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
@@ -1648,6 +1654,8 @@ pub enum Stop {
     Depth,
     /// More than [`MAX_LOOKUPS`] items compared in set and dict lookups.
     Lookups,
+    /// More than [`MAX_MADE`] items in the containers it made.
+    Made,
 }
 
 impl Stop {
@@ -1660,6 +1668,11 @@ impl Stop {
             Stop::Lookups => format!(
                 "comparing more than {MAX_LOOKUPS} items in set and dict lookups is outside the subset"
             ),
+            Stop::Made => {
+                format!(
+                    "making containers of more than {MAX_MADE} items in all is outside the subset"
+                )
+            }
         }
     }
 }
@@ -1671,6 +1684,8 @@ struct Walk {
     walked: u64,
     /// Items compared in set and dict lookups.
     looked: u64,
+    /// Items of the containers made.
+    made: u64,
     stop: Option<Stop>,
 }
 
@@ -1678,6 +1693,7 @@ const IDLE: Walk = Walk {
     on: false,
     walked: 0,
     looked: 0,
+    made: 0,
     stop: None,
 };
 
@@ -1774,6 +1790,21 @@ fn lookup(n: usize) -> bool {
         }
         m.stop.is_none()
     })
+}
+
+/// Count the `n` items of a container the run makes (or adds to one): it
+/// stops once it made too many.
+pub fn count_made(n: usize) {
+    WALK.with(|w| {
+        let mut m = w.get();
+        if m.on && m.stop.is_none() {
+            m.made += n as u64;
+            if m.made > MAX_MADE {
+                m.stop = Some(Stop::Made);
+            }
+            w.set(m);
+        }
+    });
 }
 
 /// A walk met nesting deeper than it goes: the run stops.
@@ -1938,6 +1969,7 @@ impl Value {
     }
 
     pub fn list_of(kind: ListKind, items: Vec<Value>) -> Value {
+        count_made(items.len());
         Value::List(Rc::new(ListObj {
             items: Tracked::new(items),
             kind,
@@ -1945,6 +1977,7 @@ impl Value {
     }
 
     pub fn tuple(items: Vec<Value>) -> Value {
+        count_made(items.len());
         Value::Tuple(Rc::from(items))
     }
 
@@ -1953,6 +1986,7 @@ impl Value {
     }
 
     pub fn dict_of(kind: DictKind, items: Vec<(Value, Value)>) -> Value {
+        count_made(items.len());
         Value::Dict(Rc::new(DictObj {
             items: Tracked::new(items),
             kind,

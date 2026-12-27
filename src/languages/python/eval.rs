@@ -4133,9 +4133,11 @@ impl<'s> Interp<'s> {
             Ok(Some(v)) => match value::measure(&v, RESULT_ITEMS) {
                 Ok(_) => Ok(Some(v)),
                 Err(value::Stop::Depth) => Err(Abort::Budget(value::TOO_DEEP.to_owned())),
-                Err(value::Stop::Items | value::Stop::Lookups) => Err(Abort::Budget(format!(
-                    "results with more than {RESULT_ITEMS} nested items are outside the subset"
-                ))),
+                Err(value::Stop::Items | value::Stop::Lookups | value::Stop::Made) => {
+                    Err(Abort::Budget(format!(
+                        "results with more than {RESULT_ITEMS} nested items are outside the subset"
+                    )))
+                }
             },
             other => other,
         };
@@ -4283,7 +4285,7 @@ impl<'s> Interp<'s> {
                     "not recorded: the trace of this run already holds {TRACE_ITEMS} nested items"
                 ))
             }
-            Err(value::Stop::Items | value::Stop::Lookups) => {
+            Err(value::Stop::Items | value::Stop::Lookups | value::Stop::Made) => {
                 // Measuring is work too: values this large fill the trace
                 // even though they are not kept.
                 self.trace_left -= cap / 16;
@@ -12648,7 +12650,10 @@ impl<'s> Interp<'s> {
                     Ok(more) if l.borrow().len() + more.len() > value::MAX_ITEMS => {
                         return Ok(self.unknown("list grew beyond the item limit"));
                     }
-                    Ok(more) => l.borrow_mut().extend(more),
+                    Ok(more) => {
+                        value::count_made(more.len());
+                        l.borrow_mut().extend(more);
+                    }
                     Err(e) => return self.flow(e),
                 }
                 Ok(Some(old))
@@ -21487,6 +21492,7 @@ impl<'s> Interp<'s> {
                         if l.borrow().len() + more.len() > value::MAX_ITEMS {
                             return Some(Ok(self.unknown("list grew beyond the item limit")));
                         }
+                        value::count_made(more.len());
                         l.borrow_mut().extend(more);
                         Ok(Some(Value::None))
                     }

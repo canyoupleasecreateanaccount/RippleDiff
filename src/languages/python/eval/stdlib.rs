@@ -5,6 +5,8 @@
 //! made, and an input that raises after its items raises when the result
 //! reaches that point.
 
+use std::rc::Rc;
+
 use super::*;
 use crate::languages::python::value::{
     ComboKind, DictKind, GenEnd, Lazy, ListKind, Object, ObjectKind,
@@ -598,16 +600,16 @@ impl Interp<'_> {
                     let Some(items) = self.all_items(a)? else {
                         return Ok(None);
                     };
-                    pools.push(items);
+                    pools.push(Rc::<[Value]>::from(items));
                 }
-                // The pools are copied `repeat` times before anything else.
+                // Each result has an item for every pool.
                 if repeat.saturating_mul(pools.len().max(1)) > value::MAX_ITEMS {
                     return Ok(self.unknown(format!(
                         "containers with more than {} items are outside the subset",
                         value::MAX_ITEMS
                     )));
                 }
-                let pools: Vec<Vec<Value>> = (0..repeat).flat_map(|_| pools.clone()).collect();
+                let pools: Vec<Rc<[Value]>> = (0..repeat).flat_map(|_| pools.clone()).collect();
                 let total = pools
                     .iter()
                     .try_fold(1usize, |acc, p| acc.checked_mul(p.len()));
@@ -725,7 +727,7 @@ impl Interp<'_> {
                         &name[10..],
                         Lazy::Combo {
                             kind,
-                            pools: vec![pool],
+                            pools: vec![pool.into()],
                             idx: Some(first),
                         },
                     )));
@@ -3138,7 +3140,13 @@ impl Interp<'_> {
                         unreachable!()
                     };
                     let base = a.borrow().clone();
-                    let n = (*n).max(0) as usize;
+                    // Nothing times anything is nothing: no loop over a huge
+                    // count.
+                    let n = if base.is_empty() {
+                        0
+                    } else {
+                        (*n).max(0) as usize
+                    };
                     if base.len().saturating_mul(n) > value::MAX_ITEMS {
                         return Some(Ok(self.unknown("too many items for the simulation subset")));
                     }

@@ -67,8 +67,8 @@ reported twice, as they are and weighted by the shares in the base.
       or reverts them and names them. Each has a note of what broke. They
       show how many real regressions the report names; so far only false
       findings were counted, not missed ones.
-- [ ] Only names, commit ids, fields and notes go into the repository, no
-      code. The code is fetched to be read, never installed or run.
+- [ ] Only names, commit ids, fields, notes and counts go into the
+      repository (as in [`results/`](research/pilot-base/README.md)), no code. The code is fetched to be read, never installed or run.
 - [ ] Split before the first run: 2,000 commits (the same mix) are held
       out and run once, for the release. The other 8,000 are run in four
       parts of 2,000. Each part is measured before anyone looks at it,

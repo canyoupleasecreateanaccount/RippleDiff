@@ -1532,6 +1532,91 @@ in it (1.6 to 2.1 times: conan, resin, pyelftools) take 70 s, 48 s and
 26 s with this build, 76 s, 48 s and 26 s with the build before the
 last fixes, and took 64 s, 53 s and 25 s in the full rerun.
 
+## Final rerun for 0.9.0: 3,821 commits
+
+All 3,821 commits with the code of 0.9.0, against the results of 0.8.0
+("Full rerun with the changes since 0.7.0" above). The settings are the
+same (four commits at a time, one Explore thread, 60 s and 100 functions
+for Explore) but for the limit of one run: 600 s, where the reruns before
+it had 150 s.
+
+| On the 3,821 commits | 0.8.0 | 0.9.0 |
+|---|---|---|
+| Finished (exit code 0) | 3,769 | 3,813 |
+| ... of them within 150 s | 3,769 | 3,719 |
+| Reached the limit | 48 (150 s) | 2 (600 s) |
+| Killed (out of memory) | 4 | 4 |
+| Not on GitHub any more | 0 | 2 |
+
+| On the 3,767 commits both finished | 0.8.0 | 0.9.0 |
+|---|---|---|
+| Complete | 1,450 (38.5%) | 2,824 (75.0%) |
+| UNKNOWN share | 25.5% | 6.6% |
+| UNKNOWN cases | 841,574 | 384,820 |
+| Functions explored | 67,861 | 140,840 |
+| Explored cases | 3,304,157 | 5,852,178 |
+| Same / same-error cases | 1,094,682 / 1,311,479 | 2,263,112 / 2,607,614 |
+| Output / error changed cases | 9,724 / 4,584 | 45,416 / 12,818 |
+| `outside_changed` cases | - | 448,112 |
+| Functions with output or error findings | 773 | 3,112 |
+| Runs with output or error findings | 436 | 1,085 |
+| Runs Explore did not run in | 421 | 325 |
+| Runs with functions beyond Explore's budget | 211 | 1,158 |
+| Median / 90th percentile | 4.2 s / 41 s | 10.4 s / 79 s |
+| Analysis time | 14.2 h | 29.9 h |
+
+On the 40,925 functions that both versions explored, 27.4% of the cases
+were UNKNOWN and 5.5% are.
+
+How to read this:
+
+- Part of what was UNKNOWN has a name now rather than an answer:
+  `outside_changed` says that the versions use code outside the
+  repository differently, and how. It is 7.7% of the cases, and all that
+  22,553 functions show.
+- 1,429 reports became complete and 55 partial. Those 55 were complete
+  only because the flow missed what they now name. 0.8.0 missed callers
+  and flows in other reports it called complete too (CHANGELOG).
+- The time goes to a longer flow: it follows writes into attributes,
+  items and module-level names, so more functions are in scope. In 1,158
+  runs some of them are beyond Explore's budget (100 functions, 60 s) and
+  are listed as not run. The nearest to the change run first.
+- 45% of the cases (40% before) fail with the same error in both
+  versions, and for 27,584 functions, a fifth as before, every case does.
+  They say that this error did not change, and little else.
+
+Findings: 678 of the 773 functions 0.8.0 had findings for still have
+them. 41 are `outside_changed` and 9 a branch change now, 11 have UNKNOWN
+cases, 11 were not run (the budget, or run through other functions), and
+23 show no difference. These 23 were compared with the commits: 14 are
+real changes that no case reaches now (hypothesis' `from_dtype` refuses a
+dtype class, Bert-VITS2's `get_emo` calls itself with an argument
+missing, paramiko's `sign_ssh_data` has no hash for an `ssh-rsa`
+certificate), 8 had rested on made-up values of the wrong kind and one
+was false (`dict | dict` raised a `TypeError` in 0.8.0). The cases left
+are the same in both versions, but the report does not say that none of
+them runs the changed line (BACKLOG, "From the final rerun for 0.9.0").
+
+2,508 functions have findings only in 0.9.0. They were not all checked by
+hand, as they were in the reruns before. In a random sample of 22, 19
+follow from lines the commit changed, 2 rest on made-up values of the
+wrong kind, and one was not traced to a line. Of the 3,147 functions with
+findings in all runs, 704 have a case of high confidence, 1,792 of medium
+and 651 only of low.
+
+What did not finish: two ludwig commits (over 600 s), two of 1Cat-vLLM,
+one of modelscope and one of mlx-vlm (over 13 GB of memory). None of the
+six finished in 0.8.0. noharm-ai/backend (two commits) is gone from
+GitHub. 14 runs were killed for memory beside others and run again alone:
+11 finished (peaks of 2.3 to 10 GB), modelscope and two of quimb did not.
+
+What the run led to: the two quimb commits, which 0.8.0 finished, needed
+over 13 GB for one `itertools.product(range(d), repeat=n)`. They were
+run again with the fix (3 GB); the other results are from the build
+before it. On 16 commits with enough time for both builds, the two give
+the same results in all but two functions, whose number of cases also
+varies between runs of one build.
+
 ## Precision of findings: 120 findings checked by hand
 
 How many of the cases whose output or error changed are real changes of

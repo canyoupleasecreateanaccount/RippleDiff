@@ -181,6 +181,41 @@ small gaps:
 - What a made-up answer decides is not weighed: a finding that needs
   many of them is rated like one that needs one question.
 
+## From the final rerun for 0.9.0
+
+The rerun of the 3,821 commits with the code of 0.9.0 (PILOT.md, "Final
+rerun for 0.9.0"): 75.0% complete, 6.6% of the explored cases UNKNOWN.
+Left:
+
+- A function whose changed line no case runs is reported with "same" and
+  "same error" cases only. A note should say that the changed line did
+  not run.
+- Real changes that no case reaches (0.8.0 had findings for these 14):
+  - IvyeaOps' `console_session_list`: the made-up list of sessions is
+    empty in every case that returns, and the others end in
+    `KeyError: 'name'` for a made-up workspace.
+  - hypothesis' `from_dtype` (a dtype class), paramiko's `sign_ssh_data`
+    (`algorithm="ssh-rsa-cert-v01@openssh.com"`), Bert-VITS2's
+    `generate_audio` and `tts_split` (a reference audio), and
+    uni-robot-agent's `_specs`: the cause was not looked for.
+  - UFO's `_is_command_allowed`: `shlex.split` gives one of four made-up
+    lists, none with an allowed command. `shlex.split` of a known text
+    could be computed.
+  - OpenDirector's `adapter_for`: every case ends in the same `KeyError`
+    for a key the function it calls reads (`config['url']`).
+  - LightLLM's `get_state_type`: no made-up `self` passes the assertions
+    of its config class.
+  - claudekit's `batch_process` (every case exits without an API key),
+    http-garden's `from_h2frame`, lol-audio-unpack's
+    `resolve_audio_paths`, Orbital's `build`, AlliN's `gen_ip` (three
+    lists tried, none with `::`).
+- The flow reaches more functions than Explore's budget in 1,158 of 3,767
+  runs. More of them could be shown to run the same code, or a run with
+  many of them could take a larger budget by default.
+- 27,584 of 140,840 functions fail with the same error in every case.
+- Memory and time of the static phase: modelscope over 11 GB, 1Cat-vLLM
+  and mlx-vlm over 13 GB with Explore, ludwig over 600 s.
+
 ## From the full rerun for 0.9.0
 
 The full rerun of the 3,821 commits before 0.9.0 (PILOT.md, "Full

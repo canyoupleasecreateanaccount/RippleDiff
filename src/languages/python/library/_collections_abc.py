@@ -1,5 +1,12 @@
 # What classes of the analyzed code get from their bases in `collections.abc`,
 # as CPython 3.13 does it. The simulation runs it like analyzed code.
+#
+# Derived from Lib/_collections_abc.py of CPython 3.13 (PSF License Version 2,
+# LICENSES/Python-3.13.txt). Copyright (c) 2001-2024 Python Software Foundation;
+# All Rights Reserved. Copyright 2007 Google, Inc. All Rights Reserved.
+# Changes: the classes and methods the simulation needs only, without
+# docstrings, `__slots__`, registrations and subclass hooks; methods that
+# rely on what the simulation does not run are written differently.
 import collections.abc as abc
 from abc import ABCMeta, abstractmethod
 

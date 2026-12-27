@@ -235,6 +235,21 @@ pub fn write(
     super::write_atomic(dir, HTML_FILE, html.as_bytes())
 }
 
+/// What to say about a page of `bytes` that a browser may fail to open.
+///
+/// Chromium holds the data element in one string of at most about 512 MB
+/// and shows an empty page beyond that (500 MB opened, 560 MB did not); the
+/// parsed data needs several times as much memory.
+pub fn size_warning(bytes: u64) -> Option<String> {
+    (bytes > 400_000_000).then(|| {
+        format!(
+            "{} MB, more than a browser may open; summary.md and analysis.json have the \
+             same findings, --symbol limits the report to one changed function",
+            bytes / 1_000_000
+        )
+    })
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -289,6 +304,12 @@ pub(super) mod tests {
         let end = html.rfind("</script>").unwrap();
         let hash = base64(&sha256(&html.as_bytes()[start..end]));
         assert!(html.contains(&format!("script-src 'sha256-{hash}' ")));
+    }
+
+    #[test]
+    fn a_page_too_large_for_a_browser_is_named() {
+        assert_eq!(size_warning(205_000_000), None);
+        assert!(size_warning(560_000_000).unwrap().starts_with("560 MB, "));
     }
 
     #[test]

@@ -2231,6 +2231,10 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
     println!("Report: {}", path.display());
     if let Some(h) = &html {
         println!("Interactive report: {}", h.display());
+        let bytes = std::fs::metadata(h).map_or(0, |m| m.len());
+        if let Some(warning) = report::html::size_warning(bytes) {
+            println!("  {warning}");
+        }
     }
     println!("Summary: {}", summary.display());
     println!(

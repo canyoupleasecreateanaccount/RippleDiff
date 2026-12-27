@@ -1,6 +1,6 @@
 # Third-party components embedded in report.html
 
-`report.html` embeds `assets/report/app.js`, built from `frontend/` with these runtime packages (from `frontend/package-lock.json`). Their license texts are in each package under `frontend/node_modules/` after `npm ci`. `assets/report/simulator.wasm` is built from this repository's Rust code and its crates.io dependencies (see `wasm/Cargo.lock`).
+`report.html` embeds `assets/report/app.js`, built from `frontend/` with these runtime packages (from `frontend/package-lock.json`). Their license texts are in each package under `frontend/node_modules/` after `npm ci`. `assets/report/simulator.wasm` is built from this repository's Rust code and its crates.io dependencies (see `wasm/Cargo.lock`), and holds the parts of the Python standard library the simulation runs (`src/languages/python/library/`), derived in part from CPython 3.13 under the PSF License Version 2 ([`LICENSES/Python-3.13.txt`](../LICENSES/Python-3.13.txt)).
 
 | Package | Version | License |
 |---|---|---|

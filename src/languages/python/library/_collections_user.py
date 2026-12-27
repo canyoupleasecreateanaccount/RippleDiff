@@ -1,5 +1,11 @@
 # `UserDict`, `UserList` and `ChainMap`, as CPython 3.13 has them. The simulation runs
 # them like analyzed code.
+#
+# Derived from Lib/collections/__init__.py of CPython 3.13 (PSF License
+# Version 2, LICENSES/Python-3.13.txt). Copyright (c) 2001-2024 Python Software
+# Foundation; All Rights Reserved. Changes: these three classes only, without
+# docstrings; methods that rely on what the simulation does not run are
+# written differently.
 import collections
 import collections.abc
 import copy

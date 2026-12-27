@@ -54,6 +54,11 @@ def sample(c):
         "before": result(c["before"]),
         "after": result(c["after"]),
         "relies_on_outside_code": c["external"],
+        # How much the made-up values decide, and what differs when both
+        # results print alike (absent before schema 0.8).
+        "confidence": c.get("confidence"),
+        "confidence_reason": c.get("confidence_reason"),
+        "difference": c.get("difference"),
     }
 
 
@@ -67,6 +72,13 @@ def outside_changes(e, most):
 
 def differs(case):
     return case["output_changed"] or case["branch_changed"] or case["error_changed"]
+
+
+RANK = {"high": 0, "medium": 1, "low": 2}
+
+
+def rank(case):
+    return RANK.get(case.get("confidence"), 3)
 
 
 def kind(case):
@@ -121,6 +133,7 @@ def summarize(report, max_cases):
         if not hits:
             continue
         picked, seen = [], set()
+        hits.sort(key=rank)  # the most trusted first
         for c in hits:  # one of each kind first, then the rest in order
             if kind(c) not in seen:
                 seen.add(kind(c))
@@ -131,10 +144,11 @@ def summarize(report, max_cases):
             "counts": {k: v for k, v in e["counts"].items() if v},
             "cases_total": len(e["cases"]),
             "differing": len(hits),
+            "confidence": hits[0].get("confidence"),
             "samples": [sample(c) for c in picked[:max_cases]],
             "tried": tried(e),
         })
-    findings.sort(key=lambda f: -f["differing"])
+    findings.sort(key=lambda f: (RANK.get(f["confidence"], 3), -f["differing"]))
     opaque = []
     for e in explored:
         hits = [c for c in e["cases"] if incomparable(c)]
@@ -201,8 +215,13 @@ def summarize(report, max_cases):
         "changed_inputs_tried": {
             e["entry"]: tried(e) for e in explored if e["entry"] in changed
         },
-        "not_explored": ["%s: %s" % (e["entry"], e["skipped"]) for e in skipped],
-        "not_explored_notes": {e["entry"]: e["notes"] for e in skipped if e.get("notes")},
+        "same_code": [e["entry"] for e in skipped if e.get("same_code")],
+        "not_explored": [
+            "%s: %s" % (e["entry"], e["skipped"]) for e in skipped if not e.get("same_code")
+        ],
+        "not_explored_notes": {
+            e["entry"]: e["notes"] for e in skipped if e.get("notes") and not e.get("same_code")
+        },
     }
 
 
@@ -210,6 +229,11 @@ def show_sample(c):
     print("  - %s: %s%s" % (c["kind"], c["inputs"], "; stubs " + c["stubs"] if c["stubs"] else ""))
     print("      before: " + c["before"])
     print("      after:  " + c["after"])
+    if c["difference"]:
+        print("      what differs: " + c["difference"])
+    if c["confidence"]:
+        print("      confidence: %s%s" % (
+            c["confidence"], " (%s)" % c["confidence_reason"] if c["confidence_reason"] else ""))
     if c["relies_on_outside_code"]:
         print("      (relies on code outside the repository: stub values are assumptions)")
 
@@ -267,6 +291,10 @@ def show(s):
         print("\nTop UNKNOWN reasons:")
         for reason, n in s["top_unknown_reasons"]:
             print("  %5d  %s" % (n, reason))
+    if s["same_code"]:
+        print("\nNot run, the code they run is the same in both versions (%d): %s"
+              % (len(s["same_code"]), ", ".join(s["same_code"][:20])
+                 + (" ..." if len(s["same_code"]) > 20 else "")))
     if s["not_explored"]:
         print("\nNot explored (%d):" % len(s["not_explored"]))
         for k in s["not_explored"]:

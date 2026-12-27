@@ -46,9 +46,9 @@ Semantics of the evaluator are checked case by case against CPython: the
 module whose `CASES = [(function, [args]), ...]` lists calls;
 `batteries_match_cpython` runs every case through RippleDiff and CPython
 (one process per module) and requires the same value (type and repr) or
-exception type. About 1,000 cases: builtins and str methods, formatting,
-numbers and big ints, containers, statements and calls, classes,
-operators, module constants, Enum, Decimal and dates. To cover a new
+exception type. At v0.9: 7,511 cases in 181 files, about 5,300 functions
+and classes, from builtins, formatting and numbers to generators, `async`,
+classes with metaclasses, `match`, Decimal and dates. To cover a new
 construct, add cases that settle; cases the evaluator leaves UNKNOWN do
 not belong in a battery.
 

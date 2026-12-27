@@ -195,6 +195,8 @@ For performance, static index of the repository is allowed, but render and simul
 
 ### 7.4 Support matrix
 
+This is what V1 set out to support. The evaluator has gone further since (loops, comprehensions, exceptions, generators, `async`, decorators, classes with inheritance and metaclasses, parts of the standard library); what it runs today is in [SIMULATION.md](SIMULATION.md).
+
 | Construct | Static V1 target | Simulation V1 target |
 |---|---|---|
 | Local functions, module imports/aliases | Yes | Extracted supported local functions |
@@ -245,7 +247,14 @@ ScenarioRun
   before { status, cells[], diagnostics[] }
   after  { status, cells[], diagnostics[] }
   comparisons[], assumption_summary[]
+
+Exploration (one per function, `--explore`)
+  entry, skipped?, same_code, dimensions[], notes[], counts { same, same_error, output_changed,
+  error_changed, branch_changed, outside_changed, unknown, external }
+  cases[] { inputs, stubs, then_call?, before, after, difference?, confidence?, confidence_reason? }
 ```
+
+This is the shape, not the contract: the exact fields are in [`schema/analysis.schema.json`](schema/analysis.schema.json).
 
 Coordinates use repository-relative UTF-8 paths, one-based line/column positions with explicitly specified column encoding (recommend UTF-8 byte columns in the canonical contract; translate for UI), end-exclusive ranges. Paths and spans identify exact SHA via owning snapshot. If a parser cannot supply reliable location, mark it unavailable rather than guessing. Avoid absolute workstation paths and remote credentials.
 
@@ -507,7 +516,7 @@ This command is illustrative until publication; RippleDiff is a proposed name; a
 | v0.4 | Portable interactive HTML + inspector | Offline browser E2E, no stale results |
 | v0.5 | Packaging, JSON/Markdown/CI examples, OSS release hygiene | Install smoke, security and license review |
 | v0.9 | Real-world pilot and regression corpus | Reviewed misses, performance, usability; no confidential data in public repo |
-| v1.0 | Stable public release | A01–A13 satisfied, user approval for publishing |
+| v1.0 | Stable public release | A01–A13 satisfied, the run on 10,000 new pull requests by field ([TODO.md](../TODO.md)), user approval for publishing |
 
 All IDs are roadmap targets, not released versions. Gate failure must generate a blocker/ADR and remediation; do not implement later stages around an unvalidated dependency. Use small PRs, each with acceptance criteria and independent evidence. Maintain design decisions in `docs/adr/`. No dates or guarantees until measured. Research code can be disposable; production code must follow chosen ADRs.
 
@@ -515,14 +524,14 @@ All IDs are roadmap targets, not released versions. Gate failure must generate a
 
 | Decision/risk | Current status | Resolution |
 |---|---|---|
-| pycg/pycfg resolution accuracy and API compatibility | Unverified | R0 common fixture benchmark, inspect exact versions |
-| General interprocedural def-use and slicing reuse | Unverified | Compare existing engines; choose minimal gap implementation |
-| Simulator choice: Monty trace fidelity and browser file:// packaging vs bounded subset evaluator | Unverified | R1 head-to-head spike, deny capabilities, compare both to oracle; ADR 0002 |
+| pycg/pycfg resolution accuracy and API compatibility | Resolved: PyCG ([ADR 0001](adr/0001-engine-selection.md)) | Calls it loses are looked for by the object they are made on ([ADR 0005](adr/0005-object-references.md)) |
+| General interprocedural def-use and slicing reuse | Resolved: own value flow | Fuzzed against CPython (`scripts/fuzz/flows.py`) |
+| Simulator choice: Monty trace fidelity and browser file:// packaging vs bounded subset evaluator | Resolved: the subset evaluator ([ADR 0002](adr/0002-simulation-runtime.md)) | Checked against CPython case by case and by fuzzing |
 | Dynamic Python dispatch, effects and class state | Inherent limits | Explicit possible/unresolved, bounded supported subset |
 | High-degree shared method produces huge impact | Inherent | Focused graph, budgets, expansion, diagnostics |
-| Name availability | RippleDiff proposed; registry status unknown | Confirm maintainer choice, PyPI, crates.io, GitHub namespace and relevant trademarks before reserving or publishing |
+| Name availability | Resolved: `ripplediff` on PyPI since 0.5.0 ([NAMING.md](NAMING.md)) | - |
 | OSS license/copyright | Apache-2.0 approved; copyright holder Yurii Abramenko (NOTICE) | Dependency audit done (cargo-deny); NOTICE added |
-| Platform compatibility and speed | Not measured | CI matrix and benchmark on documented hardware |
+| Platform compatibility and speed | CI builds and runs on Linux, macOS and Windows; speed measured on the pilot commits ([PILOT.md](PILOT.md)) | A benchmark on documented hardware is open |
 | Confidential source in report | Material risk | Local defaults, source minimization, authorized artifacts only |
 | External stub differing across revisions | Comparability risk | Explicit assumption mapping and callsite/argument evidence |
 

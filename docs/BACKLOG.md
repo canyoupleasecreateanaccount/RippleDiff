@@ -1,8 +1,10 @@
 # Backlog
 
-Ideas and known gaps after v0.9, roughly by priority. Each item says why
-it matters; nothing here is promised. Pilots that found an item are in
-[PILOT.md](PILOT.md).
+Ideas and known gaps after v0.9, the newest sections first. Each item says
+why it matters; nothing here is promised. Numbers in a section are from the
+run it is named after, so older sections describe older builds. What is
+planned for 1.0.0 is in [TODO.md](../TODO.md); pilots that found an item
+are in [PILOT.md](PILOT.md).
 
 ## From the work on partial reports
 
@@ -138,7 +140,7 @@ complete report still leaves out (changelog, 0.9.0):
   `exec`, `globals()`, `reversed()` of a value from outside,
   `list.insert` with an index from outside.
 
-## From the work on UNKNOWN cases
+## From the first rounds on UNKNOWN cases for 0.9.0
 
 150 pilot commits with many UNKNOWN cases went from 31,954 to 17,365 of
 them (changelog, 0.9.0). No single cause is large any more: most of
@@ -213,6 +215,12 @@ Left:
   runs. More of them could be shown to run the same code, or a run with
   many of them could take a larger budget by default.
 - 27,584 of 140,840 functions fail with the same error in every case.
+- Size of the reports: `analysis.json` is over 100 MB in 157 of the 2,350
+  runs whose report was kept (26 of 2,144 in 0.8.0) and over 500 MB in 4,
+  where a browser no longer opens `report.html`. Two thirds are the edges
+  and nodes of both snapshots and their matches. Compress the data in the
+  page, leave out what the page does not show, and cap the callers kept by
+  distance.
 - Memory and time of the static phase: modelscope over 11 GB, 1Cat-vLLM
   and mlx-vlm over 13 GB with Explore, ludwig over 600 s.
 
@@ -529,16 +537,8 @@ ONNX models, Azure, a DI framework), in order of value.
 From a second outside review (64 Explore runs on the pull requests of
 one service), whose main risks were outside the Python code:
 
-- Run from a patch file (`--patch change.diff` against a checkout of the
-  base commit), for bots and reviews that have a diff but no head
-  commit.
-- Secrets in the change: flag added lines that look like keys, tokens or
-  passwords (known prefixes, private-key blocks, long random strings) in
-  any file, not only in Python.
-- YAML and Helm: compare Kubernetes manifests and chart values (resource
-  requests and limits, timeouts, replicas, probes, environment
-  variables) and say what changed and by how much; a lowered limit or a
-  removed timeout were the main risks there.
+- `--patch`, secrets in the added lines and the comparison of YAML and Helm
+  values are in 0.8.0.
 - Stub types from typeshed: Explore's stubs return the declared type for
   common standard-library calls now (`Path.read_text` is a `str`,
   `Path.is_file` a `bool`); typeshed would give the return types of the

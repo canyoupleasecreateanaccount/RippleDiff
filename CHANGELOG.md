@@ -4,6 +4,14 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ## 0.9.0
 
+Reports say more and leave less open: twice as many are complete, and the share of cases without an answer fell from a quarter to a fifteenth. In short:
+
+- Changed values are followed through attributes, items, module-level names, registries and callbacks to every place that reads them, so 75% of the pilot reports are complete (38.5% in 0.8.0).
+- Explore runs far more of Python and tells what outside code gives apart from what it cannot compute: 6.6% of the cases are UNKNOWN (25.5%).
+- New results: `outside_changed` (the versions call outside code differently, and how), a confidence for every changed output or error, and "not run, the code is the same".
+- Wrong results of 26 kinds are fixed (two lists below), each checked against CPython 3.13.
+- A run takes about twice as long, and large reports are larger: a longer flow brings more functions into view.
+
 Run again on all 3,821 pilot commits (PILOT.md, "Final rerun for 0.9.0"), against 0.8.0, on the 3,767 runs both finished: 75.0% of the reports are complete (38.5%), 6.6% of the explored cases UNKNOWN (25.5%; on the 40,925 functions both explored, 5.5% and 27.4%), and Explore runs 140,840 functions (67,861). Functions with output or error findings went from 773 to 3,112. It takes longer: a median run of 10.4 s (4.2 s) and 29.9 h in all (14.2 h), as the flow is followed further. Part of the difference in UNKNOWN is `outside_changed` (below), 7.7% of the cases: the versions use outside code differently, and the report says how. The new findings were checked by hand on a sample only, and 14 real changes that 0.8.0 found are no longer reached by a case (BACKLOG).
 
 For programs that read `analysis.json`: the schema is 0.9 (0.7 in 0.8.0). A case and the counts of an exploration have `outside_changed`, a changed symbol and an exploration `same_code` (both below). Changed cases have `confidence`, `confidence_reason` and `difference`, a scenario and a case may have `then_call`, and `completeness` has `flow`, which is required, so files of this version do not validate against schema 0.7.
@@ -84,6 +92,10 @@ For programs that read `analysis.json`: the schema is 0.9 (0.7 in 0.8.0). A case
 - Orders of a value from outside against a constant (`status >= 400`) say what the value is, like `==` does. A moved bound (`>= 400` to `> 400`) is a changed output, shown for the values between the bounds; it was `outside_changed` or shown only as a changed branch. Combinations of answers no number gives (`x > 400` but not `x >= 400`) are left out, and answers that follow from earlier ones are not asked for.
 - `if isinstance(x, Box): return x.size` with `x` from outside and a changed property or method of `Box` was "same"; the changed member runs now, also in `case Box(size=1)`. Class patterns read properties and class attributes; that was UNKNOWN.
 - An object or a container with other values given to outside code or to a function that stopped (`client.send(Order(total))`), where the results are equal, is `outside_changed`; it was "same".
+- `report.html` of more than 400 MB is named in the output: browsers fail on a page of about 500 MB (four of the 3,821 pilot runs), and `--symbol` gives a smaller one.
+- The package is marked Beta instead of Alpha on PyPI.
+- The parts of the standard library that Explore runs and that are derived from CPython are named in NOTICE, with their license in `LICENSES/`. They are new in this version.
+- The agent skill (`plugins/ripplediff`, 0.2.0) shows the confidence of a finding, what differs, the outside calls that changed and the functions with the same code, and no longer says that `--symbol` can be repeated.
 - A run may make containers of at most 20,000,000 items in all and is UNKNOWN beyond that; `itertools.product(xs, repeat=n)` no longer copies `xs` for every repetition. Two pilot commits needed over 12 GB of memory and take 3 GB. `deque() * n` with a huge `n` ends at once; it went on without end.
 - `log.isEnabledFor(...)`, `getEffectiveLevel()` and `hasHandlers()` of a standard logger ask a question; they were UNKNOWN.
 - Values written to attributes of classes with `__setattr__`, `__getattribute__`, `__getattr__` or `__delattr__` are followed: what the hook keeps, changes, stores elsewhere or passes on, attributes kept as items of the object, `setattr(self, name, value)` and `Base.__setattr__(self, name, value)`. Any such class made the report partial. A `__getattribute__` that only calls the one of its base is no longer listed as a function the value reaches.

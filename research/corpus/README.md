@@ -12,6 +12,7 @@ Python, so that a field with few stars is measured too.
 | [`pick.py`](pick.py) | For one repository: the merged pull requests that can go in, and what its dependency files say |
 | [`decide.py`](decide.py) | The field of a repository, by its dependency files; its GitHub topics decide only between close ones, or where the files name nothing |
 | [`part1.tsv`](part1.tsv) | The first part: 2,000 pull requests of 1,592 repositories, 115 of them known regressions |
+| [`part2.tsv`](part2.tsv) | The second part: 2,000 pull requests of 1,749 repositories, 100 of them known regressions |
 | [`choose.py`](choose.py) | One part of the corpus, spread over size of the change, size of the repository, year, annotations, `asyncio` and layout |
 
 ```bash

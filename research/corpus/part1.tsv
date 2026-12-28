@@ -568,7 +568,7 @@ quantumlib/Qualtran	29a86bb731a1f44cba57493922b23b7f96321aca	.	science	1	1732	20
 pirovc/ganon	28c94f4b2f4560ef35df260052362a42fad728e0	.	science	1	191	2022	32	up to 35 files	-	-	src	-	-	topics
 spectrochempy/spectrochempy	c34fcc799328dfb72a9b99cb3cb7031164e5024a	.	science	1	1704	2026	121	larger	-	-	src	several	regression	files
 theislab/DRVI	5794bcb98b84f4aca78b472f9b828d565801fa0a	.	science	1	33	2025	256	up to 350 files	typed	-	src	-	regression	files and topics
-temple-compute/horus-runtime	8c9e0692f96718df3a21f052e5822425b83ed2b7	.	science	1	145	2026	22	up to 35 files	typed	async	-	-	-	topics
+chenggroup/ai2-kit	fb3ba1722a0746a867c148329241d7ce0375f375	.	science	1	20	2026	24	up to 350 files	typed	async	-	-	-	files
 IMAP-Science-Operations-Center/imap_processing	e0016b3a9effe5b55ef2da0f7e34c631da2f908e	.	science	1	2554	2026	132	larger	typed	-	-	-	regression	files
 jobovy/galpy	34fc47ac75d87fa91b6bc1d1cb58257f61c65d8f	.	science	1	2014	2026	212	up to 350 files	-	-	-	several	regression	files
 dylanwal/unit_parse	aee1b7c23a6415648211e278566fa49f84ccd4fc	.	science	1	14	2024	14	up to 35 files	-	-	src	several	-	files
@@ -661,7 +661,7 @@ GalacticDynamics/unxt	c1aeaece3b3bf6b3c2c9f05db93e9e654e51abca	.	science	1	2	202
 cddlab/rgi_toolkit	9d173f8e887bb68973dbdb01e5cabced271df283	.	science	1	13	2026	38	up to 350 files	typed	-	src	several	-	files
 tzok/eltetrado	28644c61e3bb66a028c8e3a15da3782b2b9dd0b0	.	science	1	148	2024	76	up to 35 files	typed	-	src	several	-	topics
 BenTenmann/setriq	f349127984d228da72444056eb217bff7da7c087	.	science	1	17	2022	452	up to 35 files	typed	-	src	several	-	topics
-temple-compute/horus-runtime	0267ca8622c0f04b70d4e3ce0cfc2bd4be37ebe7	.	science	1	184	2026	22	up to 35 files	typed	async	-	-	-	topics
+rxn4chemistry/rxn-chemutils	024deec1265737438885f406564d2d30f0b0033f	.	science	1	12	2020	22	up to 35 files	typed	-	-	-	-	topics
 yt-project/yt	8c9193965329f536cba35c85fa23e9447f90cfbe	.	science	1	4434	2023	91	larger	-	-	-	several	-	files
 PPeitsch/pkynetics	c555685938053b2e50cfc101852f6c4cf5bbf43b	.	science	1	20	2024	314	up to 350 files	typed	-	src	-	-	files
 dylanwal/unit_parse	9741250bbdb9f3a8ab50387fb5db36fd6b26582c	.	science	1	4	2022	13	up to 35 files	typed	-	src	several	-	files

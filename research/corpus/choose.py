@@ -57,6 +57,10 @@ def topics_of(path):
 
 
 def candidates(picks, topics):
+    """What `pick.py` found, without the repositories of the first base."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    with open(os.path.join(here, "../pilot-base/commits.tsv")) as lines:
+        first = {line.split("\t")[0].lower() for line in lines}
     out = []
     for path in sorted(glob.glob(os.path.join(picks, "*.json"))):
         try:
@@ -64,7 +68,7 @@ def candidates(picks, topics):
                 d = json.load(f)
         except ValueError:  # being written
             continue
-        if not d.get("prs"):
+        if not d.get("prs") or d["repo"].lower() in first:
             continue
         name, by = field(d["dependencies"], d["marks"], topics.get(d["repo"], []))
         out.append({**d, "field": name, "by": by})

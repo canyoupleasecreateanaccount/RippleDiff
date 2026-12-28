@@ -84,6 +84,12 @@ of 8,719 repositories.
 The limits are a proposal; the first part of 2,000 tells whether they are
 realistic. All are read off the held-out commits.
 
+First numbers of part 1 (2,000 pull requests, before any fix for them):
+99.8% of the runs finish, 87.6% of the reports are complete, 5.6% of the
+cases are UNKNOWN, half of the runs take 8 s and 90% 70 s; 88 of 100
+findings checked by hand are real. Per field:
+[`research/corpus`](research/corpus/README.md).
+
 - [ ] At least 99% of the runs finish within 600 s and 12 GB, and none
       ends with a crash.
 - [ ] Findings of high and medium confidence: at least 90% of 300 checked

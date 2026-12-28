@@ -13,6 +13,7 @@ Python, so that a field with few stars is measured too.
 | [`decide.py`](decide.py) | The field of a repository, by its dependency files; its GitHub topics decide only between close ones, or where the files name nothing |
 | [`choose.py`](choose.py) | One part of the corpus, spread over size of the change, size of the repository, year, annotations, `asyncio` and layout |
 | [`part1.tsv`](part1.tsv) | The first part: 2,000 pull requests of 1,592 repositories, 115 of them known regressions |
+| [`part1-findings.tsv`](part1-findings.tsv) | 100 findings of the first run of part 1, five per field, checked by hand |
 | [`part2.tsv`](part2.tsv) | The second part: 1,750 repositories, 98 known regressions |
 | [`part3.tsv`](part3.tsv) | The third part: 1,776 repositories, 129 known regressions |
 | [`part4.tsv`](part4.tsv) | The fourth part: 1,814 repositories, 101 known regressions |
@@ -64,3 +65,47 @@ fetched without files, except for those of the few pull requests looked at.
 Titles, dependency files and commit messages stay on the machine that
 collects them: only names, commit ids, fields, notes and counts are kept
 here.
+
+## Part 1, first numbers
+
+Run before anyone looked at the repositories, with the code of commit
+0ea6153 (0.9.0 and the first changes for 1.0), 600 s per run, three runs at
+once on four cores with builds next to them. A number in bold misses its
+goal in `TODO.md`.
+
+| Field | Runs | Finished, % | Complete, % | Cases | UNKNOWN, % | Changed statements run, % | With findings, % | Half within, s | 90% within, s |
+|---|---|---|---|---|---|---|---|---|---|
+| web | 180 | 100.0 | 93.3 | 184,818 | 4.3 | 32.3 | 35.0 | 3.4 | **62.3** |
+| ml | 140 | 100.0 | 84.3 | 167,263 | 4.9 | 22.8 | 25.0 | **10.1** | **86.7** |
+| llm | 120 | 99.2 | 84.0 | 146,641 | 4.4 | 28.5 | 37.8 | **16.6** | **100.9** |
+| data-eng | 120 | 99.2 | 90.8 | 97,864 | 4.5 | 18.7 | 33.6 | 2.9 | **64.6** |
+| science | 120 | 99.2 | 80.7 | 170,481 | 8.1 | 17.8 | 24.4 | **12.5** | **92.4** |
+| cloud | 120 | 100.0 | 81.7 | 141,387 | 4.0 | 32.6 | 30.0 | **10.6** | **67.2** |
+| dev-tools | 120 | 100.0 | 88.3 | 105,490 | 7.7 | 28.5 | 32.5 | 6.5 | **61.5** |
+| database | 100 | 100.0 | 87.0 | 124,137 | 6.8 | 45.0 | 27.0 | 8.5 | **73.3** |
+| network | 100 | 100.0 | 91.0 | 121,153 | 7.8 | 39.6 | 24.0 | 6.3 | 55.1 |
+| library | 100 | 100.0 | 94.0 | 73,141 | 7.7 | 29.2 | 21.0 | 2.8 | 32.8 |
+| data-analysis | 90 | 100.0 | 92.2 | 83,407 | 3.2 | 38.2 | 30.0 | 4.7 | 52.3 |
+| security | 89 | 100.0 | 84.3 | 77,359 | 5.0 | 53.1 | 37.1 | 5.6 | **69.2** |
+| iot | 80 | 100.0 | 91.2 | 92,553 | 5.7 | 35.3 | 38.8 | 6.8 | **83.8** |
+| media | 80 | 100.0 | 81.2 | 82,415 | 3.4 | 25.5 | 35.0 | **12.3** | **107.4** |
+| ui-games | 80 | 100.0 | 76.2 | 89,757 | 6.1 | 24.8 | 45.0 | **28.5** | **111.8** |
+| finance | 80 | 100.0 | 83.8 | 105,694 | 7.4 | 28.8 | 28.8 | **11.9** | **99.8** |
+| bots | 70 | 100.0 | 94.3 | 61,151 | 10.4 | 39.1 | 25.7 | 6.6 | **63.9** |
+| scraping | 70 | 100.0 | 95.7 | 69,629 | 4.8 | 50.8 | 31.4 | 8.1 | 57.3 |
+| maps | 70 | 100.0 | 91.4 | 77,330 | 3.8 | 37.7 | 32.9 | 5.6 | **74.2** |
+| documents | 70 | 100.0 | 87.1 | 79,570 | 3.8 | 35.2 | 24.3 | **11.5** | **92.0** |
+| **All** | 1,999 | 99.8 | 87.6 | 2,151,240 | 5.6 | 30.6 | 30.9 | 7.8 | **69.8** |
+
+Three of the 1,999 runs did not finish: pandera and OpenFermion-FQE took
+more than 600 s, and on kortny the run ended with exit code 2. All three
+causes are fixed. Two more (vmlx, TRACE-Forensic-Toolkit) were stopped for
+lack of memory next to other runs and finished alone. "Changed statements
+run" counts every changed statement of a function, those of functions that
+Explore does not run too.
+
+Of 100 changed cases of high or medium confidence, five per field, 88 are
+real changes of the commit. Nine are errors of the simulation and three
+rest on made-up values that no caller gives; ten of the twelve causes are
+fixed since. `label`, `certainty` and `note` of `part1-findings.tsv` mean
+what they mean in [`findings-check`](../findings-check/README.md).

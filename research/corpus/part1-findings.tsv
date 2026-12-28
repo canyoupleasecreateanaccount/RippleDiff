@@ -1,0 +1,101 @@
+id	field	repository	commit	source_root	entry	confidence	label	certainty	note
+1	bots	cyteon/potatobot	f6f9431d0c3b4c53661d20746ea5659631f9a3be	.	cogs.staff.Staff.prefix	medium	REAL	3	
+2	bots	SunnyCord/bot	cd9236d98f9845ef3622f9b68af5aa28169b9b1b	.	service.guild_settings.GuildSettingsService.get_prefix	medium	WRONG	3	`Settings(**row)` became `Settings.model_validate(row)`; the fields of a model made of a dict from outside were taken for the defaults of the class. Fixed.
+3	bots	VioletCranberry/discord-rss-bot	7d07cd6787e2146904980b126b8315e329f388ef	.	discord_rss_bot.bot.DiscordBot.__init__	medium	REAL	3	
+4	bots	flynnoct/chatgpt-telegram-bot	e7a735dff06532e0a3ac8b2eb81c9c0ca4e43e7c	.	access_manager.AccessManager.__update_dict	medium	REAL	3	
+5	bots	annndruha/issue-github-telegram-bot	6ef06cd9178be063f7af57c51cd7994f34591866	.	src.github_api.Github.__init__	high	REAL	3	
+6	cloud	aws-samples/amazon-bedrock-ai-karaoke	364009a1a5e36acef89ca66550a94c2e2509e581	.	server_state.ServerState.red_button_callback	medium	REAL	3	
+7	cloud	Azure/azure_preview_modules	eee3f74d5d2e0795d59d365a439949d4c88f0594	.	library.azure_rm_virtualmachinescalesetinstance.AzureRMVirtualMachineScaleSetInstance.get	medium	REAL	3	
+8	cloud	CybercentreCanada/assemblyline-core	b27ea0c273ab5b4e14d4af1ccf98de2fd4b06409	.	assemblyline_core.alerter.processing.process_alert_message	medium	ARTIFACT	3	`.get(name, as_obj=False)` made a dict of an object that is none. Fixed.
+9	cloud	kjagiello/terraform-aws-codepipeline-slack-notifications	de388192c6d8740351a9505648ce03069dd6bb0b	.	notifier.format_slack_attachment	high	REAL	3	
+10	cloud	Jip-Hop/jailmaker	b221bf04ac6af60513c2f8c283ca0a52aa999231	.	jlmkr.get_jail_config_path	medium	REAL	3	
+11	data-analysis	GeoscienceAustralia/gnssanalysis	2137fa1b5ea0263a4051508718825836d3e4f4a1	.	gnssanalysis.filenames.check_filename_and_contents_consistency	high	REAL	3	
+12	data-analysis	grant-m-s/AstronomicAL	f54b0f1f210eeca500473a9b209dbe3ad7ee393e	.	astronomicAL.dashboard.selected_source.SelectedSourceDashboard.__init__	medium	REAL	3	
+13	data-analysis	ialakey/anime-dl-core	618b2be36b3806a03d496fc01902f09c7a4bcefc	.	anime_dl_core.players.cvh.CvhPlayer.parse_url	medium	REAL	3	
+14	data-analysis	y-sunflower/plotjs	f6a3eb89d7c9f8f080dcdb1e3b1294c940d8b8e4	.	plotjs.main.MagicPlot.add_javascript	medium	REAL	3	
+15	data-analysis	ghodsizadeh/tehran-stocks	e3bc0f52ffb01e32b22b61624f917d7e6fa5119a	.	tehran_stocks.mcp_server.tools._package_version	high	REAL	3	A version number.
+16	data-eng	alm0ra/mockafka-py	56657703f56d50e6ada35a7234bda4f392a6ea2d	.	mockafka.aiokafka.aiokafka_consumer.FakeAIOKafkaConsumer.subscribe	medium	REAL	3	
+17	data-eng	datacompose/datacompose	faa9ff25fd16754447d14321523800ff1ca8c39e	.	datacompose.cli.config.ConfigLoader.get_default_target	medium	REAL	3	
+18	data-eng	dagwick/dagwick	6a2dfb6e83c3b4a2ef81a4e28b410b87511babea	.	dagwick.checks._source._start_date_values	medium	WRONG	3	`ast.walk(tree)` called once and kept, before twice: the same nodes. Fixed.
+19	data-eng	firebolt-db/dbt-firebolt	d96b0a6f36d6175110f693bf39724961c14bfb69	.	dbt.adapters.firebolt.connections.FireboltCredentials._connection_keys	high	REAL	3	
+20	data-eng	WordPress/openverse-catalog	5a4c58716828078b8f83dbb604aac73ad8047a37	.	provider_api_scripts.wikimedia_commons._get_license_url	high	REAL	3	
+21	database	MathisVerstrepen/Meridian	0e88d531674a15266667fe2162c488cb33f55765	.	services.providers.github_copilot_catalog.normalize_github_copilot_model	medium	REAL	3	
+22	database	hotsdata/hots-parser	6b377cb03876c35859ac4b9ced79470cc5088de0	.	replay.Replay.is_valid_player_size	medium	REAL	3	
+23	database	bloomberg/python-comdb2	2867079261c436bc7e76e7abb96b5ba86f87d267	.	comdb2.dbapi2._sql_operation	high	REAL	3	
+24	database	dymmond/databasez	30840b984893bc6f2f1f6c3c6e08e8b4ec0b8891	.	databasez.core.Database.__aenter__	medium	REAL	3	
+25	database	Gelbpunkt/IdleRPG	33bd949b0898500d7960855c889e11e9a2de82ce	.	cogs.adventure.Adventure.adventure	medium	REAL	3	
+26	dev-tools	scientific-python/docstub	a42b08bec541f2df4b9932eb9b91202262c7a59d	.	docstub._cli.main	medium	WRONG	3	A `@contextmanager` used as a decorator was not run. Fixed.
+27	dev-tools	softwaredoug/searcharray	46c1649608fa2f320b7fb3b373649adaaf8cbb16	.	searcharray.postings.SearchArray._from_factorized	medium	REAL	3	
+28	dev-tools	MadeInPierre/finalynx	6f0d1b39d72682fc005fc0e7e28101c725f6b7c5	.	finalynx.analyzer.asset_class.AnalyzeAssetClasses.analyze	medium	REAL	3	
+29	dev-tools	jamescooke/flake8-aaa	8abe0406da3f0c6435ea7d85c45e263c72770f48	.	flake8_aaa.conf.ActBlockStyle.allowed_values	high	REAL	3	
+30	dev-tools	MossabArektout/archetype-py	7236ddf346a254a6009372a4adaf310f9a379a17	.	archetype.rules.cycles._cut_summary	high	REAL	3	
+31	documents	dapr/mechanical-markdown	15897726ef4945da32e362d260e56eb8c39ec0d8	.	mechanical_markdown.parsers.RecipeParser.link	medium	REAL	3	
+32	documents	bndct-devops/tome	d464ced5e37d0b414ada0b8448d3c3ef1266e3eb	.	backend.api.oidc.oidc_config	high	REAL	3	
+33	documents	takashiishida/bibfixer	0890728811ad15c300daffc01ae6d8bb65ae5b98	.	bibfixer.agent.BibFixAgent.__init__	medium	REAL	3	
+34	documents	OneOffTech/parxy	a9d6a4476210c8e386cf2fdbdb6845b997a02e95	.	parxy_cli.commands.drivers.drivers	high	REAL	3	
+35	documents	opensanctions/opensanctions	58f72ef31db55714f503781f4860e312a2c9d55d	.	opensanctions.crawlers.eu_meps.crawl_node	medium	REAL	3	
+36	finance	pantunes/xtcryptosignals	324bf7feef1fc7edf38aa54bf0f5c06d855fe6d5	.	xtcryptosignals.server.api.tokens.views.SymbolsGet.get	medium	REAL	3	
+37	finance	s-brez/trading-server	59ea9de5449ec90ae8b93cea0ac702956e5f3213	.	model.EMACrossTestingOnly.run	medium	REAL	3	
+38	finance	jackmoody11/stockscore	629d1685418d72b6ad9e7a3c0399d53774ab7aed	.	stockscore.data.Stocks.__str__	high	REAL	3	
+39	finance	idanya/algo-trader	745e5734c65fb3b9e530fc32d4427a7316744c27	.	entities.serializable.Serializable.serialize	high	REAL	3	
+40	finance	StrateQueue/StrateQueue	f8858e34a789d1c8f3f88dbf2ebe6661ada12b5a	.	StrateQueue.core.granularity.GranularityParser.validate_for_data_source	high	REAL	3	
+41	iot	alexistb2904/DashHub	39b96d60eaad4d1424954257974dda64a144d60d	.	dashhub.linux.windowing._window	medium	REAL	3	Through `focus.name_of`.
+42	iot	nrobinson2000/neopo	f1220896e7467549662b13e10c3d038e2e38e034	.	neopo.cli.main	medium	REAL	3	
+43	iot	dekajoule/openSciLab	ce03c00bf2fdc1e14148cb6986eac3262232b503	.	pipilogicanalyzer.ui.widgets.sample_viewer.SampleViewer.__init__	medium	REAL	3	
+44	iot	asmirnou/watsor	adb53c667aaad8b9aa02b54bf7ab521aec4a982d	.	watsor.detection.devices.cuda_gpus	high	WRONG	3	An import answered not to work, and a module of it used all the same. Fixed.
+45	iot	OpenDisplay/Home_Assistant_Integration	c5a7bc774d9e013a67d6e4d84efd8285f6203851	.	custom_components.open_epaper_link.sensor.HWTypeSensor.device_info	medium	REAL	3	
+46	library	SouthpawIN/bot-wiki	619bf2a589e4962b6ab62e63ab7c459a28a51c61	.	bots.ai-daw.plugin.plugin_tools.daw_project_create	medium	REAL	3	
+47	library	NiklasRosenstein/python-typeapi	518565d583f3708cd661bf362b66607637efaffe	.	typeapi.typehint.ForwardRefTypeHint.__init__	medium	REAL	2	
+48	library	meet-code/algorithm-weekly	782f6fa749dd91204ecf7c82708284070c2fb622	.	md_auto_link.get_link	medium	REAL	3	
+49	library	liberapay/git-lfs-fetch.py	e810b704e210ef781bdd5261edbe52c2c739101f	.	git_lfs.fetch_urls	medium	REAL	3	
+50	library	wemake-services/flake8-eradicate	cbe4ec61817dac01c7d4df1936dd127a3f5dbe13	.	flake8_eradicate.Checker.__init__	medium	REAL	3	
+51	llm	study8677/repobrain	cd5a1d10f3075496f855131e7447971a3b8be9f8	.	src.agent.GeminiAgent._get_tool_descriptions	medium	REAL	3	
+52	llm	GoogleCloudPlatform/cymbal-air-toolbox-demo	280894ac3df5e14ae924f1b063216ea0a08135fa	.	orchestrator.langchain_tools.tools.initialize_tools	medium	REAL	3	
+53	llm	cdeust/Cortex	20da8fee9cfdaefdd0201292e89cfeac8a599fa8	.	mcp_server.tool_registry_memory._register_consolidate.tool_consolidate	medium	REAL	3	
+54	llm	jonigl/ollama-mcp-bridge	e53ddcf5237ab87e55328b48ce068fa3fcd79772	.	ollama_mcp_bridge.utils.iter_ndjson_chunks	medium	REAL	1	
+55	llm	ypollak2/llm-router	f5b1a7647d6562af7737e69581858ec878c5a026	.	llm_router.env_registry.category_of	high	REAL	3	
+56	maps	mapchete/mapchete	23f2ebd1c3c11dd9cd55da3c39f15854a765c707	.	mapchete.cli.utils._validate_bounds	medium	REAL	3	
+57	maps	Servir-Mekong/hydra-floods	1cba649c0f3302fad61531dfca815f0e866805e2	.	hydrafloods.processing.Modis.__init__	medium	WRONG	3	A constructor without `self` fails before its body runs. Fixed.
+58	maps	IPT-MMDA/dt4lc	09321e8d36a3658ff6f030183d35d2ddeea362f4	.	server.settings.settings_document	high	REAL	3	A version number.
+59	maps	Aaa2122/QGIS-MCP	914c47ca3d65f01fa230af0ef14161288d85854f	.	qgis_mcp.tool_registry.ToolRegistry.activate	high	REAL	3	
+60	maps	GIScience/ohsome-quality-api	3204b41f8a09f0bd1be5970e1826b73305b1ba77	.	ohsome_quality_api.indicators.base.BaseIndicator.as_dict	medium	REAL	3	
+61	media	ijuinryukichi/lyric-align	ebfb393d9e32b1cd3305901c7484aa0441e6b2f6	.	lyric_align.charmap.syllable_timings	medium	ARTIFACT	3	Answers about values from outside that cannot all hold.
+62	media	kajisho5/transcription-skill	099979774716ce53e5ace45b9102c1ed2829c203	.	transcription_skill.skill.skill_contract	medium	REAL	3	
+63	media	LaurenceRawlings/savify	413ce611a8db8e74dd8bccb0f34e7ac08225d102	.	savify.track.Track.__init__	medium	WRONG	2	A key asked for with `in` in one version and read in a `try:` in the other. Fixed for inputs of any kind.
+64	media	mateusz-kow/auto-subs	6da46ceeb395774b972870a290a303a8f0c6501a	.	auto_subs.core.generator.to_srt	high	WRONG	3	What building the input sets was counted as what the function did. Fixed.
+65	media	Jude-A/lucidadl	bd025373121a548e65318e2caaca68d59e3e74ff	.	lucidadl.session.ensure_cleared	medium	REAL	3	
+66	ml	artemMprokhorov/hippograph-pro	1ddfcbc8c0980f6c0511bfd7f297cffabdc929ae	.	entity_extractor.normalize_entity	high	REAL	3	
+67	ml	00200200/repro-lens	c91008a30fbec83f3b666bd618008f2fa314af4c	.	repro_lens.sarif.help_uri	high	REAL	3	
+68	ml	zenml-io/zenml	e93c687f3fb61823446b0e044ca43df35e9f49c3	.	zenml.zen_stores.schemas.device_schemas.OAuthDeviceSchema.update	medium	REAL	3	
+69	ml	VAST-AI-Research/EdenLive	285f40a6cacfb1d9b557f005034fe8ed4ea7fc6f	.	eden.apps.game2v.game_renderer.standalone_page	high	REAL	3	
+70	ml	sjtu-marl/malib	2713f3fa9bad2113af6cb517cf80b07aef2cf2bb	.	malib.rl.common.trainer.Trainer.__init__	medium	REAL	3	
+71	network	mariozaizar/email.sublime-syntax	e23964050083303b3449243b68deb611c42b8a3d	.	email_plugin.extract_attachment_filename	medium	REAL	3	
+72	network	adecubed/gigamail	e683a5039472954885fb46563d3e6bfc0a761508	.	gigamail.core.auth._persist_seed	medium	REAL	2	Through `accounts.update_microsoft_token`.
+73	network	ekonda/kutana	6254bc2e9359732ab68e3bef9ae62650220f5348	.	kutana.environment.Environment.spawn	high	REAL	3	
+74	network	miaucl/bring-api	9a323a058d4f0bedd7b4a43654318c7798d579f7	.	bring_api.bring.Bring.__init__	medium	REAL	3	
+75	network	smkent/waffles	0bc7a7186dd5dcf54fdd1afdea193067032349ec	.	wafflesbot.waffles.Waffles.__init__	medium	REAL	3	
+76	science	scikit-hep/pyhepmc	997dfc676d70e67c00e25fcc8e33ab8f043fc1b3	.	src.pyhepmc._deprecated.deprecated.__init__	high	REAL	3	
+77	science	dylanwal/unit_parse	aee1b7c23a6415648211e278566fa49f84ccd4fc	.	unit_parse.config.Config.__init__	high	REAL	3	
+78	science	serengil/LightPHE	ba5370457578d466a077a5d48cae271110d56436	.	lightphe.LightPHE.__decrypt_tensors	medium	REAL	3	
+79	science	ROBACON/mobspy	cee220c00a443de0742c5968d22c570f44489035	.	mobspy.modules.meta_class.Species._compile_defined_reaction	medium	REAL	3	
+80	science	numericalalgorithmsgroup/dfols	4b567f8e14986ab17b1b88524c0d22e7fdf2903d	.	dfols.params.ParameterList.param_type	medium	REAL	3	
+81	scraping	suyashb95/WiktionaryParser	c60a7cb7e50ca929e02c8e6e258c23f4d4114c21	.	wiktionaryparser.WiktionaryParser.get_word_data	medium	REAL	3	
+82	scraping	roniemartinez/dude	92acc462947c2304925431005a743874c06e66bd	.	dude.base.ScraperBase.select	medium	REAL	3	
+83	scraping	capjamesg/indieweb-search	e63f7733f0986855ea9c3ff77a9936ed2588e36f	.	direct_answers.events.parse_event	medium	REAL	3	
+84	scraping	ikp4success/shopasource	0a74beb4914b2b4bd805c6069b9d1fb603207441	.	shops.express.Express.start_requests	medium	REAL	3	
+85	scraping	sdaqo/anipy-cli	d33d226223fe50c46c909b08061f515701cf070a	.	anipy_cli.mal.MAL.auto_map_gogo_mal	medium	REAL	3	
+86	security	maci0/rebrew	76b255c9f929c47ea42159bf131587a4482b786b	.	rebrew.dashboard._offset_param	medium	REAL	3	
+87	security	grinventions/mimblewimble-py	1100db9c6b667ffbe67aed17aa5c86567d97ee40	.	mimblewimble.crypto.commitment.Commitment.__eq__	medium	WRONG	3	A new class with a method of the same name changed what a value from outside is taken for. Fixed.
+88	security	r4sas/PBinCLI	08dbceebc63ecb48f248ff1587ca3b80c6b249f7	.	pbincli.api._config_requests	medium	REAL	3	
+89	security	unipacker/unipacker	c14c8186524e196e2b2a25d152f854621e69ddc8	.	unipacker.shell.Shell.address_updated	medium	REAL	3	
+90	security	sigstore/sigstore-a2a	411c0c1a4d1f6ef6c7351e4bccf9a2fb8f311087	.	sigstore_a2a.models.signature.SignedAgentCard.url	medium	REAL	3	
+91	ui-games	tonquer/picacg-qt	86865b6c2ccab3942762936ec4b71a3ca29dfc84	.	view.main.main_view.MainView.__initWidget	medium	WRONG	3	A counter that building the input moves. Fixed.
+92	ui-games	salem-ok/PySprint	31766c1237f3fa1c84797dd0a6605d9b6be619c1	.	pysprint_tracks.Track.__init__	high	REAL	3	
+93	ui-games	pychess/pychess-variants	1051876b5b001b1b4fe0a77dbf2c1d0ee011e5ef	.	wsr.handle_move	medium	REAL	3	
+94	ui-games	Amegma/Galaxy-Attack	fafb88874a9a31c531c192c6da92b8b449f5813d	.	models.scores.Scores.get_top_5	medium	REAL	3	
+95	ui-games	voaneves/snake-on-pygame	4132bc30fca0bf0f99cdce774625b00403a54618	.	snake.Game.play	medium	REAL	3	
+96	web	Primex-tech-labs/codepilot	47ec70985c4ff146e73f6bfee93a23069ad864e9	.	app.services.stellar_inspection.network_status	medium	REAL	3	
+97	web	xelixdev/django-eagle	a257919ec9b3503db82e51262564772128aa148f	.	eagle.unused.tracker.is_active	high	ARTIFACT	2	`ContextVar.get(None)` may give anything here, and gives a tracker or `None` in the program.
+98	web	taresh18/orpheus-streaming	130279121845d4d123e54a9e73a3eb70d3837a02	.	decoder.turn_token_into_id	high	REAL	3	
+99	web	GISA-OSS/lufa	5da37d8b816ed2f5cb4bd7a84ae85d960c0dddf9	.	lufa.create_app.inject_constants	high	REAL	3	
+100	web	CCExtractor/Rekognition	c0f7d80f00d438d7f7b3fd019f5030af781b2a12	.	corelib.main_api.faceexp	medium	REAL	3	

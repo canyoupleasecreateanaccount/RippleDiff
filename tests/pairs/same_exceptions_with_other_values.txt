@@ -165,7 +165,7 @@ def wrong_kind(rows, n: int):
     return total
 === expect
 m.Box.__init__: same same_error branch_changed
-m.Box.take: same same_error output_changed branch_changed
+m.Box.take: same output_changed branch_changed
 m.leave: same error_changed
 m.own: same error_changed
 m.own_default: same same_error

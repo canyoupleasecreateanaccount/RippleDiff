@@ -3,7 +3,8 @@
 //! `except Exception as e: return str(e)` shows such a text, so it must be
 //! the one of CPython. The operations of the evaluator give a text with
 //! every error they raise, for the report; only the ones listed here were
-//! compared with CPython 3.13 (`tests/batteries/errors.py`), and only those
+//! compared with CPython 3.13 (`tests/batteries/error_texts.py`,
+//! `argument_kinds.py`), and only those
 //! are known to the analyzed code. The text of any other is unknown.
 
 use super::{Abort, Interp};
@@ -203,6 +204,22 @@ const TEXTS: &[(&str, &[&str])] = &[
             "cannot unpack non-iterable * object",
             "expected iterable of integers; got: 'str'",
             "can't concat * to bytearray",
+            "replace() argument * must be str, not *",
+            "replace() takes at least 2 positional arguments (* given)",
+            "must be str or None, not *",
+            "strip arg must be None or str",
+            "lstrip arg must be None or str",
+            "rstrip arg must be None or str",
+            "The fill character must be a unicode character, not *",
+            "The fill character must be exactly one character long",
+            "removeprefix() argument must be str, not *",
+            "removesuffix() argument must be str, not *",
+            "encode() argument 'encoding' must be str, not *",
+            "strftime() argument 1 must be str, not *",
+            "strptime() argument * must be str, not *",
+            "isoformat() argument 1 must be a unicode character, not *",
+            "fromisoformat: argument must be str",
+            "unsupported type for timedelta * component: *",
         ],
     ),
     (

@@ -1,0 +1,73 @@
+A name nothing defines, in methods of classes inside classes and in generators.
+=== base m.py
+import time
+from scrapy import Spider
+from twisted.web._newclient import ResponseNeverReceived
+
+
+class Wrapper():
+    class Sp(Spider):
+        name = "x"
+
+        def caught(self, failure):
+            if failure.check(ResponseNeverReceived):
+                request = failure.request
+                url = request.meta["current_url"]
+                time.sleep(10)
+                if response:
+                    k = response.meta["root"]
+                else:
+                    k = None
+                yield url, k
+            else:
+                yield failure.type
+
+
+def plain(k: int):
+    if response:
+        return k
+    return k + 1
+
+
+def gen(k: int):
+    if response:
+        yield k
+    yield k + 1
+=== head m.py
+import time
+from scrapy import Spider
+from twisted.web._newclient import ResponseNeverReceived
+
+
+class Wrapper():
+    class Sp(Spider):
+        name = "x"
+
+        def caught(self, failure):
+            if failure.check(ResponseNeverReceived):
+                request = failure.request
+                url = request.meta["current_url"]
+                time.sleep(10)
+                if response:
+                    k = response.meta["root"]
+                else:
+                    k = None
+                yield url, k, 1
+            else:
+                yield failure.type
+
+
+def plain(k: int):
+    if response:
+        return k
+    return k + 2
+
+
+def gen(k: int):
+    if response:
+        yield k
+    yield k + 2
+=== expect
+m.Wrapper.Sp.caught: same
+m.gen: same
+m.plain: same_error

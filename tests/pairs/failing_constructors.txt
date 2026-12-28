@@ -199,7 +199,7 @@ m.Report.bump: output_changed
 m.Report.sized: output_changed
 m.Loaded.get: output_changed
 m.Fine.get: output_changed
-m.Needs.get: same_error output_changed
+m.Needs.get: output_changed
 m.Grown.get: output_changed
 m.Moved.get: same_error
 m.Raises.get: same_error

@@ -1,0 +1,216 @@
+Attributes a method sets together, or only ever sets to `None`, bytes in an
+encoding, objects of asyncio.
+=== base m.py
+import logging
+import asyncio
+
+logger = logging.getLogger(__name__)
+
+
+class PluginBase:
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        cls.plugins.append(cls())
+
+
+class Service(PluginBase):
+    @classmethod
+    def create(cls, request, settings):
+        self = Service()
+        self.init(request, settings)
+        return self
+
+    def init(self, request, settings):
+        self.request = request
+        self.app_code = request.headers.get("app_code", "admin")
+
+    async def make(self):
+        logger.info(f"load-- {self.app_code}")
+        self.found = await self.request.get_app(app_code=self.app_code)
+
+    async def handle(self, name: str, data: dict = {}):
+        await self.make()
+        return name + self.app_code
+
+
+class Timer:
+    def __init__(self, loop, timeout: int):
+        self.loop = loop
+        self.timeout = timeout
+        self.timer = asyncio.Handle(lambda: None, None, self.loop)
+
+    def close(self):
+        self.timer.cancel()
+        return self.timeout + 1
+
+
+class Buf:
+    def __init__(self, host: str):
+        self.host = host
+        self._buffer = bytearray()
+
+    def dump(self, enc: str):
+        self._buffer.extend(self.host.encode(enc))
+        self._buffer.extend(b"\r\n")
+        return bytes(self._buffer) + b"1"
+
+
+def shown(x):
+    print(x.run(), end="")
+    return 1
+=== base n.py
+import re
+
+
+class PluginBase:
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls not in cls.plugins:
+            cls.plugins.append(cls())
+
+
+class Action(PluginBase):
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        cls.plugins.append(cls())
+
+
+class Main(Action):
+    def init(self, request):
+        self.action = None
+        self.name = request.name
+
+    def run(self, k: int):
+        if self.action:
+            return self.action.go(k)
+        return k + 1
+
+
+class Other(PluginBase):
+    def init(self, request):
+        self.action = None
+
+    def run(self, k: int):
+        if self.action:
+            return k
+        return k + 1
+
+
+class Third(PluginBase):
+    def run(self, k: int):
+        return k + 1
+=== head m.py
+import logging
+import asyncio
+
+logger = logging.getLogger(__name__)
+
+
+class PluginBase:
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        cls.plugins.append(cls())
+
+
+class Service(PluginBase):
+    @classmethod
+    def create(cls, request, settings):
+        self = Service()
+        self.init(request, settings)
+        return self
+
+    def init(self, request, settings):
+        self.request = request
+        self.app_code = request.headers.get("app_code", "admin")
+
+    async def make(self):
+        logger.info(f"load-- {self.app_code}")
+        self.found = await self.request.get_app(app_code=self.app_code)
+
+    async def handle(self, name: str, data: dict = {}):
+        await self.make()
+        return name + "." + self.app_code
+
+
+class Timer:
+    def __init__(self, loop, timeout: int):
+        self.loop = loop
+        self.timeout = timeout
+        self.timer = asyncio.Handle(lambda: None, None, self.loop)
+
+    def close(self):
+        self.timer.cancel()
+        return self.timeout + 2
+
+
+class Buf:
+    def __init__(self, host: str):
+        self.host = host
+        self._buffer = bytearray()
+
+    def dump(self, enc: str):
+        self._buffer.extend(self.host.encode(enc))
+        self._buffer.extend(b"\r\n")
+        return bytes(self._buffer) + b"2"
+
+
+def shown(x):
+    print(x.run(), end="")
+    return 2
+=== head n.py
+import re
+
+
+class PluginBase:
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls not in cls.plugins:
+            cls.plugins.append(cls())
+
+
+class Action(PluginBase):
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        cls.plugins.append(cls())
+
+
+class Main(Action):
+    def init(self, request):
+        self.action = None
+        self.name = request.name
+
+    def run(self, k: int):
+        if self.action:
+            return self.action.go(k)
+        return k + 2
+
+
+class Other(PluginBase):
+    def init(self, request):
+        self.action = None
+
+    def run(self, k: int):
+        if self.action:
+            return k
+        return k + 2
+
+
+class Third(PluginBase):
+    def run(self, k: int):
+        return k + 2
+=== expect
+m.Buf.dump: same_error output_changed
+m.Service.handle: output_changed
+m.Timer.close: output_changed
+m.shown: output_changed
+n.Main.run: output_changed
+n.Other.run: output_changed
+n.Third.run: output_changed

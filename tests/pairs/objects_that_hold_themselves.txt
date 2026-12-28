@@ -1,0 +1,138 @@
+Objects that hold themselves in a set.
+=== base m.py
+class Species:
+    def __init__(self, name: str):
+        self.name = name
+        self._references = {self}
+        self._reactions = set()
+
+    def get_references(self):
+        return self._references
+
+    def add(self, other):
+        self._references.add(other)
+
+    def total(self, k: int):
+        return len(self._references) + k
+
+
+Zero = Species("Zero")
+
+
+def operands(names, k: int):
+    out = {}
+    for n in names:
+        out[n] = Zero
+    return out if k else k + 1
+
+
+def listed(k: int):
+    return [Zero, k]
+
+
+def picked(k: int):
+    s = Species("a")
+    s.add(Zero)
+    return s
+=== base n.py
+class Species:
+    def __init__(self, name: str):
+        self.name = name
+        self._references = {self}
+
+
+Zero = Species("Zero")
+
+
+def listed(k: int):
+    return [Zero, k]
+
+
+def paired(k: int):
+    return (Zero, k)
+
+
+def shown(k: int):
+    return str([Zero]) + str(k)
+
+
+def compared(k: int):
+    return [Zero] == [Zero] and k
+
+
+def member(k: int):
+    return Zero in [Zero] and k
+=== head m.py
+class Species:
+    def __init__(self, name: str):
+        self.name = name
+        self._references = {self}
+        self._reactions = set()
+
+    def get_references(self):
+        return self._references
+
+    def add(self, other):
+        self._references.add(other)
+
+    def total(self, k: int):
+        return len(self._references) + k + 1
+
+
+Zero = Species("Zero")
+
+
+def operands(names, k: int):
+    out = {}
+    for n in names:
+        out[n] = Zero
+    return out if k else k + 2
+
+
+def listed(k: int):
+    return [Zero, k + 1]
+
+
+def picked(k: int):
+    s = Species("a")
+    s.add(Zero)
+    s.name = str(k)
+    return s
+=== head n.py
+class Species:
+    def __init__(self, name: str):
+        self.name = name
+        self._references = {self}
+
+
+Zero = Species("Zero")
+
+
+def listed(k: int):
+    return [Zero, k + 1]
+
+
+def paired(k: int):
+    return (Zero, k + 1)
+
+
+def shown(k: int):
+    return str([Zero]) + str(k + 1)
+
+
+def compared(k: int):
+    return [Zero] == [Zero] and k + 1
+
+
+def member(k: int):
+    return Zero in [Zero] and k + 1
+=== expect
+m.Species.total: output_changed
+m.listed: output_changed
+m.operands: same output_changed
+m.picked: output_changed
+n.compared: output_changed
+n.listed: output_changed
+n.member: output_changed
+n.paired: output_changed
+n.shown: output_changed

@@ -1133,6 +1133,9 @@ pub struct Interp<'s> {
     /// The classes whose import-time changes were made (see `classes`), with
     /// why they are not all known.
     classes_ready: HashMap<String, Option<String>>,
+    /// The classes whose class statement is run now, with those of their
+    /// attributes it read that the import of another module changes later.
+    being_made: Vec<(String, BTreeSet<String>)>,
     /// Class attributes whose value after the import is settled.
     settled: HashSet<String>,
     /// The classes whose bodies ran for the names statements bind there.
@@ -4108,6 +4111,7 @@ impl<'s> Interp<'s> {
             class_values: HashMap::default(),
             abc_calls: Vec::new(),
             classes_ready: HashMap::default(),
+            being_made: Vec::new(),
             settled: Default::default(),
             class_bodies: Default::default(),
             class_parts: HashMap::default(),
@@ -17022,10 +17026,19 @@ impl<'s> Interp<'s> {
         else {
             return false;
         };
+        // A method does not see the names of the class it is in, nor of the
+        // classes around that one.
+        let class = |end: usize| {
+            let index = self.snap.enums();
+            let owner = &f.symbol[..f.module_name.len() + 1 + end];
+            index.record_def(owner).is_some() || index.classes.contains_key(owner)
+        };
         let top_level = match rest.matches('.').count() {
             0 => true,
             1 => self.snap.is_method(&f.symbol),
-            _ => false,
+            _ => {
+                self.snap.is_method(&f.symbol) && rest.match_indices('.').all(|(end, _)| class(end))
+            }
         };
         top_level && self.snap.function(&f.symbol).is_some()
     }
@@ -27018,6 +27031,9 @@ impl<'s> Interp<'s> {
                     .flatten()
                     .any(is_mutable_arg)
             {
+                if &**c == "datetime.datetime" && method == "strptime" {
+                    strptime_takes(&args, &kwargs)?;
+                }
                 return Ok(self.external_call(&format!("{c}.{method}"), &args, &kwargs));
             }
             // A class method a class of the analyzed code inherits from a
@@ -27570,6 +27586,12 @@ impl<'s> Interp<'s> {
                                 Some(v) => self.call_value(&v, args, kwargs, depth),
                                 None => Ok(None),
                             };
+                        }
+                        // `datetime.datetime.strptime()` through the module.
+                        if method == "strptime"
+                            && value::placeholder_label(&o.class) == "datetime.datetime"
+                        {
+                            strptime_takes(&args, &kwargs)?;
                         }
                         Ok(self.external_on(o, &format!(".{method}"), &args, &kwargs))
                     }
@@ -28284,6 +28306,24 @@ impl<'s> Interp<'s> {
             ));
         }
         None
+    }
+}
+
+/// `datetime.strptime(0, "%Y")`: the error on an argument that is no text.
+fn strptime_takes(args: &[Val], kwargs: &[(String, Val)]) -> R<()> {
+    let text = |v: &Value| matches!(v, Value::Str(_) | Value::Object(_) | Value::Enum(_));
+    let ([Some(value), Some(format)], []) = (args, kwargs) else {
+        return Ok(());
+    };
+    match (1..).zip([value, format]).find(|(_, v)| !text(v)) {
+        Some((i, v)) => Err(Abort::Raise {
+            exc: "TypeError".into(),
+            msg: format!(
+                "strptime() argument {i} must be str, not {}",
+                value::argument_type(v)
+            ),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -29704,6 +29744,11 @@ pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
                     }
                 }
             }
+            [v] if kwargs.is_empty()
+                && !matches!(v, Value::Str(_) | Value::Object(_) | Value::Enum(_)) =>
+            {
+                value::raise("TypeError", "fromisoformat: argument must be str")
+            }
             _ => value::unknown(
                 "fromisoformat with these arguments is outside the simulation subset",
             ),
@@ -30521,6 +30566,9 @@ fn keeps_arguments(callee: &str) -> bool {
         "pathlib.PurePath",
         "pathlib.PurePosixPath",
         "threading.Event",
+        "threading.Timer",
+        "asyncio.Handle",
+        "asyncio.TimerHandle",
         "json.dumps",
         "json.dump",
         "json.load",
@@ -31057,10 +31105,28 @@ fn special_method(obj: &Value, method: &str, args: &[Value], kwargs: &[(String, 
                         None => value::raise("ValueError", "Unknown timespec value"),
                     }
                 }
+                _ if let Some(sep) = given[0]
+                    && !matches!(sep, Value::Str(_) | Value::Object(_) | Value::Enum(_)) =>
+                {
+                    let kind = value::argument_type(sep);
+                    value::raise(
+                        "TypeError",
+                        &format!("isoformat() argument 1 must be a unicode character, not {kind}"),
+                    )
+                }
                 _ => value::unknown(
                     "datetime.isoformat() with these arguments is outside the simulation subset",
                 ),
             }
+        }
+        (Value::Date(_) | Value::DateTime(_), "strftime", [fmt])
+            if no_kwargs && !matches!(fmt, Value::Str(_) | Value::Object(_) | Value::Enum(_)) =>
+        {
+            let kind = value::argument_type(fmt);
+            value::raise(
+                "TypeError",
+                &format!("strftime() argument 1 must be str, not {kind}"),
+            )
         }
         (Value::Date(_) | Value::DateTime(_), "strftime", [Value::Str(fmt)]) if no_kwargs => {
             let dt = match obj {

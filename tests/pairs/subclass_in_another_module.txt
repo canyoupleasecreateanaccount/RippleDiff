@@ -1,0 +1,81 @@
+A list of a class that a subclass in another module adds to.
+=== base p/base.py
+class PluginBase:
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls not in cls.plugins:
+            cls.plugins.append(cls())
+=== base p/action.py
+from .base import PluginBase
+
+
+class Action(PluginBase):
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        cls.plugins.append(cls())
+
+
+class Main(Action):
+    def init(self, request):
+        self.name = request.name
+
+    def count(self, k: int):
+        return len(self.plugins) + k
+
+    def run(self, k: int):
+        return self.name + str(k)
+=== base p/task.py
+from .action import Main
+
+
+class Task(Main):
+    classmethod
+    def create(cls):
+        self = Task()
+        return self
+=== base p/__init__.py
+=== head p/base.py
+class PluginBase:
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if cls not in cls.plugins:
+            cls.plugins.append(cls())
+=== head p/action.py
+from .base import PluginBase
+
+
+class Action(PluginBase):
+    plugins = []
+
+    def __init_subclass__(cls, **kwargs):
+        cls.plugins.append(cls())
+
+
+class Main(Action):
+    def init(self, request):
+        self.name = request.name
+
+    def count(self, k: int):
+        return len(self.plugins) + k + 1
+
+    def run(self, k: int):
+        return self.name + "." + str(k)
+=== head p/task.py
+from .action import Main
+
+
+class Task(Main):
+     + 1classmethod
+    def create(cls):
+        self = Task()
+        return self
+=== head p/__init__.py
+=== expect
+p.action.Action.__init_subclass__: outside_changed
+p.action.Main.count: same output_changed
+p.action.Main.run: output_changed

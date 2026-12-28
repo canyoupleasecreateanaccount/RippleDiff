@@ -7,6 +7,26 @@ use crate::languages::python::value::NewVal;
 /// Most classes inside one another built for an input.
 const DEPTH: usize = 2;
 
+thread_local! {
+    /// Whether constructors get a value for a parameter that is `None` when
+    /// it is not given.
+    static GIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether an object was built by a constructor with such a parameter.
+    static LEFT_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// From now on constructors get values for the parameters that are `None`
+/// when not given, or do not.
+pub(super) fn give_optional(give: bool) {
+    GIVE.with(|g| g.set(give));
+    LEFT_OUT.with(|l| l.set(false));
+}
+
+/// Whether an object made since `give_optional` could get more arguments.
+pub(super) fn takes_more() -> bool {
+    LEFT_OUT.with(|l| l.get())
+}
+
 /// The classes, and those derived from them, whose constructor is one of
 /// `reached` (the changed functions and all that call them).
 pub(crate) fn built_differently(
@@ -68,31 +88,54 @@ pub(super) fn built_objects(
     let module = env.module_of(&symbol).unwrap_or_default().to_owned();
     let p = &d.parameters;
     RECORD_DEPTH.with(|d| d.set(d.get() + 1));
+    let values_of = |x: &ast::ParameterWithDefault| {
+        let name = x.parameter.name.id.to_string();
+        let annotation = x.parameter.annotation.as_deref();
+        let ty = telling(annotation_type(env, &module, annotation));
+        let ty = match ty {
+            Some(t) if x.default.is_some() => {
+                t.strip_prefix("optional:").map(str::to_owned).or(Some(t))
+            }
+            ty => ty,
+        };
+        let object = ty.is_none() && ctor_param_is_object(env, class, d, &name);
+        let ty = ty
+            .or_else(|| infer_from_usage(d, &name))
+            .or_else(|| ctor_param_usage(env, class, d, &name));
+        let mut values = match ty.as_deref() {
+            _ if object => vec![external_input(&name)],
+            Some(ty) => held_candidates(ty, lits, 3, envs)?,
+            None => named::candidates_named(None, &name, lits, 4, envs)?,
+        };
+        if let Some(shape) = lits.attributes.get(&name).filter(|_| !object) {
+            let ty = ty.as_deref();
+            values = nested::in_front(Some(values), shape, ty, ty, &name, lits, envs, 4)?;
+            values.truncate(4);
+        }
+        (!values.is_empty()).then_some((name, values))
+    };
     let given: Option<Vec<(String, Vec<Value>)>> = (p.posonlyargs.iter().chain(&p.args).skip(1))
         .chain(&p.kwonlyargs)
         .filter(|x| x.default.is_none())
-        .map(|x| {
-            let name = x.parameter.name.id.to_string();
-            let ty = telling(annotation_type(
-                env,
-                &module,
-                x.parameter.annotation.as_deref(),
-            ));
-            let object = ty.is_none() && ctor_param_is_object(env, class, d, &name);
-            let ty = ty
-                .or_else(|| infer_from_usage(d, &name))
-                .or_else(|| ctor_param_usage(env, class, d, &name));
-            let mut values = match ty.as_deref() {
-                _ if object => vec![external_input(&name)],
-                Some(ty) => held_candidates(ty, lits, 3, envs)?,
-                None => named::candidates_named(None, &name, lits, 4, envs)?,
-            };
-            if let Some(shape) = lits.attributes.get(&name).filter(|_| !object) {
-                let ty = ty.as_deref();
-                values = nested::in_front(Some(values), shape, ty, ty, &name, lits, envs, 4)?;
-                values.truncate(4);
-            }
-            (!values.is_empty()).then_some((name, values))
+        .map(values_of)
+        .collect();
+    // `Database(url=None)`, which some constructors turn away.
+    let optional: Vec<&ast::ParameterWithDefault> = (p.posonlyargs.iter().chain(&p.args).skip(1))
+        .chain(&p.kwonlyargs)
+        .filter(|x| matches!(x.default.as_deref(), Some(Expr::NoneLiteral(_))))
+        .filter(|x| {
+            (envs.iter()).all(|e| constructor_accepts(*e, class, x.parameter.name.id.as_str()))
+        })
+        .collect();
+    if !optional.is_empty() {
+        LEFT_OUT.with(|l| l.set(true));
+    }
+    let more: Vec<(String, Value)> = (optional.into_iter())
+        .filter(|_| GIVE.with(|g| g.get()))
+        .filter_map(values_of)
+        .filter_map(|(name, values)| {
+            let one = values.into_iter().find(|v| !matches!(v, Value::None))?;
+            Some((name, one))
         })
         .collect();
     RECORD_DEPTH.with(|d| d.set(d.get() - 1));
@@ -110,7 +153,11 @@ pub(super) fn built_objects(
         .iter()
         .map(|(n, v)| (n.clone(), v[0].clone()))
         .collect();
-    let mut out = vec![make(base.clone())];
+    let mut out: Vec<Value> = (more.into_iter())
+        .map(|one| make(base.iter().cloned().chain([one]).collect()))
+        .collect();
+    out.push(make(base.clone()));
+    out.truncate(cap.max(1));
     for (i, (_, values)) in given.iter().enumerate() {
         for v in values.iter().skip(1) {
             if out.len() >= cap {

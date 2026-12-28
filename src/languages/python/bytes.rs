@@ -89,7 +89,7 @@ impl Codec {
     }
 }
 
-fn codec(v: Option<&Value>) -> Result<Codec, Flow> {
+fn codec(method: &str, v: Option<&Value>) -> Result<Codec, Flow> {
     let name = match v {
         None => return Ok(Codec::Utf8),
         Some(Value::Str(s)) => s.to_ascii_lowercase().replace(['_', ' '], "-"),
@@ -97,8 +97,8 @@ fn codec(v: Option<&Value>) -> Result<Codec, Flow> {
             return Err(raise(
                 "TypeError",
                 &format!(
-                    "decode() argument 'encoding' must be str, not {}",
-                    other.type_name()
+                    "{method}() argument 'encoding' must be str, not {}",
+                    super::value::argument_type(other)
                 ),
             ));
         }
@@ -109,8 +109,29 @@ fn codec(v: Option<&Value>) -> Result<Codec, Flow> {
         "ascii" | "us-ascii" | "646" => Ok(Codec::Ascii),
         "latin-1" | "latin1" | "latin" | "l1" | "iso-8859-1" | "iso8859-1" | "8859" | "cp819"
         | "iso-ir-100" => Ok(Codec::Latin1),
+        _ if !may_be_codec(&name) => {
+            let given = match v {
+                Some(Value::Str(s)) => s.to_string(),
+                _ => name,
+            };
+            Err(raise("LookupError", &format!("unknown encoding: {given}")))
+        }
         _ => Err(unknown(format!("the codec '{name}' is outside the subset"))),
     }
+}
+
+/// Whether CPython has a codec of this name, as far as its beginning tells.
+fn may_be_codec(name: &str) -> bool {
+    const BEGIN: &[&str] = &[
+        "ansi", "arabic", "asc", "asmo", "base", "big", "bz", "charmap", "chinese", "cp", "cs",
+        "cyrillic", "dbcs", "ebcdic", "ecma", "elot", "euc", "gb", "greek", "hebrew", "hex", "hk",
+        "hp", "hz", "ibm", "idna", "iso", "jis", "johab", "koi", "korean", "ks", "kz", "l", "mac",
+        "mbcs", "ms", "oem", "palmos", "pc", "pt", "puny", "quo", "r8", "raw", "rk", "roman",
+        "rot", "ruscii", "s-jis", "shift", "sjis", "strk", "sun", "thai", "tis", "u", "win", "zip",
+        "zlib",
+    ];
+    let digits = name.len() > 2 && name.bytes().all(|b| b.is_ascii_digit());
+    digits || BEGIN.iter().any(|b| name.starts_with(b))
 }
 
 fn handler(v: Option<&Value>) -> Result<String, Flow> {
@@ -163,7 +184,7 @@ pub fn encode(s: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let (codec, errors) = match (codec(p[0]), handler(p[1])) {
+    let (codec, errors) = match (codec("encode", p[0]), handler(p[1])) {
         (Ok(c), Ok(e)) => (c, e),
         (Err(e), _) | (_, Err(e)) => return e,
     };
@@ -300,7 +321,7 @@ pub fn decode(b: &[u8], args: &[Value], kwargs: &[(String, Value)]) -> Flow {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let (codec, errors) = match (codec(p[0]), handler(p[1])) {
+    let (codec, errors) = match (codec("decode", p[0]), handler(p[1])) {
         (Ok(c), Ok(e)) => (c, e),
         (Err(e), _) | (_, Err(e)) => return e,
     };

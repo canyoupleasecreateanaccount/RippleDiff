@@ -62,6 +62,7 @@ mod reach;
 mod receiver;
 pub mod samples;
 mod tables;
+mod unbuilt;
 
 pub const DEFAULT_MAX_CASES: usize = 64;
 /// Upper bound for a requested number of cases.
@@ -2119,9 +2120,29 @@ fn type_argument(c: &ast::ExprCall, is_it: &dyn Fn(&Expr) -> bool) -> bool {
 fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
     struct V<'a> {
         param: &'a str,
+        /// Local names that are called or read through.
+        used: HashSet<&'a str>,
         out: ObjectUse,
     }
     impl V<'_> {
+        /// `debug = logger.debug`, then `debug("...")`.
+        fn bound(&mut self, target: &Expr, value: &Expr) {
+            match (target, value) {
+                (Expr::Name(n), value) if self.used.contains(n.id.as_str()) => {
+                    if let Some(a) = self.attr_of_param(value)
+                        && !self.out.deep.iter().any(|x| x == a)
+                    {
+                        self.out.deep.push(a.to_owned());
+                    }
+                }
+                (Expr::Tuple(t), Expr::Tuple(v)) if t.elts.len() == v.elts.len() => {
+                    for (t, v) in t.elts.iter().zip(&v.elts) {
+                        self.bound(t, v);
+                    }
+                }
+                _ => {}
+            }
+        }
         fn attr_of_param<'e>(&self, e: &'e Expr) -> Option<&'e str> {
             match e {
                 Expr::Attribute(a) if matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == self.param) => {
@@ -2145,6 +2166,11 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                     self.out.called = true;
                 }
                 _ if attributes_from(stmt, &is_param) => self.out.called = true,
+                Stmt::Assign(a) => {
+                    for t in &a.targets {
+                        self.bound(t, &a.value);
+                    }
+                }
                 _ => {}
             }
             walk_stmt(self, stmt);
@@ -2217,8 +2243,25 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
             walk_expr(self, expr);
         }
     }
+    struct Used<'a>(HashSet<&'a str>);
+    impl<'a> Visitor<'a> for Used<'a> {
+        fn visit_expr(&mut self, expr: &'a Expr) {
+            let through = match expr {
+                Expr::Call(c) => Some(&c.func),
+                Expr::Attribute(a) => Some(&a.value),
+                _ => None,
+            };
+            if let Some(Expr::Name(n)) = through.map(|e| &**e) {
+                self.0.insert(n.id.as_str());
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut used = Used(HashSet::default());
+    used.visit_body(&def.body);
     let mut v = V {
         param,
+        used: used.0,
         out: ObjectUse::default(),
     };
     v.visit_body(&def.body);
@@ -3317,7 +3360,20 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                             _ => false,
                         } && !is_param(&a.value)
                             && module != Some("re");
-                        if text_call || pattern_call {
+                        // `when.strftime(p)`, `text.startswith(p)`: what
+                        // these methods take is text.
+                        let args = &c.arguments.args;
+                        let taken = match a.attr.id.as_str() {
+                            "strftime" | "startswith" | "endswith" | "removeprefix"
+                            | "removesuffix" | "partition" | "rpartition" | "encode" | "decode" => {
+                                1
+                            }
+                            "strptime" => 2,
+                            "replace" if args.len() > 1 => 2,
+                            _ => 0,
+                        };
+                        let taken = !is_param(&a.value) && args.iter().take(taken).any(&is_param);
+                        if text_call || pattern_call || taken {
                             self.str_ += 2;
                         }
                     }
@@ -3714,6 +3770,7 @@ fn explore_unguarded(
         receiver: None,
         keys: None,
         places: None,
+        refused: None,
     };
     SPENT.with(|s| s.set(0));
     // A method of a base class that only a subclass gives changed code to.
@@ -3925,6 +3982,7 @@ fn call_returned_functions(
                 receiver: None,
                 keys: None,
                 places: options.places,
+                refused: None,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
             if explored.skipped.is_some() || explored.cases.is_empty() {
@@ -4011,7 +4069,9 @@ fn explore_rounds(
         if wants_more {
             wanted = places::wanted(&next, &given, &envs);
         }
-        if places::ran_through(&next) > places::ran_through(&best) {
+        let (done, before) = (places::ran_through(&next), places::ran_through(&best));
+        let ran = |e: &Exploration| e.changed_lines.as_ref().map_or(0, |c| c.ran);
+        if done > before || done == before && ran(&next) > ran(&best) {
             let names: Vec<&str> = given.difference(&known).map(String::as_str).collect();
             next.notes.push(format!(
                 "most cases failed for want of what other code sets before this function is called; given a value here: {}",
@@ -4043,6 +4103,7 @@ fn rounds_with(
     // ran on: a round that answers the name runs them again first.
     let mut held: Vec<Held> = Vec::new();
     let began = round_clock();
+    objects::give_optional(false);
     // While no case is settled, a round is a trial: it ends with its first
     // cases when all of them stop on values a next round can give.
     let options = &ExploreOptions {
@@ -4104,6 +4165,38 @@ fn rounds_with(
     } else {
         options
     };
+    // An object of which neither all nor most could be built, made without
+    // a value for a parameter that is `None` then (`Database()`): the same
+    // round with a value for it.
+    if best.skipped.is_none()
+        && objects::takes_more()
+        && unbuilt(&best) * 2 > best.cases.len()
+        && !past_deadline()
+        && !past_round_deadline()
+    {
+        objects::give_optional(true);
+        let (mut names, mut next_held) = (Vec::new(), Vec::new());
+        let next = explore_round(
+            before,
+            after,
+            entry,
+            options,
+            &extra,
+            &[],
+            &mut names,
+            &mut next_held,
+        )?;
+        if next.skipped.is_none()
+            && !next.cases.is_empty()
+            && unbuilt(&next) * best.cases.len() < unbuilt(&best) * next.cases.len()
+        {
+            left.extend(std::mem::replace(&mut best, next).cases);
+            missed = lookups::last();
+            (found, held) = (names, next_held);
+        } else {
+            objects::give_optional(false);
+        }
+    }
     // A constructor that fails on everything made up for it (`KeyError` for
     // a made-up name of a language): the method itself never ran. The same
     // round with what the constructor could compute, and values from outside
@@ -4474,6 +4567,47 @@ fn rounds_with(
             )?;
         }
     }
+    // Many cases ended in the constructor of an input: once more with the
+    // values it took, in place of those cases.
+    let ended_early =
+        |e: &Exploration| e.cases.iter().filter(|c| unbuilt::neither_built(c)).count();
+    let wasted = ended_early(&best);
+    if best.skipped.is_none() && wasted * 4 >= best.cases.len().max(1) && !past_deadline() {
+        let refused = unbuilt::refused(&best.cases);
+        if !refused.is_empty() {
+            let over = SPENT
+                .with(|s| s.get())
+                .saturating_sub(MAX_EXPLORE_STEPS * 3 / 4);
+            SPENT.with(|s| s.set(s.get() - over));
+            let again = ExploreOptions {
+                answer_rest: Some(&best),
+                refused: Some(&refused),
+                ..*options
+            };
+            let next = explore_round(
+                before,
+                after,
+                entry,
+                &again,
+                &best_ran.0,
+                &best_ran.1,
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )?;
+            SPENT.with(|s| s.set(s.get() + over));
+            let settled = |e: &Exploration| {
+                let came = |c: &&ExploreCase| {
+                    !unbuilt::neither_built(c) && (!c.unknown || c.outside_changed)
+                };
+                e.cases.iter().filter(came).count()
+            };
+            if next.skipped.is_none() && settled(&next) >= settled(&best) {
+                left.extend(std::mem::replace(&mut best, next).cases);
+            } else {
+                left.extend(next.cases);
+            }
+        }
+    }
     // The same with a constructor that fails only once its questions are
     // answered: all over with what it could compute.
     if never_ran.is_none()
@@ -4519,6 +4653,7 @@ fn rounds_with(
     drop_undefined(&mut best);
     drop_wrong_kinds(&mut best);
     drop_unbuilt(&mut best);
+    unbuilt::drop_refused(&mut best);
     carry_changed(&mut best, left);
     Ok(best)
 }
@@ -5620,6 +5755,8 @@ struct ExploreOptions<'a> {
     keys: Option<&'a BTreeMap<String, Vec<Value>>>,
     /// Attributes and names of modules to give a value (see `places`).
     places: Option<&'a BTreeSet<String>>,
+    /// Values no input could be built with (see `unbuilt`).
+    refused: Option<&'a unbuilt::Refused>,
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -5778,6 +5915,7 @@ fn explore_round(
         receiver,
         keys,
         places,
+        refused,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -6018,6 +6156,7 @@ fn explore_round(
     if makes_paths {
         lits.add_paths();
     }
+    places::reads(&lits.reads);
     let mut dims: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     // Record parameters are explored field by field (`order.status`, ...),
     // so that field values combine like separate inputs.
@@ -6499,6 +6638,11 @@ fn explore_round(
             MAX_VALUES_PER_INPUT,
             &[after, before],
         );
+        if named::may_be_text(ty.as_deref())
+            && users.iter().any(|(d, p)| named::names_encoding(d, p))
+        {
+            generated = generated.map(|v| named::encodings_first(v, MAX_VALUES_PER_INPUT));
+        }
         // A dict read by key (`d["name"]`, `d.get("age")`): dicts with
         // exactly those keys, then each one left out.
         if (ty.as_deref()).is_none_or(|t| {
@@ -6964,6 +7108,9 @@ fn explore_round(
             (0..made_by.len()).map(|i| Value::Int(i as i64)).collect(),
         ));
     }
+    if let Some(refused) = refused {
+        unbuilt::leave_out(&mut dims, refused, &|d| real_call.contains(&d));
+    }
     tell_apart(&mut dims, &mut synthesized);
     // Reserve at most a quarter of the existing budget for caller replay.
     let preferred = &preferred[..preferred.len().min(max_cases / 4)];
@@ -7077,6 +7224,7 @@ fn explore_round(
             let known = last.ran.iter().position(|r| r.combination == k);
             if let Some(i) = known
                 && !last.ran[i].open
+                && (refused.is_none() || !unbuilt::neither_built(&last.cases[i]))
             {
                 let (case, how) = (last.cases[i].clone(), last.ran[i]);
                 if cases.iter().any(|c| same_case(c, &case)) {
@@ -7947,6 +8095,17 @@ fn explore_round(
             case.confidence = Some(level);
             case.confidence_reason = Some(why.to_owned());
         }
+        // One of the round before, met again with other combinations.
+        if refused.is_some() && cases.iter().any(|c| same_case(c, &case)) {
+            counts.external -= u32::from(external);
+            counts.output_changed -= u32::from(output_changed);
+            counts.branch_changed -= u32::from(branch_changed);
+            counts.error_changed -= u32::from(error_changed);
+            counts.same_error -= u32::from(same_error);
+            counts.unknown -= u32::from(unknown);
+            counts.same -= u32::from(same);
+            continue;
+        }
         cases.push(case);
         ran.push(RanCase {
             combination: k,
@@ -8328,6 +8487,9 @@ fn needs_text(reason: &str) -> Option<&str> {
         "startswith first arg must be str or a tuple of str, not ",
         "endswith first arg must be str or a tuple of str, not ",
         "fromhex() argument must be str, not ",
+        "removeprefix() argument must be str, not ",
+        "removesuffix() argument must be str, not ",
+        "isoformat() argument 1 must be a unicode character, not ",
         "must be str or None, not ",
         "must be str, not ",
         "str expected, not ",
@@ -8342,7 +8504,8 @@ fn needs_text(reason: &str) -> Option<&str> {
     ];
     // `replace() argument 1 must be str, not int`.
     const NUMBERED: &[&str] = &[
-        "strptime", "replace", "find", "rfind", "index", "rindex", "count", "encode", "decode",
+        "strptime", "strftime", "replace", "find", "rfind", "index", "rindex", "count", "encode",
+        "decode",
     ];
     if let Some(ty) = kind_in_text(reason) {
         return Some(ty);

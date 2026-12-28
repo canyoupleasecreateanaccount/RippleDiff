@@ -54,6 +54,15 @@ impl<'s> Interp<'s> {
         let Some(change) = snap.enums().class_changed.get(full) else {
             return;
         };
+        // The import of another module changes it once the class is made:
+        // for the hook that runs at its class statement it is as written.
+        let owner = full.rsplit_once('.').map_or("", |(class, _)| class);
+        if change.by == ChangedBy::Elsewhere
+            && let Some((_, read)) = self.being_made.iter_mut().find(|(c, _)| c == owner)
+        {
+            read.insert(full.to_owned());
+            return;
+        }
         if !self.settled.insert(full.to_owned()) {
             return;
         }
@@ -452,7 +461,11 @@ impl<'s> Interp<'s> {
         self.reason = None;
         self.import_begins();
         let depth = self.depth_now;
+        self.being_made.push((class.to_owned(), BTreeSet::new()));
         let done = self.make_class(class, depth);
+        for full in self.being_made.pop().unwrap_or_default().1 {
+            self.module_state.remove(&full);
+        }
         self.import_ends();
         let failed = match done {
             Ok(why) => why,
@@ -616,15 +629,19 @@ impl<'s> Interp<'s> {
             }
         }
         let args = vec![Some(me.clone())];
-        match self.invoke(symbol, Binding::Call { args, kwargs }, depth + 1)? {
-            Some(_) => Ok(None),
-            None => Ok(Some(format!(
-                "{symbol}: {}",
-                self.reason
-                    .clone()
-                    .unwrap_or_else(|| "it did not finish".into())
-            ))),
-        }
+        let before = self.first_cause.take();
+        let done = self.invoke(symbol, Binding::Call { args, kwargs }, depth + 1);
+        let cause = std::mem::replace(&mut self.first_cause, before);
+        Ok(match done? {
+            Some(_) => None,
+            None => {
+                let why = cause.or_else(|| self.reason.clone());
+                Some(format!(
+                    "{symbol}: {}",
+                    why.unwrap_or_else(|| "it did not finish".into())
+                ))
+            }
+        })
     }
 
     /// What the metaclass of the new class `class` does in its `__new__` and

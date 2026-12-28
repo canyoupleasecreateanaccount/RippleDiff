@@ -1050,7 +1050,7 @@ impl PartialEq for DictObj {
         std::ptr::eq(self, other)
             || (self.kind == other.kind
                 && visit(1 + 2 * self.items.quiet().len())
-                && guarded_eq(|| self.items == other.items))
+                && paired_eq(self, other, || self.items == other.items))
     }
 }
 
@@ -1059,7 +1059,7 @@ impl PartialEq for ListObj {
         std::ptr::eq(self, other)
             || (self.kind == other.kind
                 && visit(1 + self.items.quiet().len())
-                && guarded_eq(|| self.items == other.items))
+                && paired_eq(self, other, || self.items == other.items))
     }
 }
 
@@ -1095,7 +1095,8 @@ impl PartialEq for Value {
             (Value::New(a), Value::New(b)) => visit(1 + a.args.len()) && guarded_eq(|| a == b),
             (Value::Slice(a), Value::Slice(b)) => items(&a[..], &b[..]),
             (Value::Set(a, f), Value::Set(b, g)) => {
-                f == g && visit(1 + a.quiet().len()) && guarded_eq(|| a == b)
+                Rc::ptr_eq(a, b)
+                    || f == g && visit(1 + a.quiet().len()) && paired_eq(&**a, &**b, || a == b)
             }
             (Value::Gen(a), Value::Gen(b)) => visit(1) && guarded_eq(|| a == b),
             (Value::Coro(a), Value::Coro(b)) => visit(1) && guarded_eq(|| a == b),
@@ -1120,6 +1121,20 @@ fn guarded_eq(f: impl FnOnce() -> bool) -> bool {
     EQ_DEPTH.with(|d| d.set(depth + 1));
     let r = f();
     EQ_DEPTH.with(|d| d.set(depth));
+    r
+}
+
+/// [`guarded_eq`] for two values that may hold themselves
+/// (`self.references = {self}`): a pair met again inside itself differs
+/// in nothing of its own.
+fn paired_eq<T>(a: &T, b: &T, f: impl FnOnce() -> bool) -> bool {
+    let pair = [a, b].map(|x| std::ptr::from_ref(x) as usize);
+    if EQ_PATH.with(|p| p.borrow().contains(&pair)) {
+        return true;
+    }
+    EQ_PATH.with(|p| p.borrow_mut().push(pair));
+    let r = guarded_eq(f);
+    EQ_PATH.with(|p| p.borrow_mut().pop());
     r
 }
 
@@ -1253,6 +1268,8 @@ thread_local! {
     /// Nesting of object comparisons: objects can refer to each other
     /// (`app.ctx = ctx; ctx.app = app`), so equality stops at a depth.
     static EQ_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The pairs being compared, outermost first.
+    static EQ_PATH: RefCell<Vec<[usize; 2]>> = const { RefCell::new(Vec::new()) };
 }
 
 impl PartialEq for Object {
@@ -1262,7 +1279,9 @@ impl PartialEq for Object {
         }
         self.class == other.class
             && visit(1 + self.attrs.quiet().len())
-            && guarded_eq(|| *self.attrs.borrow() == *other.attrs.borrow())
+            && paired_eq(self, other, || {
+                *self.attrs.borrow() == *other.attrs.borrow()
+            })
             && !self.has_unknown()
             && !other.has_unknown()
     }
@@ -1742,6 +1761,7 @@ pub fn long_text(short: &str) -> Option<String> {
 pub fn begin_run() {
     WALK.with(|w| w.set(Walk { on: true, ..IDLE }));
     EQ_DEPTH.with(|d| d.set(0));
+    EQ_PATH.with(|p| p.borrow_mut().clear());
     REPR_PATH.with(|p| p.borrow_mut().clear());
 }
 
@@ -5525,7 +5545,90 @@ fn refused(v: &Value, text: &str) -> Flow {
     }
 }
 
+/// The type of an argument as the errors of builtin functions name it.
+pub fn argument_type(v: &Value) -> String {
+    match v {
+        Value::None => "None".into(),
+        _ => v.type_name().to_string(),
+    }
+}
+
+/// The TypeError of `v` where an integer is needed; `None` for one.
+fn no_index(v: &Value) -> Option<Flow> {
+    let kind = match v {
+        Value::None
+        | Value::Float(_)
+        | Value::Str(_)
+        | Value::Bytes(_)
+        | Value::List(_)
+        | Value::Tuple(_)
+        | Value::Dict(_)
+        | Value::Set(..) => v.type_name(),
+        _ => return None,
+    };
+    Some(raise(
+        "TypeError",
+        &format!("'{kind}' object cannot be interpreted as an integer"),
+    ))
+}
+
+/// The TypeError of `str.method(*args)` for arguments of a wrong kind or
+/// number, as far as it is known.
+fn wrong_arguments(method: &str, args: &[Value]) -> Option<Flow> {
+    let error = |text: String| Some(raise("TypeError", &text));
+    let no_text = |v: &Value| !matches!(v.underlying(), Ok(Value::Str(_)) | Err(_));
+    match (method, args) {
+        ("replace", [] | [_]) => error(format!(
+            "replace() takes at least 2 positional arguments ({} given)",
+            args.len()
+        )),
+        ("replace", [a, b, rest @ ..]) if rest.len() < 2 => {
+            let wrong = [a, b].into_iter().position(no_text);
+            if let Some(i) = wrong {
+                return error(format!(
+                    "replace() argument {} must be str, not {}",
+                    i + 1,
+                    argument_type(&args[i])
+                ));
+            }
+            rest.first().and_then(no_index)
+        }
+        ("split" | "rsplit", [sep, rest @ ..]) if rest.len() < 2 => {
+            if !matches!(sep, Value::None) && no_text(sep) {
+                return error(format!("must be str or None, not {}", sep.type_name()));
+            }
+            rest.first().and_then(no_index)
+        }
+        ("zfill" | "expandtabs", [width]) => no_index(width),
+        ("ljust" | "rjust" | "center", [width, rest @ ..]) if rest.len() < 2 => no_index(width)
+            .or_else(|| {
+                let fill = rest.first().filter(|v| no_text(v))?;
+                error(format!(
+                    "The fill character must be a unicode character, not {}",
+                    fill.type_name()
+                ))
+            }),
+        ("removeprefix" | "removesuffix", [x]) if no_text(x) => error(format!(
+            "{method}() argument must be str, not {}",
+            argument_type(x)
+        )),
+        (
+            "upper" | "lower" | "casefold" | "capitalize" | "title" | "swapcase" | "isalpha"
+            | "isdigit" | "isalnum" | "isspace" | "isupper" | "islower" | "isnumeric" | "isdecimal"
+            | "isidentifier" | "istitle" | "isascii" | "isprintable",
+            [_, ..],
+        ) => error(format!(
+            "str.{method}() takes no arguments ({} given)",
+            args.len()
+        )),
+        _ => None,
+    }
+}
+
 pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
+    if let Some(error) = wrong_arguments(method, args) {
+        return error;
+    }
     let ascii = s.is_ascii();
     match (method, args) {
         ("maketrans", args) => maketrans(args),
@@ -5838,11 +5941,11 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
         )),
         ("removeprefix", [x]) => match as_str(x) {
             Some(x) => Flow::Value(Value::str(s.strip_prefix(x).unwrap_or(s))),
-            None => refused(x, "removeprefix() argument must be str"),
+            None => unknown("removeprefix() of this value is outside the subset"),
         },
         ("removesuffix", [x]) => match as_str(x) {
             Some(x) => Flow::Value(Value::str(s.strip_suffix(x).unwrap_or(s))),
-            None => refused(x, "removesuffix() argument must be str"),
+            None => unknown("removesuffix() of this value is outside the subset"),
         },
         ("zfill" | "ljust" | "rjust" | "center", [Value::Int(w), rest @ ..]) if rest.len() <= 1 => {
             let fill = match rest {

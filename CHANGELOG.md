@@ -14,6 +14,12 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 - Inputs are shaped as the code reads them, at every depth: for `event["issue"]["labels"]` Explore makes a dict with a dict that has a list, for `row.get("price", 0.0) * n` a number. It follows the value through names, loops, comprehensions and into the functions it is handed to, and does so for parameters, for fields of objects and for JSON texts. Before, only the outer keys were known, and such functions failed with the same error on every input.
 
+- Values that a constructor turns away (`raise ValueError("size must be positive")`) are left out once others build the object, and give their place to those. A parameter that is `None` when it is not given gets a value when the constructor does not take `None`.
+
+- Attributes that a method sets after the constructor (`init(request)`) get values together, and one that is only ever set to `None` gets `None`.
+
+- Parameters used as the name of an encoding get names of encodings, and those that `strftime`, `strptime`, `replace`, `startswith` and the like take get text.
+
 - An attribute that no class of the repository has, read by a mixin or by a base of a class that also derives from outside code (`self.attachments` in `class PicturesMixin`), is a value from outside. These methods failed with `AttributeError` in every case.
 
 - [`docs/INTERFACE.md`](docs/INTERFACE.md): what stays the same through every 1.x version (options, exit codes, fields, diagnostic codes, scenario files) and what may change. Every field of the schema has a description.
@@ -27,6 +33,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - `os.path.abspath` and `os.path.join` with a working directory from outside or a value that is no path; the `TypeError` of `super()` outside a method and of `sort(cmp=...)`.
   - Functions decorated with a `@contextmanager` or `@asynccontextmanager` of the repository (`@timed("load")`): its generator runs around every call.
   - `Model.model_validate(d)` and `Model.parse_obj(d)` of pydantic models of the repository.
+  - The `TypeError` of `str` and `datetime` methods called with an argument of a wrong kind or with too many, and the `LookupError` of an unknown encoding.
+  - Objects that hold themselves (`self.references = {self}`): comparing them, or containers with them, ended the run of the function with UNKNOWN.
+  - Class attributes that a subclass in another module adds to (`__init_subclass__` that registers plugins), read while the classes in between are made.
+  - A name that nothing defines, read in a method of a class inside a class: `NameError`.
 - An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
 

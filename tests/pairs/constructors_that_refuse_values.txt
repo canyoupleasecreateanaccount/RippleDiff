@@ -1,0 +1,194 @@
+Values a constructor turns away, and parameters that are `None` when they
+are not given.
+=== base m.py
+import os
+import sys
+
+try:
+    import fastlib
+    HAS_LIB = True
+except ImportError:
+    HAS_LIB = False
+
+
+class Interval:
+    def __init__(self, text):
+        if not text.endswith("m"):
+            raise ValueError("bad interval " + text)
+        self.text = text
+
+    def minutes(self, times: int):
+        return times + len(self.text)
+
+
+class Report:
+    def __init__(self, data, scale: int = 1):
+        if not data:
+            raise ValueError("empty")
+        for b in data:
+            if b < 0 or b > 255:
+                raise ValueError("no byte")
+        self.data = data
+        self.scale = scale
+
+    def total(self):
+        return sum(self.data) * self.scale
+
+
+class Client:
+    def __init__(self, path: str):
+        if not HAS_LIB:
+            raise ImportError("fastlib is not installed")
+        if not os.path.exists(path):
+            raise FileNotFoundError(path)
+        self.path = path
+
+    def name(self, k: int):
+        return self.path + str(k)
+
+
+class New:
+    def __init__(self, folder: str):
+        if sys.version_info < (3, 10):
+            raise RuntimeError("too old")
+        self.folder = folder
+
+    def place(self, k: int):
+        return k * 2
+=== base s.py
+import typing
+
+
+class Address:
+    def __init__(self, url: str):
+        if not isinstance(url, str):
+            raise TypeError(f"Expected str, got {type(url)}")
+        self.url = url
+
+
+class Store:
+    def __init__(
+        self,
+        url: typing.Optional[str] = None,
+        *,
+        config: typing.Optional[dict] = None,
+        force: bool = False,
+        **options,
+    ):
+        assert config is None or url is None
+        self.address = url
+        self.force = force
+
+
+class Session:
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self.open = 0
+
+    def enter(self, n: int):
+        self.open += n
+        return self.open
+
+
+def opened(store: Store, n: int):
+    return n + 1
+=== head m.py
+import os
+import sys
+
+try:
+    import fastlib
+    HAS_LIB = True
+except ImportError:
+    HAS_LIB = False
+
+
+class Interval:
+    def __init__(self, text):
+        if not text.endswith("m"):
+            raise ValueError("bad interval " + text)
+        self.text = text
+
+    def minutes(self, times: int):
+        return times + len(self.text) + 1
+
+
+class Report:
+    def __init__(self, data, scale: int = 1):
+        if not data:
+            raise ValueError("empty")
+        for b in data:
+            if b < 0 or b > 255:
+                raise ValueError("no byte")
+        self.data = data
+        self.scale = scale
+
+    def total(self):
+        return sum(self.data) + self.scale
+
+
+class Client:
+    def __init__(self, path: str):
+        if not HAS_LIB:
+            raise ImportError("fastlib is not installed")
+        if not os.path.exists(path):
+            raise FileNotFoundError(path)
+        self.path = path
+
+    def name(self, k: int):
+        return self.path + "-" + str(k)
+
+
+class New:
+    def __init__(self, folder: str):
+        if sys.version_info < (3, 10):
+            raise RuntimeError("too old")
+        self.folder = folder
+
+    def place(self, k: int):
+        return k * 3
+=== head s.py
+import typing
+
+
+class Address:
+    def __init__(self, url: str):
+        if not isinstance(url, str):
+            raise TypeError(f"Expected str, got {type(url)}")
+        self.url = url
+
+
+class Store:
+    def __init__(
+        self,
+        url: typing.Optional[str] = None,
+        *,
+        config: typing.Optional[dict] = None,
+        force: bool = False,
+        **options,
+    ):
+        assert config is None or url is None
+        self.address = Address(url)
+        self.force = force
+
+
+class Session:
+    def __init__(self, store: Store) -> None:
+        self.store = store
+        self.open = 0
+
+    def enter(self, n: int):
+        self.open += n + 1
+        return self.open
+
+
+def opened(store: Store, n: int):
+    return n + 2
+=== expect
+m.Client.name: output_changed
+m.Interval.minutes: output_changed
+m.New.place: same output_changed
+m.Report.total: same output_changed
+s.Session.enter: output_changed
+s.Store.__init__: same_error output_changed branch_changed error_changed
+s.opened: output_changed

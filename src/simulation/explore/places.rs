@@ -9,10 +9,11 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
-use ruff_python_ast::{Expr, Stmt, StmtFunctionDef};
+use ruff_python_ast::{Expr, ExprContext, Stmt, StmtFunctionDef};
 
 use super::{
-    Literals, annotation_type, exception_of, held_candidates, objects, outside_stub, push, telling,
+    Literals, annotation_type, exception_of, held_candidates, objects, outside_stub, push,
+    receiver, telling,
 };
 use crate::languages::python::enums::dotted;
 use crate::languages::python::eval::{SimEnv, literal_default};
@@ -29,10 +30,17 @@ const VALUES: usize = 2;
 thread_local! {
     /// The places the runs failed on since [`begin`].
     static SEEN: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
+    /// The attribute names the explored code reads.
+    static READS: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 pub(super) fn begin() {
     SEEN.with(|s| s.borrow_mut().clear());
+}
+
+/// Takes the attribute names the explored code reads.
+pub(super) fn reads(names: &BTreeSet<String>) {
+    READS.with(|r| r.borrow_mut().clone_from(names));
 }
 
 /// Takes the places the runs of a case failed on.
@@ -82,6 +90,8 @@ pub(super) fn wanted(
     envs: &[&dyn SimEnv],
 ) -> BTreeSet<String> {
     let mut places = SEEN.with(|s| s.borrow().clone());
+    // Those the object does not have at all: `None` is a value for them.
+    let mut lacking = BTreeSet::new();
     for c in &e.cases {
         for why in [&c.before, &c.after].into_iter().filter_map(error) {
             let Some((class, name)) = missing(why) else {
@@ -89,18 +99,62 @@ pub(super) fn wanted(
             };
             for env in envs {
                 let named = env.enums().named_classes(class);
-                places.extend(named.map(|class| format!("{class}.{name}")));
+                lacking.extend(named.map(|class| format!("{class}.{name}")));
             }
         }
     }
     let set = |env: &&dyn SimEnv, p: &str| {
         !stores(*env, p).is_empty() || annotated(*env, p).is_some_and(|ty| ty.contains(':'))
     };
-    places.retain(|p| {
-        !given.contains(p) && (envs.iter().any(|env| set(env, p)) || of_another_base(envs, p))
+    places.retain(|p| envs.iter().any(|env| set(env, p)));
+    lacking.retain(|p| {
+        (envs.iter()).any(|env| set(env, p) || !all_stores(*env, p).is_empty())
+            || of_another_base(envs, p)
     });
+    places.append(&mut lacking);
+    places.retain(|p| !given.contains(p));
+    // `init(request)` sets this one and others: without them the function
+    // only gets to the next that is missing.
+    let mut together = BTreeSet::new();
+    READS.with(|reads| {
+        let reads = reads.borrow();
+        for (env, place) in envs.iter().flat_map(|e| places.iter().map(move |p| (e, p))) {
+            together.extend(set_with(*env, place, &reads));
+        }
+    });
+    let new = |p: &String| !given.contains(p) && !places.contains(p);
+    let together: Vec<String> = together.into_iter().filter(new).collect();
     let room = MOST.saturating_sub(given.len());
-    places.into_iter().take(room).collect()
+    places.into_iter().chain(together).take(room).collect()
+}
+
+/// The attributes in `reads` that the methods which set `place` set too, and
+/// that no constructor sets.
+fn set_with(env: &dyn SimEnv, place: &str, reads: &BTreeSet<String>) -> Vec<String> {
+    let Some((class, _)) = place.rsplit_once('.') else {
+        return Vec::new();
+    };
+    let index = env.enums();
+    if index.record_def(class).is_none() {
+        return Vec::new();
+    }
+    let sets = |def: &StmtFunctionDef| {
+        receiver::field_accesses(def, ExprContext::Store).unwrap_or_default()
+    };
+    let built: BTreeSet<String> = (index.find_method(class, "__init__"))
+        .and_then(|(symbol, _)| env.function(&symbol))
+        .map(|(def, ..)| sets(def).into_keys().collect())
+        .unwrap_or_default();
+    let mut out = Vec::new();
+    for def in stores(env, place).iter().filter_map(|s| s.function) {
+        for name in sets(def).into_keys() {
+            let place = format!("{class}.{name}");
+            if reads.contains(&name) && !built.contains(&name) {
+                out.push(place);
+            }
+        }
+    }
+    out
 }
 
 /// Whether the attribute `place` of a class nothing in the analyzed code
@@ -137,8 +191,14 @@ struct Store<'e> {
     value: Option<&'e Expr>,
 }
 
-/// Stores of `None` alone are none.
+/// The stores of anything but `None`.
 fn stores<'e>(env: &'e dyn SimEnv, place: &str) -> Vec<Store<'e>> {
+    let mut out = all_stores(env, place);
+    out.retain(|s| !s.value.is_some_and(Expr::is_none_literal_expr));
+    out
+}
+
+fn all_stores<'e>(env: &'e dyn SimEnv, place: &str) -> Vec<Store<'e>> {
     let Some((owner, name)) = place.rsplit_once('.') else {
         return Vec::new();
     };
@@ -184,7 +244,6 @@ fn stores<'e>(env: &'e dyn SimEnv, place: &str) -> Vec<Store<'e>> {
             Stores::find(&def.body, owner, Some(def), &is_place, &mut out);
         }
     }
-    out.retain(|s| !s.value.is_some_and(Expr::is_none_literal_expr));
     out
 }
 
@@ -386,6 +445,10 @@ pub(super) fn values(place: &str, lits: &Literals, envs: &[&dyn SimEnv]) -> Vec<
                 None => outside = true,
             }
         }
+    }
+    let none_only = |env: &&dyn SimEnv| !all_stores(*env, place).is_empty();
+    if !outside && out.is_empty() && plain.is_empty() && envs.iter().any(none_only) {
+        return vec![Value::None];
     }
     // What nothing tells the type of, and what is known to be one of
     // several literals.

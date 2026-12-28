@@ -135,7 +135,7 @@ def show():
     return out
 === expect
 app.Scene.go: same
-app.Stats.size: same same_error
+app.Stats.size: same
 app._load2: same
 app._load: same
 app.drv: same

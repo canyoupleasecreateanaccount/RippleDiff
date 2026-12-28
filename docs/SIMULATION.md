@@ -695,7 +695,12 @@ class's constructor, each constructor parameter varied the same way. When the co
 turns most of those values away (`raise TypeError("Expected a Database,
 got 0")`), or when both versions fail on the kind of these values in most
 cases (`json.loads(1)`), the parameters nothing tells the type of get
-objects from outside instead, and the round runs again. When the constructor still
+objects from outside instead, and the round runs again. When most objects
+cannot be built and a constructor was called without a parameter that is
+`None` then (`Store(url=None)`), the round runs again with a value for it.
+Values that no object was built with, while objects with others were, get
+no more cases in a last round, and the cases in which neither version
+builds the object are left out, with a note. When the constructor still
 fails on every value made up for it (`self.rows = load(path)` that needs a
 real file format), the object is what the rest of the constructor makes:
 a statement that raises or cannot be run is passed over, and an attribute
@@ -721,8 +726,11 @@ fails on every input (`'NoneType' object has no attribute 'predict'`).
 When most cases fail this way in both versions, Explore runs them again
 with a value in such a place: what the analyzed code stores there, an
 object of the class it makes or the annotation names, a literal, or an
-outside value when neither tells. That is kept when more cases come to an
-end; a note says which places got a value. In a scenario a stub named like the attribute or the name does
+outside value when neither tells. An attribute that is only ever set to
+`None` gets `None`, and the attributes one method sets (`init(request)`
+that callers run after the constructor) get values together. That is kept
+when more cases come to an end, or as many with more of the changed lines;
+a note says which places got a value. In a scenario a stub named like the attribute or the name does
 the same (`"m.Window.panel": {"new": "m.Panel", "args": {...}}`,
 `"m.manager": ...`). An attribute that only code outside the class sets is
 found when it is annotated; `mod.NAME = value` in another module is not.

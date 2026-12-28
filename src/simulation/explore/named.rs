@@ -117,6 +117,50 @@ pub(super) fn kind_by_name(name: &str) -> Option<&'static str> {
     number.then_some("int")
 }
 
+pub(super) fn may_be_text(ty: Option<&str>) -> bool {
+    ty.is_none_or(|t| t.trim_start_matches("optional:") == "str")
+}
+
+/// Names of encodings, then `values`.
+pub(super) fn encodings_first(values: Vec<Value>, cap: usize) -> Vec<Value> {
+    let mut out: Vec<Value> = ["utf-8", "latin-1", "ascii"].map(Value::str).into();
+    for v in values {
+        push(&mut out, v);
+    }
+    out.truncate(cap.max(3));
+    out
+}
+
+/// Whether `function` gives `param` to a call as the name of an encoding
+/// (`text.encode(param)`, `open(path, encoding=param)`).
+pub(super) fn names_encoding(function: &StmtFunctionDef, param: &str) -> bool {
+    struct Uses<'a> {
+        param: &'a str,
+        found: bool,
+    }
+    impl Visitor<'_> for Uses<'_> {
+        fn visit_expr(&mut self, expr: &Expr) {
+            if let Expr::Call(c) = expr {
+                let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
+                let coded = matches!(c.func.as_ref(),
+                    Expr::Attribute(a) if matches!(a.attr.as_str(), "encode" | "decode"));
+                self.found |= coded && c.arguments.args.first().is_some_and(is_param)
+                    || c.arguments.keywords.iter().any(|k| {
+                        k.arg.as_ref().is_some_and(|a| a.as_str() == "encoding")
+                            && is_param(&k.value)
+                    });
+            }
+            walk_expr(self, expr);
+        }
+    }
+    let mut uses = Uses {
+        param,
+        found: false,
+    };
+    uses.visit_body(&function.body);
+    uses.found
+}
+
 /// `candidates`, where `name` says what comes first for a value nothing
 /// else tells about; some values of other kinds follow.
 pub(super) fn candidates_named(
@@ -127,6 +171,10 @@ pub(super) fn candidates_named(
     envs: &[&dyn SimEnv],
 ) -> Option<Vec<Value>> {
     let any = candidates(ty, lits, cap, envs)?;
+    let last = name.rsplit('_').next().unwrap_or(name).to_ascii_lowercase();
+    if matches!(&*last, "encoding" | "charset" | "codec") && may_be_text(ty) {
+        return Some(encodings_first(any, cap));
+    }
     let Some(kind) = kind_by_name(name).filter(|_| ty.is_none()) else {
         return Some(any);
     };

@@ -189,7 +189,7 @@ def tree(k: int):
 def fields(k: int):
     return [x for x in k.__dict__], 2
 === expect
-app.Det.__init__: same_error output_changed
+app.Det.__init__: output_changed
 app.Node.dump: output_changed
 app.Parser.names: output_changed
 app.Text.show: output_changed

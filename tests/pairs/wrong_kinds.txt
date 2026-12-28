@@ -34,4 +34,4 @@ def both(row):
 === expect
 m.tidy: same output_changed
 m.width: same_error output_changed
-m.both: same_error
+m.both: same_error outside_changed

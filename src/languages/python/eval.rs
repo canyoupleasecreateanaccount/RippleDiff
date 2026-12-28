@@ -632,6 +632,9 @@ pub struct RunResult {
     /// The run ended with an exception a `raise` of the analyzed code
     /// made, outside any `except` block.
     pub own_raise: bool,
+    /// The run ended with an exception that a statement of the analyzed code
+    /// raises: the object, when it is known.
+    pub raised: Option<Option<Value>>,
     /// With the answers of this run a module of the analyzed code cannot be
     /// imported: there is no such run.
     pub impossible: bool,
@@ -1008,6 +1011,9 @@ pub struct Interp<'s> {
     handlers: usize,
     /// The last exception a `raise` made outside any of them.
     own_raise: Option<(String, String)>,
+    /// The type and the message of the last exception a `raise`, an
+    /// `assert` or `sys.exit()` of the analyzed code raised.
+    code_raise: Option<(String, String)>,
     /// What objects of the analyzed code inherit from a base class outside
     /// it, by object and attribute: every read gives the same value. The
     /// object is kept so that its address stays its own.
@@ -4057,6 +4063,7 @@ impl<'s> Interp<'s> {
             unplaced_calls: false,
             handlers: 0,
             own_raise: None,
+            code_raise: None,
             inherited: HashMap::default(),
             decorated_objects: HashMap::default(),
             decorating: Vec::new(),
@@ -4395,8 +4402,15 @@ impl<'s> Interp<'s> {
             (Err(Abort::Raise { exc, msg }), Some((e, m))) => e == exc && m == msg,
             _ => false,
         };
+        let raised = match (&result, &self.code_raise) {
+            (Err(Abort::Raise { exc, msg }), Some((e, m))) if e == exc && m == msg => {
+                Some(self.exception_value(exc, msg))
+            }
+            _ => None,
+        };
         RunResult {
             result,
+            raised,
             result_repr,
             result_reason,
             cells: self.cells,
@@ -12310,6 +12324,7 @@ impl<'s> Interp<'s> {
                             self.user_raise = Some(("AssertionError".into(), msg.clone(), obj));
                             if self.handlers == 0 {
                                 self.own_raise = Some(("AssertionError".into(), msg.clone()));
+                                self.code_raise = self.own_raise.clone();
                             }
                             return Err(Abort::Raise {
                                 exc: "AssertionError".into(),
@@ -12784,6 +12799,7 @@ impl<'s> Interp<'s> {
                                         // comes from outside.
                                         let m = String::new();
                                         self.user_raise = Some((name.clone(), m.clone(), Some(o)));
+                                        self.code_raise = Some((name.clone(), m.clone()));
                                         return Err(Abort::Raise { exc: name, msg: m });
                                     }
                                     obj = Some(o);
@@ -12908,6 +12924,7 @@ impl<'s> Interp<'s> {
                         ),
                     };
                     self.user_raise = msg_known.then(|| (exc.clone(), msg.clone(), obj));
+                    self.code_raise = Some((exc.clone(), msg.clone()));
                     if self.handlers == 0 {
                         self.own_raise = Some((exc.clone(), msg.clone()));
                     }
@@ -15620,6 +15637,9 @@ impl<'s> Interp<'s> {
         {
             let label = value::question_label(o);
             let about = [value::placeholder_label(&o.class).to_owned()];
+            if value::is_sum_with_text(&label) {
+                return Ok(Some(Value::Bool(true)));
+            }
             if self
                 .stubs
                 .get(&format!("?{label} is None"))
@@ -28170,6 +28190,7 @@ impl<'s> Interp<'s> {
             let given = given.cloned().collect();
             let o = value::exception_with_args("SystemExit", given);
             self.user_raise = Some(("SystemExit".into(), msg.clone(), Some(o)));
+            self.code_raise = Some(("SystemExit".into(), msg.clone()));
             return Err(Abort::Raise {
                 exc: "SystemExit".into(),
                 msg,

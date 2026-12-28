@@ -1,0 +1,76 @@
+A mixin reads attributes that the class it is combined with has.
+=== base m.py
+from django.db import models
+
+
+class PicturesMixin:
+    @property
+    def pictures(self):
+        return [a for a in self.attachments.all() if a.is_image]
+
+    @property
+    def thumbnail(self):
+        for p in self.pictures:
+            return p.small
+        return None
+
+
+class Titled:
+    def title(self):
+        return self.name.upper()
+
+    def lost(self):
+        return self.nowhere + 1
+
+
+class Trek(PicturesMixin, models.Model):
+    pass
+
+
+class Page(Titled, models.Model):
+    pass
+
+
+class Alone:
+    def show(self):
+        return self.nowhere + 1
+=== head m.py
+from django.db import models
+
+
+class PicturesMixin:
+    @property
+    def pictures(self):
+        return [a for a in self.attachments.all() if a.is_image]
+
+    @property
+    def thumbnail(self):
+        for p in self.pictures:
+            return p.medium
+        return None
+
+
+class Titled:
+    def title(self):
+        return self.name.lower()
+
+    def lost(self):
+        return self.nowhere + 2
+
+
+class Trek(PicturesMixin, models.Model):
+    pass
+
+
+class Page(Titled, models.Model):
+    pass
+
+
+class Alone:
+    def show(self):
+        return self.nowhere + 2
+=== expect
+m.Alone.show: same_error
+m.PicturesMixin.thumbnail: same outside_changed
+m.Titled.lost: output_changed
+m.Titled.title: outside_changed

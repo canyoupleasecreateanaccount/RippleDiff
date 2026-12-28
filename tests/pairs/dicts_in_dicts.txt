@@ -1,0 +1,113 @@
+Inputs shaped as the code reads them: dicts in dicts, lists of dicts, fields that hold them.
+=== base m.py
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Finding:
+    kind: str
+    data: dict = field(default_factory=dict)
+
+
+def plan_of(job):
+    plan = job["request"]["plan"]
+    return len(plan["steps"]) + job["request"]["retries"]
+
+
+def total(rows):
+    out = 0
+    for row in rows:
+        out += row["count"]
+    return out
+
+
+def packages(findings: list[Finding]):
+    out = []
+    for f in findings:
+        for p in f.data["packages"]["third_party"]:
+            out.append(p)
+    return out
+
+
+def tags(tag_data: dict[str, dict[str, str]]):
+    out = []
+    for name, data in tag_data.items():
+        if not data["repository"]:
+            out.append(f"{name}: none")
+        elif not data["tag"]:
+            out.append(f"{name} {data['version']}")
+    return out
+
+
+def summary(row):
+    return row["b"]["c"] - 1
+
+
+def handed_on(config: dict):
+    return summary(config["a"])
+
+
+def state(event: dict):
+    if event["action"] == "opened" and event["issue"]["state"] == "open":
+        return event["issue"]["number"]
+    return None
+=== head m.py
+from dataclasses import dataclass, field
+
+
+@dataclass
+class Finding:
+    kind: str
+    data: dict = field(default_factory=dict)
+
+
+def plan_of(job):
+    plan = job["request"]["plan"]
+    return len(plan["steps"]) + job["request"]["retries"] + 1
+
+
+def total(rows):
+    out = 0
+    for row in rows:
+        out += row["count"] * 2
+    return out
+
+
+def packages(findings: list[Finding]):
+    out = []
+    for f in findings:
+        for p in f.data["packages"]["third_party"]:
+            out.append(p.lower())
+    return out
+
+
+def tags(tag_data: dict[str, dict[str, str]]):
+    out = []
+    for name, data in tag_data.items():
+        if not data["repository"]:
+            out.append(f"{name}: none")
+        elif not data["tag"]:
+            out.append(f"{name} {data['version']} has no tag")
+    return out
+
+
+def summary(row):
+    return row["b"]["c"] - 2
+
+
+def handed_on(config: dict):
+    return summary(config["a"])
+
+
+def state(event: dict):
+    if event["action"] == "opened" and event["issue"]["state"] == "open":
+        return str(event["issue"]["number"])
+    return None
+=== expect
+m.handed_on: same_error output_changed
+m.packages: same same_error output_changed
+m.plan_of: same_error output_changed
+m.state: same same_error output_changed
+m.summary: same_error output_changed
+m.tags: same same_error output_changed
+m.total: same same_error output_changed

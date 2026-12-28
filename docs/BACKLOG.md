@@ -193,8 +193,6 @@ small gaps:
 - `title` of a text and `items`, `keys` and `values` of a dict read
   without a call stay UNKNOWN: a made-up text or dict often stands for
   an object whose data has that name (`book.title`).
-- An error whose type stays the same but whose status differs
-  (`HTTPException(404)` for `403`) is "same error".
 - What a made-up answer decides is not weighed: a finding that needs
   many of them is rated like one that needs one question.
 

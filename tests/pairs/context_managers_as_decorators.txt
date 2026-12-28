@@ -124,8 +124,8 @@ def named():
     return parsed.__name__
 === expect
 m.Job.step: output_changed
-m.fail: same_error output_changed
-m.later: same_error output_changed
+m.fail: output_changed
+m.later: output_changed
 m.parsed: same error_changed
 m.run: output_changed
 m.twice: output_changed

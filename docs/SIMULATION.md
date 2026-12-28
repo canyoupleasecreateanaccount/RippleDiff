@@ -788,11 +788,23 @@ parameter looked up in a container (`HANDLERS[kind]`,
 keys of it, read from the code that fills the container in the module, the
 class body or the constructor. First come the keys of entries the change
 touches: added, removed, written differently, or naming a function or class
-whose code changed. A parameter used as a dict (`p["age"]`, `p.get("name")`, `"k" in p`) gets
-dict shapes with exactly the keys read: all keys present with two value
-sets (a literal the code compares a key with, and its neighbour, come
-first), an empty dict, and dicts each missing one key. A parameter
-annotated with `set[...]`, `frozenset[...]` or `AbstractSet[...]` (a
+whose code changed.
+
+A parameter or a field used as a dict or a list gets values shaped as the
+code reads them (`p["age"]`, `p.get("name")`, `"k" in p`, `for row in
+p["rows"]`, `for k, v in p.items()`), at every depth: for
+`event["issue"]["labels"]` a dict with a dict that has a list. Explore
+follows the value through names, loops, comprehensions, `x or {}`,
+`{**a, **b}` and into the functions of the analyzed code it is handed to.
+What the code does with a value tells its kind: a comparison, a text
+method, arithmetic, the default of `get`, and last its name (`url`,
+`max_items`, `is_open`). The first value has every key; others follow
+with other values (a literal the code compares a key with, and its
+neighbour, first), an empty one, one without each key that is asked for
+with `get` or `in`, some without a needed one, empty lists, and a key
+only one version reads left out before the others. A function with one or
+two parameters gets more of them, each with one key changed alone. A
+parameter annotated with `set[...]`, `frozenset[...]` or `AbstractSet[...]` (a
 frozenset) gets sets with no item, one and two, and a bare `list`,
 `tuple` or `set` containers with items of any kind. The report carries
 the mined values, so exploring in the browser gives the same cases.
@@ -815,6 +827,15 @@ without the attributes the code reads (`node.op` of a `Node`), objects of
 the derived classes that have them are tried. A text the code gives to
 `json.loads` is a JSON text with the keys the code reads from it, `{}`,
 `[]`, or a text from outside.
+
+When most cases fail for want of an attribute that other code sets first
+(`self.client` assigned in `connect()`), the round runs again with a value
+for it, of the kind that code stores. The same holds for an attribute that
+no class of the analyzed code has when the class is made to be combined
+with another: a mixin (`class PicturesMixin`), or a base of a class that
+has a base outside the analyzed code too (`class Page(Titled,
+models.Model)`). It is a value from outside then, and the exploration says
+which attributes were given one.
 
 `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`), with
 `NaN` and `Infinity`, the methods of the type, and all format specs but
@@ -1703,6 +1724,17 @@ index or a name that is not there). An error that comes from an outside
 value of unknown kind is not one: then the case is UNKNOWN or
 `outside_changed`.
 
+Two versions that raise the same type of exception are the same error only
+as far as the exception and what happened before it are. When a `raise` of
+the analyzed code makes it in both, its numbers, booleans and enum members
+are compared (`HTTPException(404)` against `403`, `sys.exit(2)` against
+`1`, attributes the class of the exception sets): another one is a changed
+error. Its text is not compared, since a reworded message is no change of
+behavior. Another state left in an argument before the `raise` is a
+changed output, another call outside before it is `outside_changed`. For
+an error the code does not raise itself (`KeyError` of a missing key) only
+the type counts.
+
 Two results that hold external values are the same when their known parts
 are equal and their external parts came from the same calls with the same
 arguments; they differ when a known part differs; when only the external
@@ -1802,6 +1834,7 @@ occur. Every such case that is not unknown carries `confidence` (`high`,
 |---|---|
 | low | Either version raises an error of a value of the wrong kind (`'int' object has no attribute 'x'`, `string indices must be integers`), which a made-up input or stub value can cause. |
 | medium | A call outside the repository raises an exception in this case (below, "Exceptions of outside calls"); whether it can is not known. |
+| high, medium | A `raise` of each version makes the same type of exception with another number, boolean or enum member in it (a status, an exit code): high, or medium when the case relies on code outside the repository. |
 | low | Only the error changed (not the output), and the case relies on code outside the repository (`external`). |
 | high | The function takes no input, so nothing is made up. |
 | high | The returned value changed and the case does not rely on code outside the repository: no question about an outside value decided it and the result holds none. Results of calls outside the repository may be made up (a stub), but the code asks nothing about them. |

@@ -17,6 +17,7 @@ pub mod explore;
 mod funcs;
 mod guard;
 mod outside;
+mod raised;
 mod settled;
 
 pub(crate) use funcs::ChangedMembers;
@@ -782,6 +783,8 @@ struct SideOutcome {
     /// in `args_after` whose state was known, as the run started (`None`:
     /// their state was not known then).
     built_before: Vec<(String, Option<Value>)>,
+    /// See [`eval::RunResult::raised`].
+    raised: Option<Val>,
     /// See [`eval::RunResult::state_built`].
     state_built: funcs::State,
     /// See [`eval::RunResult::module_state`]; `None`: what is in one is not
@@ -917,6 +920,7 @@ impl SideOutcome {
             stubbed: Vec::new(),
             args_after: Vec::new(),
             built_before: Vec::new(),
+            raised: None,
             state_built: Default::default(),
             module_state: Default::default(),
             module_unknown: BTreeMap::new(),
@@ -1058,6 +1062,7 @@ fn run_side_unguarded(
             stubbed: Vec::new(),
             args_after: Vec::new(),
             built_before: Vec::new(),
+            raised: None,
             state_built: Default::default(),
             module_state: Default::default(),
             module_unknown: BTreeMap::new(),
@@ -1528,6 +1533,7 @@ fn run_side_unguarded(
             .collect(),
         args_after,
         built_before,
+        raised: out.raised,
         state_built,
         module_state,
         module_unknown,
@@ -2484,6 +2490,22 @@ fn paired(
         }
     }
 
+    let both_returned = matches!(
+        (&b.result, &a.result),
+        (Some(Ok(Some(_))), Some(Ok(Some(_))))
+    );
+    // Both raise the same type of exception, each by a statement of the
+    // code: what it holds and what the run left behind are compared, too.
+    let type_of = |reason: &str| reason.split(':').next().map(str::to_owned);
+    let (raised_alike, exception_values) = match (&b.result, &a.result, &b.raised, &a.raised) {
+        (Some(Err(x)), Some(Err(y)), Some(vb), Some(va)) if type_of(x) == type_of(y) => (
+            !alone,
+            raised::other_values((x, vb.as_ref()), (y, va.as_ref())),
+        ),
+        _ => (false, None),
+    };
+    // The object a constructor that raises was making is gone.
+    let discarded = raised_alike && spec.entry.ends_with(".__init__");
     let mut assumptions = Vec::new();
     // Places the versions left values in that may differ.
     let mut left: Vec<(String, Value, Value)> = Vec::new();
@@ -2492,11 +2514,11 @@ fn paired(
     // A function that returned in both versions: what it left in the
     // dicts, lists, sets and objects it was given is part of what it gives
     // back.
-    if rc == Comparison3::Same
-        && matches!(b.result, Some(Ok(Some(_))))
-        && matches!(a.result, Some(Ok(Some(_))))
-    {
+    if rc == Comparison3::Same && (both_returned || raised_alike) {
         for (name, vb) in &b.args_after {
+            if discarded && name == "self" {
+                continue;
+            }
             let Some((_, va)) = a.args_after.iter().find(|(n, _)| n == name) else {
                 continue;
             };
@@ -2607,8 +2629,7 @@ fn paired(
     // So is what it left in module-level names and class attributes.
     if rc == Comparison3::Same
         && !alone
-        && matches!(b.result, Some(Ok(Some(_))))
-        && matches!(a.result, Some(Ok(Some(_))))
+        && (both_returned || raised_alike)
         && let Some((name, vb, va)) = left_in_modules(
             states,
             (&b.state_built, &a.state_built),
@@ -2624,12 +2645,7 @@ fn paired(
             left_difference(&name, &vb, &va, diffs.as_deref())
         ));
     }
-    if rc == Comparison3::Same
-        && !alone
-        && unsure.is_none()
-        && matches!(b.result, Some(Ok(Some(_))))
-        && matches!(a.result, Some(Ok(Some(_))))
-    {
+    if rc == Comparison3::Same && !alone && unsure.is_none() && (both_returned || raised_alike) {
         unsure = [(&b, before), (&a, after)]
             .into_iter()
             .find_map(|(s, env)| {
@@ -2648,11 +2664,7 @@ fn paired(
     // versions surely use outside code differently.
     let mut left_open: Option<(String, funcs::Unproven)> = None;
     // And what it set in outside modules and objects.
-    if rc == Comparison3::Same
-        && !alone
-        && matches!(b.result, Some(Ok(Some(_))))
-        && matches!(a.result, Some(Ok(Some(_))))
-    {
+    if rc == Comparison3::Same && !alone && (both_returned || raised_alike) {
         let places: BTreeSet<&String> = (b.outside_sets.keys())
             .chain(a.outside_sets.keys())
             .collect();
@@ -2871,6 +2883,8 @@ fn paired(
             not_comparable,
             outside_change,
             other_deeds,
+            raised_alike,
+            exception_values,
         },
         comparisons,
         assumptions,

@@ -213,7 +213,7 @@ def home(p):
 === expect
 app.Conn.data: output_changed
 app.Conn.receive: output_changed
-app.auth2: same same_error
+app.auth2: same error_changed
 app.auth: same same_error
 app.chain: output_changed
 app.home: output_changed

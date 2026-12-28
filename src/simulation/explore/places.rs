@@ -96,9 +96,36 @@ pub(super) fn wanted(
     let set = |env: &&dyn SimEnv, p: &str| {
         !stores(*env, p).is_empty() || annotated(*env, p).is_some_and(|ty| ty.contains(':'))
     };
-    places.retain(|p| !given.contains(p) && envs.iter().any(|env| set(env, p)));
+    places.retain(|p| {
+        !given.contains(p) && (envs.iter().any(|env| set(env, p)) || of_another_base(envs, p))
+    });
     let room = MOST.saturating_sub(given.len());
     places.into_iter().take(room).collect()
+}
+
+/// Whether the attribute `place` of a class nothing in the analyzed code
+/// gives it comes from what the class is combined with: it is a mixin by
+/// its name, or a base of a class that has a base outside the code too
+/// (`class Trek(PicturesMixin, models.Model)`).
+fn of_another_base(envs: &[&dyn SimEnv], place: &str) -> bool {
+    let Some((class, name)) = place.rsplit_once('.') else {
+        return false;
+    };
+    let combined = |env: &&dyn SimEnv| {
+        let index = env.enums();
+        class.ends_with("Mixin")
+            || (index.derived_from(class).iter())
+                .filter_map(|c| index.module_record(c))
+                .any(|r| r.opaque.is_some() || r.bases.iter().any(|b| index.body_of(b).is_none()))
+    };
+    let known: Vec<_> = (envs.iter())
+        .filter(|e| e.enums().record_def(class).is_some())
+        .collect();
+    !known.is_empty()
+        && known
+            .iter()
+            .all(|e| !objects::has_attribute(**e, class, name))
+        && known.iter().any(|e| combined(e))
 }
 
 /// What code stores in a place: the expression, and the function it is in.

@@ -82,11 +82,16 @@ pub(super) fn built_objects(
             let ty = ty
                 .or_else(|| infer_from_usage(d, &name))
                 .or_else(|| ctor_param_usage(env, class, d, &name));
-            let values = match ty.as_deref() {
+            let mut values = match ty.as_deref() {
                 _ if object => vec![external_input(&name)],
                 Some(ty) => held_candidates(ty, lits, 3, envs)?,
-                None => candidates(None, lits, 3, envs)?,
+                None => named::candidates_named(None, &name, lits, 4, envs)?,
             };
+            if let Some(shape) = lits.attributes.get(&name).filter(|_| !object) {
+                let ty = ty.as_deref();
+                values = nested::in_front(Some(values), shape, ty, ty, &name, lits, envs, 4)?;
+                values.truncate(4);
+            }
             (!values.is_empty()).then_some((name, values))
         })
         .collect();

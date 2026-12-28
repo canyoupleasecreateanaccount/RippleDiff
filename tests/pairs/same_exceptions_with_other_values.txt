@@ -1,0 +1,177 @@
+Exceptions of one type raised on purpose: a status and what is left behind count, a text does not.
+=== base m.py
+import sys
+
+import requests
+from fastapi import HTTPException
+
+SEEN = []
+
+
+class ApiError(Exception):
+    def __init__(self, text, status=500):
+        super().__init__(text)
+        self.status = status
+
+
+class Box:
+    def __init__(self, size: int):
+        if size < 0:
+            raise ValueError("size")
+        self.size = size
+        self.count = 0
+
+    def take(self, n: int):
+        if n > self.size:
+            raise ValueError("too many")
+        self.count += 1
+        return n
+
+
+def web(n: int):
+    if n > 3:
+        raise HTTPException(status_code=404, detail="none")
+    return n
+
+
+def web_text(n: int):
+    if n > 3:
+        raise HTTPException(status_code=404, detail="none")
+    return n
+
+
+def own(n: int):
+    if n > 3:
+        raise ApiError("bad", status=400)
+    return n
+
+
+def own_default(n: int):
+    if n > 3:
+        raise ApiError("bad")
+    return n
+
+
+def leave(n: int):
+    if n > 3:
+        sys.exit(1)
+    return n
+
+
+def seen(n: int):
+    if n > 3:
+        raise KeyError(n)
+    SEEN.append(n)
+    return n
+
+
+def told(n: int):
+    if n > 3:
+        raise ValueError("big")
+    return n
+
+
+def texts(n: int):
+    if n > 3:
+        raise ValueError(f"{n} is big")
+    return n
+
+
+def wrong_kind(rows, n: int):
+    SEEN.append(n)
+    return rows["a"] + n
+=== head m.py
+import sys
+
+import requests
+from fastapi import HTTPException
+
+SEEN = []
+
+
+class ApiError(Exception):
+    def __init__(self, text, status=500):
+        super().__init__(text)
+        self.status = status
+
+
+class Box:
+    def __init__(self, size: int):
+        self.count = 0
+        if size < 0:
+            raise ValueError("size")
+        self.size = size
+
+    def take(self, n: int):
+        self.count += 1
+        if n > self.size:
+            raise ValueError("too many")
+        return n
+
+
+def web(n: int):
+    if n > 3:
+        raise HTTPException(status_code=403, detail="none")
+    return n
+
+
+def web_text(n: int):
+    if n > 3:
+        raise HTTPException(status_code=404, detail="nothing there")
+    return n
+
+
+def own(n: int):
+    if n > 3:
+        raise ApiError("bad", status=422)
+    return n
+
+
+def own_default(n: int):
+    if n > 3:
+        raise ApiError("bad", 500)
+    return n
+
+
+def leave(n: int):
+    if n > 3:
+        sys.exit(2)
+    return n
+
+
+def seen(n: int):
+    SEEN.append(n)
+    if n > 3:
+        raise KeyError(n)
+    return n
+
+
+def told(n: int):
+    if n > 3:
+        requests.post("https://example.org/alert", json={"n": n})
+        raise ValueError("big")
+    return n
+
+
+def texts(n: int):
+    if n > 3:
+        raise ValueError(f"{n} is too big")
+    return n
+
+
+def wrong_kind(rows, n: int):
+    total = rows["a"] + n
+    SEEN.append(n)
+    return total
+=== expect
+m.Box.__init__: same same_error branch_changed
+m.Box.take: same same_error output_changed branch_changed
+m.leave: same error_changed
+m.own: same error_changed
+m.own_default: same same_error
+m.seen: same output_changed branch_changed
+m.texts: same same_error
+m.told: same outside_changed
+m.web: same error_changed
+m.web_text: same same_error
+m.wrong_kind: same same_error branch_changed

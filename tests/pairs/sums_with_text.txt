@@ -1,0 +1,47 @@
+A sum of an outside value and a text that is not empty is true.
+=== base m.py
+import requests
+
+
+def a(url):
+    name = requests.get(url).text.lower() + "s"
+    if name:
+        return 1
+    return 2
+
+
+def b(url):
+    name = "x" + requests.get(url).text
+    return bool(name)
+
+
+def c(url):
+    name = requests.get(url).text + ""
+    if name:
+        return 1
+    return 2
+=== head m.py
+import requests
+
+
+def a(url):
+    name = requests.get(url).text.lower() + "s"
+    if name:
+        return 1 + 1
+    return 2
+
+
+def b(url):
+    name = "y" + requests.get(url).text
+    return bool(name)
+
+
+def c(url):
+    name = requests.get(url).text + ""
+    if name:
+        return 1 + 1
+    return 2
+=== expect
+m.a: output_changed
+m.b: same
+m.c: same output_changed

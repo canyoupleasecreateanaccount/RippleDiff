@@ -12534,7 +12534,7 @@ fn changed_tests_say_which_checks_changed() {
 /// fails on an unpacking or `len()` of a made-up value.
 #[test]
 fn stubs_of_unpacked_and_measured_results_have_their_shape() {
-    let before = "def load_pair(name):\n    left = globals()[name]\n    return left, len(name)\n\n\ndef read_lines(path):\n    return globals()[path].splitlines()\n\n\ndef use(name, k: int):\n    a, b = load_pair(name)\n    if k > 1:\n        return b + k\n    return k\n\n\ndef count(path, k: int):\n    lines = read_lines(path)\n    return len(lines) + k\n";
+    let before = "def load_pair(name):\n    left = globals()[name]\n    return left, len(name)\n\n\ndef read_lines(source):\n    return globals()[source].splitlines()\n\n\ndef use(name, k: int):\n    a, b = load_pair(name)\n    if k > 1:\n        return b + k\n    return k\n\n\ndef count(source, k: int):\n    lines = read_lines(source)\n    return len(lines) + k\n";
     let after = before
         .replace("    return k\n", "    return k * 2\n")
         .replace("len(lines) + k", "len(lines) + k * 2");
@@ -16131,7 +16131,7 @@ fn changed_lines_only_some_cases_missed_are_reached_too() {
     let before = "def run(spec, level: int):
     level = level + 1
     if level > 3:
-        first, second = spec['pair']
+        first, second = spec['pair' + str(level)]
         return second.start(first, level, 1)
     return level
 ";

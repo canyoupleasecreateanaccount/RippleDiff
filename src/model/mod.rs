@@ -1014,6 +1014,13 @@ pub struct ResultComparison {
     /// they gave the same (not serialized, see `ExploreCase::outside_changed`).
     #[serde(skip)]
     pub other_deeds: Option<String>,
+    /// Both raise the same type of exception by a statement of the code
+    /// (not serialized): `comparison` is of what they left behind.
+    #[serde(skip)]
+    pub raised_alike: bool,
+    /// How those exceptions differ in what they hold.
+    #[serde(skip)]
+    pub exception_values: Option<String>,
 }
 
 #[derive(Serialize, Debug, Clone)]

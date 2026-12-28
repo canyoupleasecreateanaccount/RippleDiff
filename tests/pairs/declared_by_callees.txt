@@ -94,7 +94,7 @@ def opt(p=None):
     return inner(p, ["a"]), 2
 
 === expect
-m.Box.show: same branch_changed error_changed
+m.Box.show: same same_error branch_changed error_changed
 m.opt: same output_changed
 m.outer: same_error output_changed
 m.star: output_changed

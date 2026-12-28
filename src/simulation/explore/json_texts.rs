@@ -81,7 +81,8 @@ pub(super) fn texts(
         parsed.visit_body(&def.body);
         any |= parsed.any;
         for name in &parsed.names {
-            for shape in dict_shapes(&[*def], name, lits, envs) {
+            let shape = nested::of_body(def, name);
+            for shape in nested::values(&shape, None, name, lits, envs, MOST_SHAPES) {
                 if out.len() < MOST_SHAPES
                     && let Some(j) = as_json(&shape)
                 {

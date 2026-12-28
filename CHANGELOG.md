@@ -12,6 +12,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 - A changed `except` clause is run: when no case comes to it, Explore lets a call in the `try` raise what the clause catches, in both versions. An exception that only the new version catches now shows as a changed error, and a clause that does something else with it as a changed result. A scenario can do the same with `"?requests.get()#1 raises requests.Timeout": true`.
 
+- Inputs are shaped as the code reads them, at every depth: for `event["issue"]["labels"]` Explore makes a dict with a dict that has a list, for `row.get("price", 0.0) * n` a number. It follows the value through names, loops, comprehensions and into the functions it is handed to, and does so for parameters, for fields of objects and for JSON texts. Before, only the outer keys were known, and such functions failed with the same error on every input.
+
+- An attribute that no class of the repository has, read by a mixin or by a base of a class that also derives from outside code (`self.attachments` in `class PicturesMixin`), is a value from outside. These methods failed with `AttributeError` in every case.
+
 - [`docs/INTERFACE.md`](docs/INTERFACE.md): what stays the same through every 1.x version (options, exit codes, fields, diagnostic codes, scenario files) and what may change. Every field of the schema has a description.
 
 - More of Python is run, each compared with CPython 3.13:
@@ -66,6 +70,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - `store.get(name, as_obj=False)` does not make a dict of `store`.
   - Sets of values from outside that were made the same way are the same.
   - A method without `self` raises `TypeError` when it is called on an object.
+
+- Two versions that raise the same type of exception are no longer always the "same error": `HTTPException(404)` against `HTTPException(403)`, `sys.exit(2)` against `sys.exit(1)` or another number in an exception of the repository is a changed error, state left in an argument before the `raise` is compared, and so are calls outside before it. Reworded messages stay the same error.
+
+- `name + "s"` with a text from outside is true without a question about it.
 
 - A comparison of a value from outside the analyzed code whose result is used as an object (`mask = scores > 0.5`, then `mask.sum()` or `mask[0]`, as arrays, tensors and data frames give) stays such a value. It was taken as a yes/no question, and the function failed on `True.sum()` in both versions.
 

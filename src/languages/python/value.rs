@@ -3810,6 +3810,54 @@ pub fn outside_init_keyword(o: &Object, name: &str) -> Option<String> {
     })
 }
 
+/// Whether `label` names a sum with a text that is not empty (`(name +
+/// 's')`), which is never empty.
+pub fn is_sum_with_text(label: &str) -> bool {
+    let (mut depth, mut quoted, mut escaped) = (0_i32, false, false);
+    // Where the texts of the outermost brackets begin and end.
+    let mut texts: Vec<(usize, usize)> = Vec::new();
+    for (at, c) in label.char_indices() {
+        if quoted {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '\'' => {
+                    quoted = false;
+                    if let Some(last) = texts.last_mut().filter(|_| depth == 1) {
+                        last.1 = at;
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '\'' => {
+                quoted = true;
+                if depth == 1 {
+                    texts.push((at, at));
+                }
+            }
+            '(' | '[' | '{' | '<' => depth += 1,
+            ')' | ']' | '}' | '>' => {
+                depth -= 1;
+                if depth == 0 && at + 1 != label.len() {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    label.starts_with('(')
+        && depth == 0
+        && texts.iter().any(|(start, end)| {
+            let (before, after) = (&label[..*start], &label[(*end + 1).min(label.len())..]);
+            end - start > 1
+                && (before.ends_with(" + ") && after == ")"
+                    || before == "(" && after.starts_with(" + "))
+        })
+}
+
 /// How a placeholder is named in a question about it.
 pub fn question_label(o: &Object) -> String {
     match o.get(QUESTION_NAME) {

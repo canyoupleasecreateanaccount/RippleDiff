@@ -53,6 +53,8 @@ use sampling::combinations;
 
 mod json_texts;
 mod lookups;
+mod named;
+mod nested;
 mod objects;
 mod places;
 pub mod ran;
@@ -92,6 +94,10 @@ struct Literals {
     unfinished: bool,
     /// Numbers and texts only one version has (see `sided`).
     sided: Vec<Value>,
+    /// The names of the attributes the code reads.
+    reads: BTreeSet<String>,
+    /// How the code reads the dicts and lists that attributes hold.
+    attributes: BTreeMap<String, nested::Shape>,
 }
 
 impl Visitor<'_> for Literals {
@@ -161,6 +167,9 @@ impl Visitor<'_> for Literals {
             if s.len() <= 200 && !self.strs.iter().any(|x| x == s) {
                 self.strs.push(s.to_owned());
             }
+        }
+        if let Expr::Attribute(a) = expr {
+            self.reads.insert(a.attr.id.to_string());
         }
         if let Expr::BytesLiteral(b) = expr {
             let v = Value::Bytes(b.value.bytes().collect());
@@ -1691,12 +1700,30 @@ fn record_fields(
             });
             let mut values = match tag.as_deref() {
                 Some(tag) => held_candidates(tag, lits, 4, envs)?,
-                None => candidates(None, lits, 4, envs)?,
+                None => named::candidates_named(None, &f.name, lits, 4, envs)?,
             };
+            if let Some(shape) = lits.attributes.get(&f.name) {
+                let tag = tag.as_deref();
+                values = nested::compared_first(values, shape);
+                values = nested::in_front(Some(values), shape, tag, tag, &f.name, lits, envs, 4)?;
+                values.truncate(4);
+            }
             if let FieldDefault::Literal(l) = &f.default {
                 let d = Value::from_json_lit(l);
                 values.retain(|v| !v.same(&d));
-                values.insert(0, d);
+                // An empty default says nothing of what the code reads in it.
+                let empty = match &d {
+                    Value::Dict(d) => d.borrow().is_empty(),
+                    Value::List(l) => l.borrow().is_empty(),
+                    Value::None => true,
+                    _ => false,
+                };
+                let read = lits
+                    .attributes
+                    .get(&f.name)
+                    .is_some_and(nested::Shape::is_container);
+                let at = usize::from(empty && read && !values.is_empty());
+                values.insert(at, d);
                 values.truncate(4);
             }
             (!values.is_empty()).then_some(values)
@@ -1791,15 +1818,18 @@ fn record_candidates(
     let base: Vec<Value> = per.iter().map(|c| c[0].clone()).collect();
     let call = made_by_call(class, &def, envs);
     let mut out = vec![make_record(class, &def, base.clone(), call)];
-    for (i, c) in per.iter().enumerate() {
-        for v in c.iter().skip(1) {
-            if out.len() >= cap {
-                return Some(out);
-            }
-            let mut values = base.clone();
-            values[i] = v.clone();
-            out.push(make_record(class, &def, values, call));
-        }
+    // One other value of each field the code reads, then a further one, then
+    // the fields it does not read.
+    let read = |i: usize| lits.reads.contains(&def.fields[i].name);
+    let mut others: Vec<(bool, usize, usize)> = (per.iter().enumerate())
+        .flat_map(|(i, c)| (1..c.len()).map(move |n| (n, i)))
+        .map(|(n, i)| (!read(i), n, i))
+        .collect();
+    others.sort_unstable();
+    for (_, n, i) in others.into_iter().take(cap.saturating_sub(1)) {
+        let mut values = base.clone();
+        values[i] = per[i][n].clone();
+        out.push(make_record(class, &def, values, call));
     }
     Some(out)
 }
@@ -3017,224 +3047,6 @@ fn infer_attribute_usage(def: &StmtFunctionDef, param: &str, attr: &str) -> Opti
     infer_from_usage(&rename_attribute(def, param, attr, &name), &name)
 }
 
-/// Keys a function reads from a parameter used as a dict, with the type
-/// tag each key's value is used as (when that is clear).
-fn dict_keys_read(
-    def: &StmtFunctionDef,
-    param: &str,
-) -> Vec<(String, Option<&'static str>, Vec<Value>)> {
-    struct Keys<'a> {
-        param: &'a str,
-        keys: Vec<(String, Option<&'static str>, Vec<Value>)>,
-    }
-    impl Keys<'_> {
-        /// `p["k"]`, `p.get("k", ...)`, `p.pop("k")`, `p.setdefault("k")`.
-        fn key_of(&self, e: &Expr) -> Option<String> {
-            let is_param = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == self.param);
-            match e {
-                Expr::Subscript(s) if is_param(&s.value) => match s.slice.as_ref() {
-                    Expr::StringLiteral(k) => Some(k.value.to_str().to_owned()),
-                    _ => None,
-                },
-                Expr::Call(c)
-                    if matches!(c.func.as_ref(), Expr::Attribute(a)
-                        if is_param(&a.value) && matches!(a.attr.id.as_str(), "get" | "pop" | "setdefault")) =>
-                {
-                    match c.arguments.args.first() {
-                        Some(Expr::StringLiteral(k)) => Some(k.value.to_str().to_owned()),
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        }
-        fn note(&mut self, key: String, tag: Option<&'static str>) {
-            self.note_with(key, tag, None);
-        }
-        /// A key, its value's type and a literal it is compared with.
-        fn note_with(&mut self, key: String, tag: Option<&'static str>, lit: Option<Value>) {
-            if let Some((_, t, lits)) = self.keys.iter_mut().find(|(k, _, _)| *k == key) {
-                if t.is_none() {
-                    *t = tag;
-                }
-                if let Some(l) = lit
-                    && !lits.iter().any(|x| x.same(&l))
-                {
-                    lits.push(l);
-                }
-            } else if self.keys.len() < MAX_SYNTHESIZED_ATTRS {
-                self.keys.push((key, tag, lit.into_iter().collect()));
-            }
-        }
-    }
-    impl Visitor<'_> for Keys<'_> {
-        fn visit_expr(&mut self, expr: &Expr) {
-            let tag_of_other = |e: &Expr| match e {
-                Expr::StringLiteral(_) | Expr::FString(_) => Some("str"),
-                Expr::NumberLiteral(n) => Some(match n.value {
-                    ruff_python_ast::Number::Float(_) => "float",
-                    _ => "int",
-                }),
-                Expr::BooleanLiteral(_) => Some("bool"),
-                _ => None,
-            };
-            match expr {
-                Expr::Compare(c) => {
-                    let ops: Vec<&Expr> = c.operands.iter().collect();
-                    for (i, e) in ops.iter().enumerate() {
-                        if let Some(k) = self.key_of(e) {
-                            let other = ops
-                                .iter()
-                                .enumerate()
-                                .find(|(j, _)| *j != i)
-                                .map(|(_, o)| *o);
-                            let lit = other.and_then(literal_default);
-                            self.note_with(k, other.and_then(tag_of_other), lit);
-                        }
-                    }
-                    // `"k" in p`
-                    if let [Expr::StringLiteral(k), container] = ops.as_slice()
-                        && matches!(container, Expr::Name(n) if n.id.as_str() == self.param)
-                        && matches!(
-                            c.ops.first(),
-                            Some(ruff_python_ast::CmpOp::In | ruff_python_ast::CmpOp::NotIn)
-                        )
-                    {
-                        self.note(k.value.to_str().to_owned(), None);
-                    }
-                }
-                Expr::BinOp(b) => {
-                    if let Some(k) = self.key_of(&b.left) {
-                        self.note(k, tag_of_other(&b.right));
-                    }
-                    if let Some(k) = self.key_of(&b.right) {
-                        self.note(k, tag_of_other(&b.left));
-                    }
-                }
-                Expr::Call(c) => {
-                    // `p["name"].upper()`: a str.
-                    if let Expr::Attribute(a) = c.func.as_ref()
-                        && let Some(k) = self.key_of(&a.value)
-                    {
-                        let str_method = matches!(
-                            a.attr.id.as_str(),
-                            "upper"
-                                | "lower"
-                                | "strip"
-                                | "split"
-                                | "startswith"
-                                | "endswith"
-                                | "replace"
-                                | "title"
-                        );
-                        self.note(k, str_method.then_some("str"));
-                    }
-                    if let Some(k) = self.key_of(expr) {
-                        self.note(k, None);
-                    }
-                }
-                Expr::Subscript(_) => {
-                    if let Some(k) = self.key_of(expr) {
-                        self.note(k, None);
-                    }
-                }
-                _ => {}
-            }
-            walk_expr(self, expr);
-        }
-    }
-    let mut v = Keys {
-        param,
-        keys: Vec::new(),
-    };
-    v.visit_body(&def.body);
-    v.keys
-}
-
-/// Dicts shaped like a function reads them: all keys with typical values,
-/// with other values, empty, and with each of the first keys missing.
-fn dict_shapes(
-    defs: &[&StmtFunctionDef],
-    param: &str,
-    lits: &Literals,
-    envs: &[&dyn SimEnv],
-) -> Vec<Value> {
-    let mut keys: Vec<(String, Option<&'static str>, Vec<Value>)> = Vec::new();
-    for d in defs {
-        for (k, t, l) in dict_keys_read(d, param) {
-            match keys.iter_mut().find(|(x, _, _)| *x == k) {
-                Some((_, slot, lits)) => {
-                    if slot.is_none() {
-                        *slot = t;
-                    }
-                    lits.extend(l);
-                }
-                None => keys.push((k, t, l)),
-            }
-        }
-    }
-    if keys.is_empty() {
-        return Vec::new();
-    }
-    // Two values per key: from its use, else a str and an int.
-    let per_key: Vec<(String, Vec<Value>)> = keys
-        .iter()
-        .map(|(k, t, compared)| {
-            // A literal the key is compared with, and its neighbour below:
-            // the boundary of the comparison.
-            if let Some(first) = compared.first() {
-                let below = match first {
-                    Value::Int(i) => i.checked_sub(1).map(Value::Int),
-                    Value::Float(f) => Some(Value::Float(f - 1.0)),
-                    _ => compared.get(1).cloned(),
-                };
-                let mut values = vec![first.clone()];
-                values.extend(below);
-                return (k.clone(), values);
-            }
-            let values = match t {
-                Some(tag) => candidates(Some(tag), lits, 3, envs)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|v| !matches!(v, Value::Str(s) if s.is_empty()))
-                    .take(2)
-                    .collect::<Vec<_>>(),
-                None => Vec::new(),
-            };
-            let values = if values.is_empty() {
-                vec![Value::str("x"), Value::Int(1)]
-            } else {
-                values
-            };
-            (k.clone(), values)
-        })
-        .collect();
-    let dict = |pick: &dyn Fn(usize, &[Value]) -> Option<Value>| {
-        Value::dict(
-            per_key
-                .iter()
-                .enumerate()
-                .filter_map(|(i, (k, vs))| pick(i, vs).map(|v| (Value::str(k), v)))
-                .collect(),
-        )
-    };
-    let mut out = vec![
-        dict(&|_, vs| vs.first().cloned()),
-        dict(&|_, vs| vs.get(1).or(vs.first()).cloned()),
-        Value::dict(Vec::new()),
-    ];
-    for missing in 0..per_key.len().min(3) {
-        out.push(dict(&|i, vs| (i != missing).then(|| vs[0].clone())));
-    }
-    let mut unique: Vec<Value> = Vec::new();
-    for v in out {
-        if !unique.iter().any(|x| x.same(&v)) {
-            unique.push(v);
-        }
-    }
-    unique
-}
-
 /// `min(a, b)` and `max(a, b)`, which compare their arguments; with one
 /// argument they iterate it.
 fn compares_arguments(c: &ast::ExprCall) -> bool {
@@ -3952,7 +3764,11 @@ fn name_outside_changes(e: &mut Exploration) {
         if let Some(what) = c.other_deeds.take() {
             c.outside_changed = true;
             c.difference = Some(what);
-            e.counts.same -= 1;
+            if std::mem::take(&mut c.same_error) {
+                e.counts.same_error -= 1;
+            } else {
+                e.counts.same -= 1;
+            }
             e.counts.outside_changed += 1;
             e.counts.external += u32::from(!c.external);
             c.external = true;
@@ -6094,6 +5910,8 @@ fn explore_round(
         built: changed.map_or_else(Default::default, |c| c.built.clone()),
         unfinished,
         sided: Vec::new(),
+        reads: BTreeSet::new(),
+        attributes: nested::of_attributes(&[after, before], &[entry.to_owned()]),
     };
     let mut clocks: BTreeSet<String> = BTreeSet::new();
     let mut functions: BTreeSet<String> = BTreeSet::new();
@@ -6318,18 +6136,20 @@ fn explore_round(
                         let generated = if object || any_inputs && !reach::finite(ty.as_deref()) {
                             Some(vec![external_input(&pname)])
                         } else {
-                            candidates(ty.as_deref(), &lits, 4, &[after, before]).or_else(|| {
+                            let envs: [&dyn SimEnv; 2] = [after, before];
+                            let ty = ty.as_deref();
+                            named::candidates_named(ty, &pname, &lits, 4, &envs).or_else(|| {
                                 // A function or an object from outside the
                                 // analyzed code (`on_save: Callable[[str],
                                 // None]`, `session: AsyncClient`), as for the
                                 // entry's own parameters. One with a default
                                 // keeps that.
-                                if ty.as_deref().is_none_or(|t| !t.ends_with("Callable"))
+                                if ty.is_none_or(|t| !t.ends_with("Callable"))
                                     && pd.default.is_some()
                                 {
                                     return None;
                                 }
-                                let (nullable, label) = opaque_class(ty.as_deref()?)?;
+                                let (nullable, label) = opaque_class(ty?)?;
                                 let label = match label.as_str() {
                                     "Callable" => &pname,
                                     _ => &label,
@@ -6672,17 +6492,35 @@ fn explore_round(
             dims.push((name.clone(), "input", vec![external_input(name)]));
             continue;
         }
-        let mut generated =
-            candidates(ty.as_deref(), &lits, MAX_VALUES_PER_INPUT, &[after, before]);
+        let mut generated = named::candidates_named(
+            ty.as_deref(),
+            name,
+            &lits,
+            MAX_VALUES_PER_INPUT,
+            &[after, before],
+        );
         // A dict read by key (`d["name"]`, `d.get("age")`): dicts with
         // exactly those keys, then each one left out.
-        if ty.as_deref().is_none_or(|t| t.starts_with("dict:")) {
-            let shapes = dict_shapes(&entry_defs, name, &lits, &[after, before]);
-            if !shapes.is_empty() {
-                let mut all = shapes;
-                all.extend(generated.unwrap_or_default());
-                generated = Some(all);
-            }
+        if (ty.as_deref()).is_none_or(|t| {
+            let t = t.strip_prefix("optional:").unwrap_or(t);
+            t.starts_with("dict:") || t.starts_with("list:")
+        }) {
+            let envs: [&dyn SimEnv; 2] = [after, before];
+            let shape = nested::of_parameter(&envs, entry, name);
+            let declared = entry_defs.first().and_then(|d| {
+                let p = d.parameters.iter().find(|p| p.name().as_str() == name)?;
+                let env = [after, before]
+                    .into_iter()
+                    .find(|e| e.function(entry).is_some())?;
+                telling(annotation_type(env, env.module_of(entry)?, p.annotation()))
+            });
+            let ty = ty.as_deref();
+            let declared = declared.as_deref();
+            let most = match params.len() {
+                1 | 2 => nested::VALUES_ALONE,
+                _ => nested::VALUES,
+            };
+            generated = nested::in_front(generated, &shape, ty, declared, name, &lits, &envs, most);
         }
         // `text: str` read as JSON.
         if let Some(all) = &mut generated
@@ -7884,9 +7722,14 @@ fn explore_round(
         // different outside calls say nothing about each other; one that
         // rests on none is certain, and the other is compared with it.
         let outcomes_compare = !split_past_assumptions || certain.0 || certain.1;
+        // One type of exception, raised on purpose in both: a status it
+        // holds decides, then what the runs left behind.
+        let other_exception =
+            !incomplete && outcomes_compare && run.result.exception_values.is_some();
         let output_changed = !incomplete
             && outcomes_compare
-            && returned
+            && !other_exception
+            && (returned || run.result.raised_alike)
             && run.result.comparison == Comparison3::Different;
         // The exception type, not its message, decides an error change; a
         // version where the function is absent or unknown is not compared.
@@ -7898,7 +7741,7 @@ fn explore_round(
             && outcomes_compare
             && match (run.before.status, run.after.status) {
                 (RunStatus::Error, RunStatus::Error) => {
-                    exc_type(&run.before.reason) != exc_type(&run.after.reason)
+                    other_exception || exc_type(&run.before.reason) != exc_type(&run.after.reason)
                 }
                 (RunStatus::Error, _) | (_, RunStatus::Error) => true,
                 _ => false,
@@ -7907,6 +7750,7 @@ fn explore_round(
             || (run.before.status == RunStatus::Error
                 && run.after.status == RunStatus::Error
                 && !error_changed
+                && !output_changed
                 && outcomes_compare
                 && !incomplete);
         // The outcome was reached past code outside the repository.
@@ -8050,7 +7894,10 @@ fn explore_round(
             }
             None => (inputs, Vec::new(), field_values, stub_values),
         };
-        let difference = outside_change.clone().or(difference);
+        let difference = outside_change
+            .clone()
+            .or_else(|| (other_exception.then(|| run.result.exception_values.clone())).flatten())
+            .or(difference);
         let mut case = ExploreCase {
             inputs,
             then_call,
@@ -8068,7 +7915,7 @@ fn explore_round(
             external,
             outside_changed: outside_change.is_some(),
             difference,
-            other_deeds: same
+            other_deeds: (same || same_error && run.result.raised_alike)
                 .then(|| run.result.other_deeds.clone())
                 .flatten()
                 .map(|text| match module {
@@ -8336,6 +8183,15 @@ fn confidence(
         (
             Confidence::Medium,
             "the versions differ where a call outside the repository raises an exception; whether that call can raise it is not known",
+        )
+    } else if case.error_changed && run.result.exception_values.is_some() {
+        (
+            if case.external {
+                Confidence::Medium
+            } else {
+                Confidence::High
+            },
+            "a statement of each version raises this exception, with another value in it",
         )
     } else if case.error_changed && !case.output_changed && case.external {
         (
@@ -9286,6 +9142,7 @@ mod tests {
             built: Default::default(),
             unfinished: false,
             sided: Vec::new(),
+            ..Literals::default()
         };
         let check = |tag: &str, ty: &str| {
             let values = candidates(Some(tag), &lits, 6, &[]).unwrap_or_else(|| panic!("{tag}"));
@@ -9339,6 +9196,7 @@ mod tests {
             built: Default::default(),
             unfinished: false,
             sided: Vec::new(),
+            ..Literals::default()
         };
         let ints = candidates(Some("int"), &lits, 10, &[]).unwrap();
         for v in [9, 10, 11, 500, 501] {

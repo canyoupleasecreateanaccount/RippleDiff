@@ -1,0 +1,177 @@
+Addresses a constructor checks (the default of the code is tried first, not the other
+texts it holds), `asyncio.TimeoutError` as the builtin it is, `super().__doc__`,
+`fromkeys` on a dict and of `OrderedDict`.
+=== base m.py
+import asyncio
+import collections
+import enum
+from urllib.parse import urlsplit
+
+HEADERS = {"Accept-Language": "en", "Content-Type": "json", "User-Agent": "x"}
+DEFAULT = "http://localhost:5001"
+
+
+class BadUrl(Exception):
+    pass
+
+
+def check(base_url: str) -> str:
+    url = (base_url or "").strip()
+    parts = urlsplit(url)
+    if not (parts.scheme in ("http", "https") and bool(parts.hostname)):
+        raise BadUrl(f"invalid base URL {url!r}, for example http://localhost:5001")
+    return url.rstrip("/")
+
+
+class Client:
+    def __init__(self, base_url=DEFAULT, token=""):
+        self.base_url = check(base_url)
+        self.token = token
+        self.headers = dict(HEADERS)
+
+    def __repr__(self):
+        return f"Client({self.base_url}, {bool(self.token)})"
+
+
+def kind(e: Exception):
+    try:
+        raise AttributeError("x")
+    except asyncio.TimeoutError:
+        return 1
+    except Exception as err:
+        if isinstance(err, asyncio.TimeoutError):
+            return 2
+        if isinstance(err, asyncio.CancelledError):
+            return 3
+        return 4
+
+
+class Chart:
+    """A chart."""
+
+    def __init__(self, n):
+        self.n = n
+
+
+class Sum(Chart):
+    __doc__ = Chart.__doc__
+
+    def __init__(self, n):
+        super().__init__(n)
+        self.about = super().__doc__, self.__doc__
+
+
+def about(n: int):
+    return Sum(n).about, n
+
+
+class Op(enum.Enum):
+    A = "alpha"
+    B = "beta"
+
+
+class Gate:
+    @staticmethod
+    def alpha(x):
+        return x
+
+
+def by_name(x: int):
+    return getattr(Gate, "alpha")(x), getattr(Gate, Op.A.value)(x), x
+
+
+KEYS = ["a", "b"]
+
+
+def from_keys(n: int):
+    return dict.fromkeys(KEYS, n), type({}).fromkeys(KEYS), {}.fromkeys(KEYS, n), collections.OrderedDict.fromkeys(KEYS, n)
+=== head m.py
+import asyncio
+import collections
+import enum
+from urllib.parse import urlsplit
+
+HEADERS = {"Accept-Language": "en", "Content-Type": "json", "User-Agent": "x"}
+DEFAULT = "http://localhost:5001"
+
+
+class BadUrl(Exception):
+    pass
+
+
+def check(base_url: str) -> str:
+    url = (base_url or "").strip()
+    parts = urlsplit(url)
+    if not (parts.scheme in ("http", "https") and bool(parts.hostname)):
+        raise BadUrl(f"invalid base URL {url!r}, for example http://localhost:5001")
+    return url.rstrip("/")
+
+
+class Client:
+    def __init__(self, base_url=DEFAULT, token=""):
+        self.base_url = check(base_url)
+        self.token = token
+        self.headers = dict(HEADERS)
+
+    def __repr__(self):
+        return f"Client[{self.base_url}, {bool(self.token)})"
+
+
+def kind(e: Exception):
+    try:
+        raise AttributeError("x")
+    except asyncio.TimeoutError:
+        return 1
+    except Exception as err:
+        if isinstance(err, asyncio.TimeoutError):
+            return 2
+        if isinstance(err, asyncio.CancelledError):
+            return 3
+        return 5
+
+
+class Chart:
+    """A chart."""
+
+    def __init__(self, n):
+        self.n = n
+
+
+class Sum(Chart):
+    __doc__ = Chart.__doc__
+
+    def __init__(self, n):
+        super().__init__(n)
+        self.about = super().__doc__, self.__doc__
+
+
+def about(n: int):
+    return Sum(n).about, n + 1
+
+
+class Op(enum.Enum):
+    A = "alpha"
+    B = "beta"
+
+
+class Gate:
+    @staticmethod
+    def alpha(x):
+        return x
+
+
+def by_name(x: int):
+    return getattr(Gate, "alpha")(x), getattr(Gate, Op.A.value)(x), x + 1
+
+
+KEYS = ["a", "b"]
+
+
+def from_keys(n: int):
+    return dict.fromkeys(KEYS, n), type({}).fromkeys(KEYS), {}.fromkeys(KEYS, n + 1), collections.OrderedDict.fromkeys(KEYS, n)
+=== expect
+m.Client.__repr__: output_changed
+m.about: output_changed
+m.by_name: output_changed
+m.from_keys: output_changed
+m.kind: output_changed

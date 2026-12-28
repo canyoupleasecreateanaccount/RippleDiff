@@ -177,8 +177,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   value from outside, as before. Explore gives a parameter passed to
   `urlsplit` or `urlparse` text only, and code that splits URLs the URLs
   its docstrings show (`qbittorrent+http://user:pw@127.0.0.1:8080`, at
-  most three), else `https://example.com/path?q=1` when the code has no
-  URL of its own, and the host names it compares against as URLs too
+  most three), else the URL the code itself holds
+  (`DEFAULT = "http://localhost:5001"`), else `https://example.com/path?q=1`,
+  and the host names it compares against as URLs too
   (`"api.example.com"` also as `"https://api.example.com/"`).
 - An attribute of an object assigned a value the run does not know is
   unknown only where something reads it (also through `getattr`, a call
@@ -192,7 +193,12 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   "_MEIPASS", None)` give the default),
   `sys.maxsize` is 2**63-1, and the environment starts empty:
   `os.environ` is a dict without keys (what the run stores in it is kept
-  for the rest of the run) and `os.getenv(key, default)` reads it.
+  for the rest of the run) and `os.getenv(key, default)` reads it. The stub
+  `"?os.environ['BUCKET'] is set": true` puts a variable there, whose text
+  is a value from outside. Explore does so when every case fails without
+  the variables the code asks for (`sys.exit(1)` where `BUCKET` is not
+  set), and for a changed line that no case reaches without them; a note
+  names them.
   `string` constants (`ascii_letters`, `digits`, `punctuation`, ...).
 - `inspect.isclass`, `isfunction`, `ismethod`, `isroutine`,
   `iscoroutinefunction`, `isgeneratorfunction`, `isasyncgenfunction`,
@@ -213,7 +219,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   build the same object, the other version with its default. An argument
   only one version takes and that version requires goes to that version
   alone, with the note `input "self" is built without 'x', which the
-  constructor of m.C does not take in this version`.
+  constructor of m.C does not take in this version`. A field of a
+  dataclass or a named tuple that only one version has goes to that
+  version alone in the same way.
 - Inherited methods, fields and abstract methods follow Python's method
   resolution order (C3) over the classes of the analyzed code. Explore
   builds `self` for a method of an abstract class from the nearest
@@ -380,10 +388,15 @@ the analyzed code that the run cannot apply (a click command,
 what the decorator adds around it; the run says so in its diagnostics. A
 call of such a function from the analyzed code runs it as written too,
 except behind a decorator that chooses among functions (`dispatch` in its
-name). What stays unknown is
-a generator function behind such a decorator (`@asyncio.coroutine`,
-`@types.coroutine`): the decorator changes how it is called, and the
-generator object it gives as written is not what its callers get.
+name). `@asyncio.coroutine` and `@types.coroutine` make a coroutine
+function of a generator function, as in the Python versions that have
+them. Any other generator function behind such a decorator
+(`@pytest.hookimpl(hookwrapper=True)`, `@defer.inlineCallbacks`) runs as
+written when Explore calls it, and what is sent into its `yield` is a
+value from outside, `<external @defer.inlineCallbacks sends into
+yield()#1>`; `returnValue(x)` of Twisted is its `return x`. A call of it
+from other code stays unknown: what the decorator gives its callers is not
+the generator.
 
 `raise helper(...)`, where `helper` is a function of the analyzed code,
 calls it and raises the exception it returns; an exception it cannot name
@@ -607,7 +620,17 @@ may change are as the import leaves them, and are asked about when they
 cannot be computed; the others keep what the constructor gave them. Every
 attribute counts as changed when the object is used at import in another
 way (`register(pool)`, `with pool:`), or when one of those methods passes
-`self` on. The report
+`self` on. So does a class attribute that a method of the class sets on
+the way (`cls.only = super().__new__(cls)`, `cls.only.start()`).
+
+An import that raises on the way (`sys.exit(1)` in the constructor of a
+module-level object, for want of a variable of the environment) leaves
+nothing it stored on classes: a read of such an attribute is unknown, with
+the name of what could not be computed, and no `AttributeError`.
+`globals().update({"LIMIT": 3})` binds names of the module, and an
+`update()` with a mapping from outside may bind any name nothing else
+binds: it is a value from outside.
+The report
 bundle carries the modules those expressions need.
 
 A class defined inside a function is a class of the analyzed code with
@@ -718,8 +741,16 @@ real file format), the object is what the rest of the constructor makes:
 a statement that raises or cannot be run is passed over, and an attribute
 it would have set is a value from outside (`self.rows`), the same one in
 both versions. A note says so. The same is done when it fails only once
-the questions it asks about outside values are answered. What the class's
-own `__new__` sets counts as set by the constructor. An attribute left without a value in only
+the questions it asks about outside values are answered. And it is done
+when the constructors of the two versions need different arguments
+(`Handler(name, enable_worker)` before the change, `Handler(name, config)`
+after it), so that no single call makes both objects: each is made without
+what only its version takes, and `self.enable_worker`, which both set from
+that, is the same value from outside in both. What the class's
+own `__new__` sets counts as set by the constructor. A dataclass whose
+`__post_init__` refuses the values keeps them in its fields. A change shown
+only on such an object is of medium confidence at most, since nothing says
+that the object can be there. An attribute left without a value in only
 one of the versions makes the case UNKNOWN. This is not done for a
 constructor that turns its arguments away before its body runs, for one
 that always raises (`raise NotImplementedError` at its top level), nor for
@@ -738,7 +769,9 @@ fails on every input (`'NoneType' object has no attribute 'predict'`).
 When most cases fail this way in both versions, Explore runs them again
 with a value in such a place: what the analyzed code stores there, an
 object of the class it makes or the annotation names, a literal, or an
-outside value when neither tells. An attribute that is only ever set to
+outside value when neither tells. A class with a base from outside, whose
+framework calls the method that sets the attributes (`setup(path)`), counts
+too. An attribute that is only ever set to
 `None` gets `None`, and the attributes one method sets (`init(request)`
 that callers run after the constructor) get values together. That is kept
 when more cases come to an end, or as many with more of the changed lines;
@@ -1097,7 +1130,9 @@ does not finish within a step allowance is unknown. A generator that
 raises `StopIteration` (also from `next()` on an exhausted iterator)
 raises `RuntimeError: generator raised StopIteration` instead (PEP 479).
 What a generator returns is the value of `yield from` and of the
-`StopIteration` at its end. `send(x)` is `next()` for a generator that does
+`StopIteration` at its end. It belongs to the result of a function that
+gives a generator (`<generator object f> yielding 1, then returning 2`),
+and two generators that return different values differ. `send(x)` is `next()` for a generator that does
 not use what it is sent; `send()` to one that does (`x = yield`), `throw()`,
 and `send()` to a coroutine end the run as UNKNOWN. Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
@@ -1795,6 +1830,11 @@ behavior. Another state left in an argument before the `raise` is a
 changed output, another call outside before it is `outside_changed`. For
 an error the code does not raise itself (`KeyError` of a missing key) only
 the type counts.
+
+An outside value compared with an object by its fields (`node in
+store.nodes()` with a dataclass `Node`) is asked about with the fields
+written out (`?m.Node(name='42', args=()) in store.nodes()#1`), so another
+value of a field is another question.
 
 Two results that hold external values are the same when their known parts
 are equal and their external parts came from the same calls with the same

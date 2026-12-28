@@ -796,6 +796,14 @@ impl RecordDef {
     pub fn own_init(&self) -> bool {
         self.kind == RecordKind::Dataclass && !self.attrs && self.methods.contains_key("__init__")
     }
+
+    /// The method a generated constructor calls once the fields are set.
+    pub fn post_init(&self) -> &'static str {
+        match self.attrs {
+            true => "__attrs_post_init__",
+            false => "__post_init__",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -817,12 +825,21 @@ fn attrs_style(decorator: &str) -> Option<AttrsStyle> {
     })
 }
 
-/// A fresh value of a default factory (`list`, `dict`, ..., or a lambda
-/// returning a literal).
+/// `list` of `list[str]`: called, a class with its type arguments makes
+/// what the class makes.
+fn without_items(factory: &Expr) -> &Expr {
+    match factory {
+        Expr::Subscript(s) => &s.value,
+        other => other,
+    }
+}
+
+/// A fresh value of a default factory (`list`, `dict[str, int]`, ..., or a
+/// lambda returning a literal).
 fn factory_lit(factory: &Expr) -> Option<Lit> {
     Some(match factory {
         Expr::Lambda(l) if l.parameters.is_none() => literal(&l.body)?,
-        factory => match dotted(factory)?.as_slice() {
+        factory => match dotted(without_items(factory))?.as_slice() {
             ["list"] => Lit::List(Vec::new()),
             ["dict"] => Lit::Dict(Vec::new()),
             ["tuple"] => Lit::Tuple(Vec::new()),
@@ -4569,7 +4586,7 @@ impl EnumIndex {
         }
         // An import or a `def` or class of this module (builtins such as
         // `set` are not resolved, and stay not known).
-        self.resolve(module, &dotted(factory)?)
+        self.resolve(module, &dotted(without_items(factory))?)
             .map(FieldDefault::Factory)
     }
 

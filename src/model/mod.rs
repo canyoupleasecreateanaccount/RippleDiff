@@ -639,6 +639,9 @@ pub struct SideRun {
     /// calls.
     #[serde(skip)]
     pub may_raise: Vec<String>,
+    /// Variables of the environment the run read and did not find.
+    #[serde(skip)]
+    pub not_set: Vec<String>,
 }
 
 /// A plain value looked up in a container (`HANDLERS[kind]`, `kind in
@@ -1158,6 +1161,9 @@ pub struct ExploreCase {
     /// [`SideRun::may_raise`] of both versions.
     #[serde(skip)]
     pub may_raise: Vec<String>,
+    /// [`SideRun::not_set`] of both versions.
+    #[serde(skip)]
+    pub not_set: Vec<String>,
     /// How far a changed output or error can be trusted, for cases that
     /// have one (docs/SIMULATION.md, "Confidence of a finding").
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1334,7 +1340,10 @@ fn gen_repr(
     }
     let then = if rest.is_empty() { " " } else { ", then " };
     match &g.end {
-        GenEnd::Done => {}
+        GenEnd::Done => match &g.returned {
+            None | Some(crate::languages::python::value::Value::None) => {}
+            Some(v) => out.push_str(&format!("{then}returning {v}")),
+        },
         GenEnd::Raise(ty, msg) if msg.is_empty() => out.push_str(&format!("{then}raising {ty}")),
         GenEnd::Raise(ty, msg) => out.push_str(&format!("{then}raising {ty}: {msg}")),
         GenEnd::Unknown(_) => out.push_str(&format!("{then}unknown")),

@@ -16,7 +16,7 @@ use super::{
     receiver, telling,
 };
 use crate::languages::python::enums::dotted;
-use crate::languages::python::eval::{SimEnv, literal_default};
+use crate::languages::python::eval::{OUTSIDE_BASE_MISUSE, SimEnv, literal_default};
 use crate::languages::python::value::{NewVal, Value};
 use crate::model::{CaseResult, Exploration, ExploreCase, RunStatus, SideRun};
 
@@ -52,15 +52,25 @@ pub(super) fn note(runs: [&SideRun; 2]) {
     }
 }
 
-/// The class and attribute of `'Trainer' object has no attribute 'model'`.
+/// The class and attribute of `'Trainer' object has no attribute 'model'`:
+/// the error a run ended with, or what it stopped at because a base class
+/// from outside may have the attribute.
 fn missing(error: &str) -> Option<(&str, &str)> {
-    let rest = error.strip_prefix("AttributeError: '")?;
+    let rest = match error.strip_prefix("AttributeError: '") {
+        Some(rest) => rest,
+        None => error
+            .rsplit_once(OUTSIDE_BASE_MISUSE)?
+            .1
+            .strip_prefix("'")?,
+    };
     let (class, rest) = rest.split_once("' object has no attribute '")?;
-    Some((class, rest.strip_suffix('\'')?))
+    Some((class, rest.split_once('\'')?.0))
 }
 
 fn error(r: &CaseResult) -> Option<&str> {
+    let stopped = |why: &&str| r.status == RunStatus::Unknown && missing(why).is_some();
     exception_of(r.status, r.reason.as_deref(), r.result.as_ref())
+        .or_else(|| r.reason.as_deref().filter(stopped))
 }
 
 /// Whether most cases of `e` fail for want of a value some place has to

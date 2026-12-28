@@ -1135,9 +1135,12 @@ impl Cx<'_> {
                             |g: &value::GenState| g.items[g.pos.min(g.items.len())..].to_vec();
                         let ends = g.end.is_like(&h.end);
                         match self.all(&rest(&g), &rest(&h), depth)? {
-                            true if ends => Some(true),
-                            _ => Some(false),
+                            true if ends => {}
+                            _ => return Some(false),
                         }
+                        // What `yield from` gives, and a decorator that
+                        // drives the generator.
+                        self.same(g.returned.as_ref()?, h.returned.as_ref()?, depth + 1)
                     }
                     (
                         Some(value::Lazy::Count { next: a, step: b }),

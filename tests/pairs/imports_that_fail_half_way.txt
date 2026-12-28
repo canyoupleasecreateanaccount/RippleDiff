@@ -1,0 +1,87 @@
+A class whose only object sets the class up at import time, and stops the import without a variable of the environment.
+=== base m.py
+import os
+import sys
+
+
+class Broker:
+    def __new__(cls):
+        if not hasattr(cls, "instance"):
+            cls.instance = super(Broker, cls).__new__(cls)
+            cls.instance.start()
+        return cls.instance
+
+    @classmethod
+    def start(cls):
+        cls.bucket = os.environ.get("BUCKET")
+        if cls.bucket is None:
+            sys.exit(1)
+        cls.meta = [1]
+
+    @classmethod
+    def get(cls, k):
+        return cls.meta[0]
+
+
+class Artifact:
+    broker = Broker()
+
+
+HELD = Broker()
+
+
+def a(x: int):
+    return Artifact.broker.get(x), x
+
+
+def b(x: int):
+    return HELD.get(x), x
+
+
+def c(x: int):
+    return Artifact().broker.get(x), x
+=== head m.py
+import os
+import sys
+
+
+class Broker:
+    def __new__(cls):
+        if not hasattr(cls, "instance"):
+            cls.instance = super(Broker, cls).__new__(cls)
+            cls.instance.start()
+        return cls.instance
+
+    @classmethod
+    def start(cls):
+        cls.bucket = os.environ.get("BUCKET")
+        if cls.bucket is None:
+            sys.exit(1)
+        cls.meta = [1]
+
+    @classmethod
+    def get(cls, k):
+        return cls.meta[0]
+
+
+class Artifact:
+    broker = Broker()
+
+
+HELD = Broker()
+
+
+def a(x: int):
+    return Artifact.broker.get(x), x + 1
+
+
+def b(x: int):
+    return HELD.get(x), x + 1
+
+
+def c(x: int):
+    return Artifact().broker.get(x), x + 1
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed

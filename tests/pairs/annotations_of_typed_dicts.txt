@@ -1,0 +1,91 @@
+`__annotations__` of a `TypedDict` and of a class whose base is outside the
+analyzed code, and fields made by a class with type arguments.
+=== base m.py
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import TypedDict
+
+from settings import TypedConfig
+
+
+class Base(TypedDict):
+    model: str
+
+
+class Options(Base, total=False):
+    size: int
+    log: "list[str]"
+
+
+class Config(TypedConfig):
+    name: str
+    port: int = 1
+
+
+@dataclass
+class Seen:
+    names: list[str] = field(default_factory=list[str])
+    counts: dict[str, int] = field(default_factory=dict[str, int])
+    words: Counter[str] = field(default_factory=Counter[str])
+
+
+def invalid(options: dict) -> list:
+    return sorted(set(options) - set(Options.__annotations__.keys()))
+
+
+def names():
+    return [*Options.__annotations__, *Config.__annotations__]
+
+
+def count(word: str):
+    seen = Seen()
+    seen.names.append(word)
+    seen.counts[word] = 1
+    seen.words[word] += 1
+    return seen.names, seen.counts, seen.words
+=== head m.py
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import TypedDict
+
+from settings import TypedConfig
+
+
+class Base(TypedDict):
+    model: str
+
+
+class Options(Base, total=False):
+    size: int
+    log: "list[str]"
+    depth: int
+
+
+class Config(TypedConfig):
+    name: str
+    port: int = 1
+
+
+@dataclass
+class Seen:
+    names: list[str] = field(default_factory=list[str])
+    counts: dict[str, int] = field(default_factory=dict[str, int])
+    words: Counter[str] = field(default_factory=Counter[str])
+
+
+def invalid(options: dict) -> list:
+    return sorted(set(options) - set(Options.__annotations__.keys()))
+
+
+def names():
+    return [*Options.__annotations__, *Config.__annotations__]
+
+
+def count(word: str):
+    seen = Seen()
+    seen.names.append(word)
+    seen.counts[word] = 1
+    seen.words[word] += 2
+    return seen.names, seen.counts, seen.words
+=== expect
+m.count: output_changed

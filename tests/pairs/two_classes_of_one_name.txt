@@ -1,0 +1,45 @@
+Attributes a method sets that the framework calls, on a class with the name of another one that has a base from outside.
+=== base m.py
+from agents import base
+
+
+class Plain:
+    def setup(self, path: str):
+        self.path = path
+        self.initialized = False
+        self.count = 3
+
+
+class Outer:
+    class Agent(base.Autonomous):
+        pass
+
+
+class Agent(Plain):
+    def run_step(self, x: int):
+        if not self.initialized:
+            self.count = self.count + 1
+        return self.count + x
+=== head m.py
+from agents import base
+
+
+class Plain:
+    def setup(self, path: str):
+        self.path = path
+        self.initialized = False
+        self.count = 3
+
+
+class Outer:
+    class Agent(base.Autonomous):
+        pass
+
+
+class Agent(Plain):
+    def run_step(self, x: int):
+        if not self.initialized:
+            self.count = self.count + 2
+        return self.count + x
+=== expect
+m.Agent.run_step: output_changed

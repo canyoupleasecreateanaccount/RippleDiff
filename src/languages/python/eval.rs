@@ -36,6 +36,7 @@ mod copies;
 mod decimals;
 mod dispatching;
 mod dynamic;
+pub mod environ;
 mod func_attrs;
 mod generators;
 mod global_names;
@@ -605,6 +606,8 @@ pub struct RunResult {
     pub changed_ran: std::collections::BTreeSet<u32>,
     /// See [`crate::model::SideRun::may_raise`].
     pub may_raise: Vec<String>,
+    /// See [`crate::model::SideRun::not_set`].
+    pub not_set: Vec<String>,
     /// Orders given to the items of outside values.
     pub orders: Vec<orders::Order>,
     /// What those questions mean, where it is plain (see
@@ -740,6 +743,9 @@ struct Frame<'a> {
     watch: Option<u64>,
     /// The `with` statement this `@contextmanager` generator serves.
     cm: Option<usize>,
+    /// The function is a coroutine written as a generator
+    /// (`@asyncio.coroutine`): its `yield from` awaits.
+    awaits: bool,
 }
 
 /// A function of the analyzed code whose run stopped before its end while
@@ -839,6 +845,7 @@ impl<'s> Frame<'s> {
             watch: None,
             cm: None,
             class_body: None,
+            awaits: false,
         }
     }
 }
@@ -904,6 +911,8 @@ pub struct Interp<'s> {
     changed_ran: std::collections::BTreeSet<u32>,
     /// What outside calls raise, and what they could.
     raising: raising::Raising,
+    /// See [`environ`].
+    environ: environ::Environ,
     orders_given: Vec<orders::Order>,
     /// Inputs to call what the entry returns with, one call after another
     /// (see [`Interp::then_call`]).
@@ -1091,6 +1100,9 @@ pub struct Interp<'s> {
     /// `with` statement: the function and its arguments, taken when a
     /// `with` enters the manager.
     deferred_cms: Vec<Option<DeferredCm>>,
+    /// What the module gives `globals().update(...)`, by the module and
+    /// where the call is.
+    spread_names: HashMap<(String, u32), Val>,
     /// The hook the next generator call runs with.
     cm_pending: Option<usize>,
     /// The object a call in a `with` item is made on, evaluated already to
@@ -1159,6 +1171,18 @@ pub struct Interp<'s> {
     member_values: HashMap<String, Val>,
     /// Module names whose expression is being computed (cycle guard).
     module_init: HashSet<String>,
+    /// What the class attributes assigned so far were before, in the order
+    /// of the assignments: a value whose computation fails at import time
+    /// leaves none of them (see `undo_class_stores`).
+    class_journal: Vec<(String, Option<Val>)>,
+    /// The first value whose computation failed at import time, and the
+    /// exception: attributes the classes of the code lack may be set there.
+    import_failed: Option<String>,
+    /// The entry, a generator function behind a decorator from outside,
+    /// and the text of the decorator: who iterates it may send values in.
+    fed: Option<(String, String)>,
+    /// What `returnValue()` was called with last.
+    return_value: Option<Value>,
     /// What a module name is bound to once its module is imported, where
     /// conditions of the import choose among definitions
     /// (`Interp::target_at_import`).
@@ -2184,6 +2208,48 @@ impl<'s> Interp<'s> {
         v
     }
 
+    /// The value of a name that a statement `globals().update(load("a.yml"))`
+    /// of the module binds: an entry of the dict it gives.
+    fn spread_name(&mut self, f: &Frame<'s>, name: &str, depth: usize) -> R<Option<Value>> {
+        if !f.module.text.contains("globals().update(") {
+            return Ok(None);
+        }
+        for given in f.module.ast.body.iter().rev().filter_map(spread_in_globals) {
+            let at = (f.module_name.clone(), u32::from(given.range().start()));
+            let held = match self.spread_names.get(&at) {
+                Some(v) => v.clone(),
+                None => {
+                    // While it is computed, it binds nothing.
+                    self.spread_names.insert(at.clone(), None);
+                    let mut frame = self.module_frame(&at.0, f.module);
+                    let asked = self.unknown_calls.len();
+                    self.import_begins();
+                    let v = self.eval(&mut frame, given, depth + 1);
+                    self.import_ends();
+                    self.unknown_calls.truncate(asked);
+                    let v = v?;
+                    self.spread_names.insert(at, v.clone());
+                    v
+                }
+            };
+            let key = Value::str(name);
+            match held {
+                Some(Value::Dict(d)) => {
+                    let d = d.borrow();
+                    let mut items = d.iter();
+                    let found =
+                        items.find(|(k, _)| matches!(k, Value::Str(s) if s.as_ref() == name));
+                    if let Some((_, v)) = found {
+                        return Ok(Some(v.clone()));
+                    }
+                }
+                Some(v) if self.is_outside(&v) => return self.subscript(v, key, depth),
+                _ => return Ok(None),
+            }
+        }
+        Ok(None)
+    }
+
     /// Make the outer variables in `free` closure cells of `f` and pass
     /// their ids to the nested function being created.
     fn share_cells(
@@ -2360,9 +2426,10 @@ impl<'s> Interp<'s> {
 
     /// The module-level value `full`, which no replayed statement changes.
     fn unchanged_value(&mut self, full: &str, depth: usize) -> R<Option<Val>> {
-        // The simulation runs with an empty environment (docs/SIMULATION.md).
+        // The simulation runs with an empty environment, but for what the
+        // stubs set (docs/SIMULATION.md).
         if full == "os.environ" {
-            let v = Some(Value::dict(Vec::new()));
+            let v = self.environment();
             self.module_state.insert(full.to_owned(), v.clone());
             return Ok(Some(v));
         }
@@ -2400,6 +2467,7 @@ impl<'s> Interp<'s> {
                 .collect();
             let saved = self.reason.clone();
             let calls = self.unknown_calls.len();
+            let stores = self.class_journal.len();
             let built = if RE_CALLS.contains(&obj.class.as_str()) {
                 // `WORD = re.compile(r"\w+")`.
                 let args = args.into_iter().flatten().collect();
@@ -2421,7 +2489,10 @@ impl<'s> Interp<'s> {
             let built = match built {
                 Ok(v) => v,
                 // CPython would fail at import time; the run cannot model it.
-                Err(Abort::Raise { .. }) => None,
+                Err(Abort::Raise { exc, .. }) => {
+                    self.undo_class_stores(stores, full, &exc);
+                    None
+                }
                 Err(e) => return Err(e),
             };
             // Not computable: an object known only by its identity (`is`,
@@ -3062,6 +3133,7 @@ impl<'s> Interp<'s> {
             watch: None,
             cm: None,
             class_body: None,
+            awaits: false,
         };
         let saved = self.reason.take();
         let marks = (
@@ -3069,8 +3141,12 @@ impl<'s> Interp<'s> {
             self.unknown_calls.len(),
             self.questions.len(),
         );
+        let stores = self.class_journal.len();
         let r = self.eval(&mut frame, expr, depth + 1);
         self.module_init.remove(full);
+        if let Err(Abort::Raise { exc, .. }) = &r {
+            self.undo_class_stores(stores, full, exc);
+        }
         // Out of reach: a value from outside the run, the same one while
         // the code that computes it is the same.
         if matches!(r, Ok(None))
@@ -3157,6 +3233,7 @@ impl<'s> Interp<'s> {
             watch: None,
             cm: None,
             class_body: None,
+            awaits: false,
         };
         let saved = self.reason.take();
         let mut failed = None;
@@ -3238,6 +3315,7 @@ impl<'s> Interp<'s> {
             watch: None,
             cm: None,
             class_body: None,
+            awaits: false,
         };
         self.eval(&mut frame, &lambda.body, depth + 1)
     }
@@ -3718,6 +3796,7 @@ impl<'s> Interp<'s> {
             watch: None,
             cm: None,
             class_body: None,
+            awaits: false,
         };
         let saved = self.reason.take();
         let r = self.eval(&mut frame, d, depth + 1);
@@ -4073,6 +4152,7 @@ impl<'s> Interp<'s> {
             changed_code: snap.changed_code().filter(|c| !c.is_empty()),
             changed_ran: Default::default(),
             raising: raising::Raising::new(stubs),
+            environ: environ::Environ::new(stubs),
             orders_given: Vec::new(),
             body_ran: false,
             stop_around: Vec::new(),
@@ -4110,6 +4190,7 @@ impl<'s> Interp<'s> {
             uncontained_invokes: 0,
             cm_hooks: Vec::new(),
             deferred_cms: Vec::new(),
+            spread_names: HashMap::default(),
             cm_pending: None,
             cm_receiver: None,
             init_kept: false,
@@ -4136,6 +4217,10 @@ impl<'s> Interp<'s> {
             members_made: HashMap::default(),
             member_values: HashMap::default(),
             module_init: Default::default(),
+            class_journal: Vec::new(),
+            import_failed: None,
+            fed: None,
+            return_value: None,
             import_bound: HashMap::default(),
             in_branches: HashMap::default(),
             past_branch: HashMap::default(),
@@ -4201,6 +4286,7 @@ impl<'s> Interp<'s> {
         watch::reset();
         value::begin_run();
         self.find_places();
+        self.set_environment();
         // `{"new": ...}` inputs: build the object with its constructor.
         let mut ready = Vec::new();
         let mut built = Vec::new();
@@ -4445,6 +4531,7 @@ impl<'s> Interp<'s> {
             none_place,
             changed_ran: self.changed_ran,
             may_raise: self.raising.found,
+            not_set: self.environ.missed,
             orders: self.orders_given,
             made_answers: self
                 .made_answers
@@ -4530,11 +4617,18 @@ impl<'s> Interp<'s> {
 
     /// The text of the error for reading an attribute `o` does not have. An
     /// empty slot is told of by the full name of the class (Python 3.13).
-    fn no_attribute(&self, o: &value::Object, name: &str) -> String {
-        match self.is_slot(o, name) {
+    fn no_attribute(&mut self, o: &value::Object, name: &str) -> String {
+        let text = match self.is_slot(o, name) {
             true => format!("'{}' object has no attribute '{name}'", o.class),
             false => value::no_attribute(o, name),
-        }
+        };
+        // The text holds the last part of the class name only, which a
+        // class with a base from outside may have too.
+        match self.outside_base(&o.class) {
+            None => self.lacking.insert(text.clone()),
+            Some(_) => self.lacking.remove(&text),
+        };
+        text
     }
 
     /// Whether `name` is one of the `__slots__` of the class of `o`.
@@ -5909,9 +6003,14 @@ impl<'s> Interp<'s> {
         if let Some(v) = self.inherited_class_attr(c, attr) {
             return Ok(Some(v));
         }
-        Ok(self.unknown(format!(
-            "attribute .{attr} of class {c} is outside the simulation subset"
-        )))
+        Ok(self.unknown(match &self.import_failed {
+            Some(what) if self.snap.enums().record_def(c).is_some() => {
+                format!(
+                    "attribute .{attr} of class {c} is not set: computing {what} at import time"
+                )
+            }
+            _ => format!("attribute .{attr} of class {c} is outside the simulation subset"),
+        }))
     }
 
     /// A method `class` has from `object` (`Row.__init__` of a class without
@@ -6709,7 +6808,7 @@ impl<'s> Interp<'s> {
     /// See [`Interp::about_outside_base`]: the outcome is unknown.
     fn outside_base_misuse(&mut self, msg: &str) -> String {
         let reason = format!(
-            "this use of an object whose class has a base class outside the analyzed code is not known ({msg})"
+            "this use of an object whose class has a base class outside the analyzed code {OUTSIDE_BASE_MISUSE}{msg})"
         );
         self.unknown(reason.clone());
         reason
@@ -7371,6 +7470,9 @@ impl<'s> Interp<'s> {
         if let Ok(at) = &found {
             let items = d.quiet();
             self.note_lookup(k, at.is_some(), items.iter().map(|(key, _)| key));
+            if at.is_none() {
+                self.environ.missing(d, k);
+            }
         }
         found
     }
@@ -7587,6 +7689,9 @@ impl<'s> Interp<'s> {
         }
         self.note_index(&obj, &key);
         let got = value::index(&obj, &key);
+        if let (Value::Dict(d), Flow::Raise { .. }) = (&obj, &got) {
+            self.environ.missing(d, &key);
+        }
         if let Value::Dict(d) = &obj
             && self.wants_lookup(&key)
             && !matches!(got, Flow::Unknown(_))
@@ -7830,16 +7935,12 @@ impl<'s> Interp<'s> {
         let identity = |v: &Value| -> Option<String> {
             match v {
                 Value::Object(o) if !value::is_placeholder(&o.class) => {
-                    let is = matches!(op, ast::CmpOp::Is | ast::CmpOp::IsNot);
-                    (is || self.equals_only_itself(v)).then(|| {
-                        self.held_as(o)
-                            .unwrap_or_else(|| format!("<{} object>", o.class))
-                    })
+                    matches!(op, ast::CmpOp::Is | ast::CmpOp::IsNot).then(|| self.own_name(o))
                 }
                 _ => None,
             }
         };
-        let text = |v: &Value| -> Option<String> { question_text(v, 0).or_else(|| identity(v)) };
+        let text = |v: &Value| identity(v).or_else(|| self.compared_text(v, 0));
         if let (Value::Object(a), Value::Object(b)) = (l, r)
             && std::rc::Rc::ptr_eq(a, b)
         {
@@ -8161,6 +8262,7 @@ impl<'s> Interp<'s> {
     fn equals_only_itself(&self, v: &Value) -> bool {
         match v {
             Value::Func(_) | Value::Class(_) => true,
+            Value::Object(o) if value::compares_fields(o) => false,
             Value::Object(o) if !value::is_placeholder(&o.class) => {
                 self.snap.enums().record_def(&o.class).is_some()
                     && self.snap.enums().find_method(&o.class, "__eq__").is_none()
@@ -8169,6 +8271,77 @@ impl<'s> Interp<'s> {
             }
             _ => false,
         }
+    }
+
+    /// What a question says about this very object.
+    fn own_name(&self, o: &std::rc::Rc<value::Object>) -> String {
+        self.held_as(o)
+            .unwrap_or_else(|| format!("<{} object>", o.class))
+    }
+
+    /// How a question names `v`, which a value from outside is compared
+    /// with: all that `==` looks at is in it, so that two versions that
+    /// compare with different values ask two questions. `None` when a part
+    /// of it cannot be named.
+    fn compared_text(&self, v: &Value, depth: usize) -> Option<String> {
+        const ITEMS: usize = 12;
+        const LONGEST: usize = 160;
+        if let Some(t) = question_text(v, 0) {
+            return Some(t);
+        }
+        if depth > 3 {
+            return None;
+        }
+        let list = |items: &[Value]| -> Option<String> {
+            let texts = items.iter().map(|x| self.compared_text(x, depth + 1));
+            (items.len() <= ITEMS)
+                .then(|| texts.collect::<Option<Vec<_>>>())?
+                .map(|t| t.join(", "))
+        };
+        let named = |pairs: Vec<(String, Value)>| -> Option<String> {
+            let texts = pairs
+                .iter()
+                .map(|(n, x)| Some(format!("{n}={}", self.compared_text(x, depth + 1)?)));
+            (pairs.len() <= 2 * ITEMS)
+                .then(|| texts.collect::<Option<Vec<_>>>())?
+                .map(|t| t.join(", "))
+        };
+        let t = match v {
+            Value::Object(o) if value::is_placeholder(&o.class) => return None,
+            Value::Object(_) if self.equals_only_itself(v) => match v {
+                Value::Object(o) => return Some(self.own_name(o)),
+                _ => return None,
+            },
+            Value::Object(o) if !o.unknown.borrow().is_empty() => return None,
+            Value::Object(o) => {
+                let compared = value::compares_fields(o);
+                let attrs = o.attrs.borrow().clone();
+                let counts =
+                    |n: &String| !compared || o.fields.contains(n) && !o.uncompared.contains(n);
+                let shown = attrs.into_iter().filter(|(n, _)| counts(n)).collect();
+                format!("{}({})", o.class, named(shown)?)
+            }
+            Value::Tuple(items) => format!("({})", list(items)?),
+            Value::List(l) if l.kind == value::ListKind::Plain => {
+                format!("[{}]", list(&l.borrow())?)
+            }
+            Value::Dict(d) if d.kind == value::DictKind::Plain => {
+                let items = d.borrow();
+                let texts = items.iter().map(|(k, x)| {
+                    let k = self.compared_text(k, depth + 1)?;
+                    Some(format!("{k}: {}", self.compared_text(x, depth + 1)?))
+                });
+                let texts: Option<Vec<_>> = (items.len() <= ITEMS).then(|| texts.collect())?;
+                format!("{{{}}}", texts?.join(", "))
+            }
+            _ => return None,
+        };
+        Some(if t.len() > LONGEST {
+            let start: String = t.chars().take(80).collect();
+            format!("{start}...#{:08x}", fnv(&t) as u32)
+        } else {
+            t
+        })
     }
 
     /// The name of a module or a class this very object is held by.
@@ -9092,7 +9265,37 @@ impl<'s> Interp<'s> {
     fn has_decorators(&self, symbol: &str) -> bool {
         self.decorators(symbol)
             .into_iter()
-            .any(|d| !is_method_kind_decorator(d))
+            .any(|d| !is_method_kind_decorator(d) && !self.marks_coroutine(symbol, d))
+    }
+
+    /// Whether the function `symbol` is a coroutine written as a generator:
+    /// `@asyncio.coroutine` or `@types.coroutine` over a `def` with
+    /// `yield from`.
+    fn made_coroutine(&self, symbol: &str, def: &ast::StmtFunctionDef) -> bool {
+        !def.is_async
+            && !def.decorator_list.is_empty()
+            && self
+                .decorators(symbol)
+                .into_iter()
+                .any(|d| self.marks_coroutine(symbol, d))
+    }
+
+    /// Whether the decorator `d` of `symbol` makes a coroutine of the
+    /// generator function it is written over.
+    fn marks_coroutine(&self, symbol: &str, d: &Expr) -> bool {
+        let Some(parts) = dotted(d).filter(|p| p.last() == Some(&"coroutine")) else {
+            return false;
+        };
+        let Some((def, _, _)) = self.snap.function(symbol) else {
+            return false;
+        };
+        let module = self.snap.module_of(symbol).unwrap_or_default();
+        !def.is_async
+            && matches!(
+                self.snap.enums().resolve(module, &parts).as_deref(),
+                Some("asyncio.coroutine" | "types.coroutine")
+            )
+            && is_generator(&def.body)
     }
 
     /// What the decorators of a module-level `def` made of it, or the text
@@ -9143,7 +9346,7 @@ impl<'s> Interp<'s> {
         }));
         let saved = self.reason.take();
         for d in self.decorators(symbol).into_iter().skip(left).rev() {
-            if is_method_kind_decorator(d) {
+            if is_method_kind_decorator(d) || self.marks_coroutine(symbol, d) {
                 continue;
             }
             let first = self.first_cause.clone();
@@ -9235,16 +9438,19 @@ impl<'s> Interp<'s> {
     /// a method or a class of the analyzed code (`@click.pass_context`, `@app.route`,
     /// `@cli.command()` of a group made by code from elsewhere).
     pub(super) fn outside_decorator(&self, symbol: &str, text: &str) -> bool {
-        let Some((def, _, module)) = self.snap.function(symbol) else {
+        // Over a generator function such a decorator changes how it is
+        // called (a test fixture, `@inlineCallbacks`): the generator object
+        // the function gives as written is not what its callers get.
+        let gives_it = |(def, _, _): &(&ast::StmtFunctionDef, _, _)| !is_generator(&def.body);
+        self.snap.function(symbol).as_ref().is_some_and(gives_it)
+            && self.decorator_from_outside(symbol, text)
+    }
+
+    /// [`Interp::outside_decorator`], over a generator function too.
+    fn decorator_from_outside(&self, symbol: &str, text: &str) -> bool {
+        let Some((_, _, module)) = self.snap.function(symbol) else {
             return false;
         };
-        // Over a generator function such a decorator changes how it is
-        // called (`@asyncio.coroutine`, `@types.coroutine`, a test fixture):
-        // the generator object the function gives as written is not what
-        // its callers get.
-        if is_generator(&def.body) {
-            return false;
-        }
         let mut decorators = self.decorators(symbol).into_iter();
         let Some(d) = decorators.find(|d| &module.text[d.range()] == text) else {
             return false;
@@ -9826,6 +10032,7 @@ impl<'s> Interp<'s> {
                 || OBJECT_DUNDERS.binary_search(&name).is_ok() && !self.not_generated(c, name)))
             && (dunder || !name.starts_with("__"))
             && name != "mro"
+            && self.import_failed.is_none()
             && index.record_def(c).is_some_and(|d| {
                 d.opaque.is_none()
                     && !d.slots
@@ -9957,9 +10164,12 @@ impl<'s> Interp<'s> {
             return Some(Some(v));
         }
         match (owner, key) {
-            (Value::Class(c), Value::Str(_)) => {
+            (Value::Class(c), Value::Str(name)) => {
+                let asked = self.asked();
                 let Ok(Some(Value::Dict(d))) = self.class_dict(c, 1) else {
-                    return None;
+                    let found = self.class_dict_item(c, name, 1)?;
+                    self.forget_asked(asked);
+                    return Some(found);
                 };
                 let found = d
                     .borrow()
@@ -10089,7 +10299,23 @@ impl<'s> Interp<'s> {
             }
         }
         self.settled.insert(full.clone());
-        self.module_state.insert(full, v);
+        let before = self.module_state.insert(full.clone(), v);
+        self.class_journal.push((full, before));
+    }
+
+    /// Takes back the class attributes assigned since the journal was
+    /// `mark` long. The import fails there, so nobody sees a class that is
+    /// half set up: what reads the value computes it again and fails the
+    /// same way.
+    fn undo_class_stores(&mut self, mark: usize, full: &str, exc: &str) {
+        self.import_failed
+            .get_or_insert_with(|| format!("{full} raised {exc}"));
+        for (full, before) in self.class_journal.split_off(mark).into_iter().rev() {
+            match before {
+                Some(v) => self.module_state.insert(full, v),
+                None => self.module_state.remove(&full),
+            };
+        }
     }
 
     /// The attribute `name` this run, or code of the import, assigned to
@@ -10561,8 +10787,9 @@ impl<'s> Interp<'s> {
                     // written, what the decorator adds around it left out.
                     // A dispatcher (`@singledispatch`) may run another one
                     // for a caller.
-                    if self.outside_decorator(symbol, &text)
-                        && (entry || !text.contains("dispatch"))
+                    let generator = is_generator(&def.body);
+                    if self.decorator_from_outside(symbol, &text)
+                        && (entry || !generator && !text.contains("dispatch"))
                     {
                         // Applying it happened at import time, no part of
                         // this run.
@@ -10573,6 +10800,9 @@ impl<'s> Interp<'s> {
                         self.notes.insert(format!(
                             "{why}: {symbol} ran as written, without what the decorator adds around it"
                         ));
+                        if generator {
+                            self.fed = Some((symbol.to_owned(), text));
+                        }
                         self.raw_next = true;
                         return self.invoke_body(symbol, binding, depth);
                     }
@@ -10675,7 +10905,8 @@ impl<'s> Interp<'s> {
         }
         // Calling an `async def` makes a coroutine; its body runs when it
         // is awaited (the entry function is run as an event loop would).
-        if def.is_async && depth > 0 && !std::mem::take(&mut self.run_coroutine) {
+        let awaits = self.made_coroutine(symbol, def);
+        if (def.is_async || awaits) && depth > 0 && !std::mem::take(&mut self.run_coroutine) {
             let (args, kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
                 Binding::Named(values) => (
@@ -10692,6 +10923,7 @@ impl<'s> Interp<'s> {
                 awaited: std::cell::Cell::new(false),
             }))));
         }
+        self.run_coroutine = false;
         let facts = self.body_facts(symbol, def);
         let mut frame = Frame {
             symbol: symbol.to_owned(),
@@ -10711,6 +10943,7 @@ impl<'s> Interp<'s> {
             watch: None,
             cm: None,
             class_body: None,
+            awaits,
         };
         if self.importing == 0 {
             self.entered.entry(symbol.to_owned()).or_insert(false);
@@ -11006,7 +11239,7 @@ impl<'s> Interp<'s> {
                 frame.env.entry(name).or_insert(v);
             }
         }
-        if facts.generator {
+        if facts.generator && !awaits {
             return self.run_generator(symbol, frame, def, depth);
         }
         self.note_around(symbol, &frame);
@@ -11150,6 +11383,68 @@ impl<'s> Interp<'s> {
                 ),
             }),
         }
+    }
+
+    /// `await awaited`, also written `yield from awaited` in a coroutine
+    /// that is a generator.
+    fn await_expr(&mut self, f: &mut Frame<'s>, awaited: &Expr, depth: usize) -> R<Val> {
+        // `await asyncio.wait_for(c, t)`, `await asyncio.shield(c)`:
+        // the awaitable's result (time is not modeled, so it never
+        // times out); `await asyncio.gather(c1, c2)`: their results
+        // in order, awaited one after another.
+        if let Expr::Call(c) = awaited
+            && let Some(name) = dotted(&c.func)
+                .filter(|p| !shadowed(f, p[0]))
+                .and_then(|p| self.resolve_in(f, &p))
+            && matches!(
+                name.as_str(),
+                "asyncio.wait_for" | "asyncio.shield" | "asyncio.gather"
+            )
+            && !self.stubs.contains_key(&name)
+            && let Some(r) = self.await_combinator(f, &name, c, depth)?
+        {
+            return Ok(r);
+        }
+        // `await asyncio.sleep(...)`: time is not modeled; it gives None.
+        if let Expr::Call(c) = awaited
+            && dotted(&c.func)
+                .filter(|p| !shadowed(f, p[0]))
+                .and_then(|p| self.resolve_in(f, &p))
+                .as_deref()
+                == Some("asyncio.sleep")
+        {
+            for arg in c.arguments.args.iter() {
+                self.eval(f, arg, depth)?;
+            }
+            self.notes
+                .insert("asyncio.sleep() does not wait; it gives None".into());
+            return Ok(Some(Value::None));
+        }
+        self.last_call_stubbed = false;
+        let Some(v) = self.eval(f, awaited, depth)? else {
+            return Ok(None);
+        };
+        // A stub of an awaited call stands for the awaited result.
+        if matches!(awaited, Expr::Call(_))
+            && std::mem::take(&mut self.last_call_stubbed)
+            && !matches!(v, Value::Coro(_))
+        {
+            return Ok(Some(v));
+        }
+        // `yield from gen()`: the items of a generator go to the code that
+        // runs the coroutine.
+        if f.awaits
+            && matches!(
+                &v,
+                Value::Gen(_) | Value::List(_) | Value::Tuple(_) | Value::Str(_)
+            )
+        {
+            let why =
+                "what a coroutine written as a generator yields goes to the code that runs it";
+            f.blocked = Some(why.into());
+            return Ok(self.unknown(why));
+        }
+        self.await_value(&v, depth)
     }
 
     /// `await asyncio.wait_for(...)`, `asyncio.shield(...)` or
@@ -11314,6 +11609,11 @@ impl<'s> Interp<'s> {
                 "RuntimeError".into(),
                 "generator raised StopIteration".into(),
             ),
+            // `returnValue(v)` in a function `@inlineCallbacks` drives.
+            Err(Abort::Raise { exc, .. }) if exc == generators::RETURN_VALUE => {
+                returned = self.return_value.take();
+                value::GenEnd::Done
+            }
             Err(Abort::Raise { exc, msg }) => value::GenEnd::Raise(exc, msg),
             Err(Abort::Budget(r)) if cap < saved_max => value::GenEnd::Unknown(format!(
                 "the generator did not finish within its steps ({r})"
@@ -12118,6 +12418,7 @@ impl<'s> Interp<'s> {
                     // `await f(x)` ends where `f(x)` does.
                     let call = match s.value.as_ref() {
                         Expr::Await(a) => a.value.as_ref(),
+                        Expr::YieldFrom(y) if f.awaits => y.value.as_ref(),
                         e => e,
                     };
                     let contained = std::mem::take(&mut self.contained_unknown)
@@ -13727,11 +14028,20 @@ impl<'s> Interp<'s> {
                         }
                     }
                     None if n.id.as_str() == "__debug__" => Ok(Some(Value::Bool(true))),
+                    // The class whose body holds the method.
+                    None if n.id.as_str() == "__class__"
+                        && let Some(class) = self.class_cell(&f.symbol) =>
+                    {
+                        Ok(Some(Value::Class(class.into())))
+                    }
                     // Bound in this run through `globals()["name"]`.
                     None if let Some(v) =
                         (self.module_state).get(&format!("{}.{}", f.module_name, n.id)) =>
                     {
                         Ok(v.clone())
+                    }
+                    None if let Some(v) = self.spread_name(f, n.id.as_str(), depth)? => {
+                        Ok(Some(v))
                     }
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
@@ -14165,6 +14475,9 @@ impl<'s> Interp<'s> {
                                         && let Some(items) = self.items_outside(r)
                                     {
                                         found = self.external_compare(asked, l, &items);
+                                    }
+                                    if let (Value::Dict(d), Flow::Value(Value::Bool(false))) = (r, &found) {
+                                        self.environ.missing(d, l);
                                     }
                                     if let Flow::Value(Value::Bool(b)) = &found
                                         && self.wants_lookup(l)
@@ -14983,51 +15296,15 @@ impl<'s> Interp<'s> {
                 }
                 Ok(v)
             }
-            Expr::Await(a) => {
-                // `await asyncio.wait_for(c, t)`, `await asyncio.shield(c)`:
-                // the awaitable's result (time is not modeled, so it never
-                // times out); `await asyncio.gather(c1, c2)`: their results
-                // in order, awaited one after another.
-                if let Expr::Call(c) = a.value.as_ref()
-                    && let Some(name) = dotted(&c.func)
-                        .filter(|p| !shadowed(f, p[0]))
-                        .and_then(|p| self.resolve_in(f, &p))
-                    && matches!(
-                        name.as_str(),
-                        "asyncio.wait_for" | "asyncio.shield" | "asyncio.gather"
-                    )
-                    && !self.stubs.contains_key(&name)
-                    && let Some(r) = self.await_combinator(f, &name, c, depth)?
-                {
-                    return Ok(r);
-                }
-                // `await asyncio.sleep(...)`: time is not modeled; it gives None.
-                if let Expr::Call(c) = a.value.as_ref()
-                    && dotted(&c.func)
-                        .filter(|p| !shadowed(f, p[0]))
-                        .and_then(|p| self.resolve_in(f, &p))
-                        .as_deref()
-                        == Some("asyncio.sleep")
-                {
-                    for arg in c.arguments.args.iter() {
-                        self.eval(f, arg, depth)?;
-                    }
-                    self.notes
-                        .insert("asyncio.sleep() does not wait; it gives None".into());
-                    return Ok(Some(Value::None));
-                }
-                self.last_call_stubbed = false;
-                let Some(v) = self.eval(f, &a.value, depth)? else {
-                    return Ok(None);
-                };
-                // A stub of an awaited call stands for the awaited result.
-                if matches!(a.value.as_ref(), Expr::Call(_))
-                    && std::mem::take(&mut self.last_call_stubbed)
-                    && !matches!(v, Value::Coro(_))
-                {
-                    return Ok(Some(v));
-                }
-                self.await_value(&v, depth)
+            Expr::Await(a) => self.await_expr(f, &a.value, depth),
+            Expr::YieldFrom(y) if f.awaits => self.await_expr(f, &y.value, depth),
+            // A bare `yield` lets other tasks run and gives None.
+            Expr::Yield(y) if f.awaits && y.value.is_none() => Ok(Some(Value::None)),
+            Expr::Yield(_) if f.awaits => {
+                let why =
+                    "what a coroutine written as a generator yields goes to the code that runs it";
+                f.blocked = Some(why.into());
+                Ok(self.unknown(why))
             }
             // A generator expression held as a value: evaluated now.
             Expr::Generator(g) => {
@@ -15132,7 +15409,15 @@ impl<'s> Interp<'s> {
                 if let Some(ys) = f.yields.as_mut() {
                     ys.push(v);
                 }
-                // What `send()` would pass in: plain iteration sends None.
+                // What `send()` would pass in: plain iteration sends None,
+                // and a decorator from outside whatever it has.
+                if let Some((symbol, text)) = &self.fed
+                    && *symbol == f.symbol
+                    && f.current_stmt != Some(y.range())
+                {
+                    let how = format!("@{text} sends into yield");
+                    return Ok(self.external_call(&how, &[], &[]));
+                }
                 Ok(Some(Value::None))
             }
             Expr::YieldFrom(y) if f.yields.is_some() => {
@@ -17667,6 +17952,19 @@ impl<'s> Interp<'s> {
         })
     }
 
+    /// The class `__class__` names in the function `symbol`: the one whose
+    /// method it is, or the method it is defined in.
+    fn class_cell(&self, symbol: &str) -> Option<String> {
+        let index = self.snap.enums();
+        let mut at = symbol;
+        while !self.snap.is_method(at) {
+            at = at.rsplit_once('.')?.0;
+        }
+        let (owner, _) = at.rsplit_once('.')?;
+        (index.record_def(owner).is_some() || index.classes.contains_key(owner))
+            .then(|| owner.to_owned())
+    }
+
     /// What `super().method` is looked up on in the method `f` runs: the
     /// object or class it binds, and the classes after the method's own.
     /// `None`: not known, and `self.reason` says why.
@@ -17749,6 +18047,22 @@ impl<'s> Interp<'s> {
         Some((me, after))
     }
 
+    /// `dict.fromkeys(keys[, value])` of a dict of `kind`.
+    fn dict_from_keys(&mut self, kind: value::DictKind, args: &[Value]) -> R<Val> {
+        let keys = match self.iterate(&args[0]) {
+            Ok(keys) => keys,
+            Err(e) => return self.flow(e),
+        };
+        let fill = args.get(1).cloned().unwrap_or(Value::None);
+        let out = Value::dict_of(kind, Vec::new());
+        if let Value::Dict(cell) = &out {
+            for k in keys {
+                self.dict_store(cell, k, fill.clone())?;
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// `super().attr` that is not called: a property of a base class, its
     /// method or its class attribute.
     fn super_attribute(&mut self, f: &Frame<'s>, attr: &str, depth: usize) -> R<Val> {
@@ -17828,6 +18142,13 @@ impl<'s> Interp<'s> {
                 let class = Value::Class(base.as_str().into());
                 return Ok(self.get_attribute(&class, attr, depth)?.flatten());
             }
+        }
+        // Every class has a `__doc__` of its own: the next one's.
+        if attr == "__doc__"
+            && let Some(next) = after.first()
+            && let Some(doc) = self.doc_of_class(next)
+        {
+            return Ok(doc);
         }
         Ok(self.unknown(format!("super().{attr} is outside the simulation subset")))
     }
@@ -18777,6 +19098,7 @@ impl<'s> Interp<'s> {
             watch: None,
             cm: None,
             class_body: None,
+            awaits: false,
         };
         let mut all: Vec<Val> = func.bound.iter().cloned().map(Some).collect();
         all.extend(func.partial.iter().cloned());
@@ -19207,6 +19529,12 @@ impl<'s> Interp<'s> {
             return Ok(Some(func));
         }
         if full.as_deref().is_some_and(is_identity_decorator) {
+            return Ok(Some(func));
+        }
+        if let Value::Func(fv) = &func
+            && fv.raw
+            && self.marks_coroutine(&fv.symbol, expr)
+        {
             return Ok(Some(func));
         }
         if let Some("contextlib.contextmanager" | "contextlib.asynccontextmanager") =
@@ -20293,28 +20621,21 @@ impl<'s> Interp<'s> {
             && let Some((symbol, "")) = self
                 .snap
                 .enums()
-                .find_method(
-                    class,
-                    if def.attrs {
-                        "__attrs_post_init__"
-                    } else {
-                        "__post_init__"
-                    },
-                )
+                .find_method(class, def.post_init())
                 .map(|(s, k)| (s, k.to_owned()))
                 .as_ref()
                 .map(|(s, k)| (s.clone(), k.as_str()))
             && self.hook_left.as_ref() != Some(&symbol)
         {
-            let r = self.invoke(
-                &symbol,
-                Binding::Call {
-                    args: handed,
-                    kwargs: Vec::new(),
-                },
-                depth + 1,
-            )?;
-            if r.is_none() {
+            let kwargs = Vec::new();
+            let binding = Binding::Call {
+                args: handed,
+                kwargs,
+            };
+            if self
+                .after_fields(&symbol, &obj, binding, depth + 1)?
+                .is_none()
+            {
                 return Ok(None);
             }
         }
@@ -20538,7 +20859,8 @@ impl<'s> Interp<'s> {
         args: &[Val],
     ) -> Option<Val> {
         if resolved == Some("os.getenv") {
-            // The environment: empty, plus what the run stored in os.environ.
+            // The environment: what the stubs set, plus what the run stored
+            // in os.environ.
             let set = |k: &Value| match self.module_state.get("os.environ") {
                 Some(Some(Value::Dict(d))) => d
                     .borrow()
@@ -20547,13 +20869,18 @@ impl<'s> Interp<'s> {
                     .map(|(_, v)| v.clone()),
                 _ => None,
             };
+            if let Some(Some(k @ Value::Str(name))) = args.first()
+                && set(k).is_none()
+            {
+                self.environ.not_set(name);
+            }
             return Some(match args {
                 [Some(k @ Value::Str(_))] => Some(set(k).unwrap_or(Value::None)),
                 [Some(k @ Value::Str(_)), d] => set(k).map(Some).unwrap_or_else(|| d.clone()),
                 // A name from outside the analyzed code: so is the value.
                 [Some(k), rest @ ..]
                     if self.is_outside(k)
-                        && !self.module_state.contains_key("os.environ")
+                        && self.environment_as_found()
                         && rest.len() < 2
                         && rest.iter().all(Option::is_some) =>
                 {
@@ -22476,6 +22803,12 @@ impl<'s> Interp<'s> {
                 ))),
             }),
             Value::Dict(d) => Some(match (method, args) {
+                // The class method, called on a dict.
+                ("fromkeys", [_] | [_, _])
+                    if matches!(d.kind, value::DictKind::Plain | value::DictKind::Ordered) =>
+                {
+                    self.dict_from_keys(d.kind.clone(), args)
+                }
                 ("get", [k]) | ("get", [k, _]) => {
                     let found = match self.dict_find(d, k) {
                         Ok(found) => found,
@@ -27349,28 +27682,20 @@ impl<'s> Interp<'s> {
                 });
             }
             // dict.fromkeys(iterable[, value]).
-            if matches!(&cv, Value::Class(c) if &**c == "dict")
+            if let Value::Class(c) = &cv
+                && let Some(kind) = match &**c {
+                    "dict" => Some(value::DictKind::Plain),
+                    "OrderedDict" | "collections.OrderedDict" => Some(value::DictKind::Ordered),
+                    _ => None,
+                }
                 && method == "fromkeys"
                 && kwargs.is_empty()
                 && (1..=2).contains(&args.len())
             {
-                if args.iter().any(Option::is_none) {
+                let Some(known) = args.into_iter().collect::<Option<Vec<Value>>>() else {
                     return Ok(None);
-                }
-                let known: Vec<Value> = args.into_iter().flatten().collect();
-                let keys = match self.iterate(&known[0]) {
-                    Ok(keys) => keys,
-                    Err(e) => return self.flow(e),
                 };
-                let fill = known.get(1).cloned().unwrap_or(Value::None);
-                let out = Value::dict(Vec::new());
-                let Value::Dict(cell) = &out else {
-                    unreachable!()
-                };
-                for k in keys {
-                    self.dict_store(cell, k, fill.clone())?;
-                }
-                return Ok(Some(out));
+                return self.dict_from_keys(kind, &known);
             }
             // `dict.__init__(self, values)` on an object of a class derived
             // from it.
@@ -27616,6 +27941,16 @@ impl<'s> Interp<'s> {
                 return self.given_by_stub(symbol, v);
             }
             return self.invoke(symbol, Binding::Call { args: all, kwargs }, depth + 1);
+        }
+        // It ends the generator with a value: `raise _DefGen_Return(v)`.
+        if resolved_name.as_deref() == Some("twisted.internet.defer.returnValue")
+            && let [Some(v)] = &args[..]
+        {
+            self.return_value = Some(v.clone());
+            return Err(Abort::Raise {
+                exc: generators::RETURN_VALUE.into(),
+                msg: v.to_string(),
+            });
         }
         // Objects of the standard library that only matter for side effects
         // the simulation does not model: loggers, locks, warning filters.
@@ -29033,29 +29368,33 @@ pub(crate) fn keeps_class(def: &ast::StmtFunctionDef) -> bool {
 }
 
 /// `@register("name")` on a class: the function ends with `return inner`
-/// for its one nested `def inner`, which keeps the class it is given.
+/// for its nested `def inner`, which keeps the class it is given.
 pub(crate) fn returns_class_keeper(def: &ast::StmtFunctionDef) -> bool {
-    if def.is_async || !def.decorator_list.is_empty() {
-        return false;
-    }
-    let Some(Stmt::Return(r)) = def.body.last() else {
-        return false;
-    };
-    let Some(Expr::Name(n)) = r.value.as_deref() else {
-        return false;
-    };
-    let inner = def.body.iter().find_map(|s| match s {
-        Stmt::FunctionDef(f) if f.name.id == n.id => Some(f),
-        _ => None,
-    });
-    inner.is_some_and(keeps_class) && returns_only(def, n.id.as_str(), 1)
+    !def.is_async
+        && (def.decorator_list.iter()).all(|d| is_method_kind_decorator(&d.expression))
+        && returns_inner(def, keeps_class)
 }
 
-/// `@register("name")`: the function ends with `return inner` for its one
-/// nested `def inner`, which gives back its first parameter.
-fn returns_identity_decorator(def: &ast::StmtFunctionDef) -> bool {
-    if def.is_async {
-        return false;
+/// Whether the function ends with `return inner` for a nested `def inner`
+/// that is as asked, as is each other one of that name (one in each branch
+/// of an `if`).
+fn returns_inner(
+    def: &ast::StmtFunctionDef,
+    asked: impl Fn(&ast::StmtFunctionDef) -> bool,
+) -> bool {
+    use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+    struct Inner<'a, 'n> {
+        name: &'n str,
+        found: Vec<&'a ast::StmtFunctionDef>,
+    }
+    impl<'a> StatementVisitor<'a> for Inner<'a, '_> {
+        fn visit_stmt(&mut self, stmt: &'a Stmt) {
+            match stmt {
+                Stmt::FunctionDef(f) if f.name.id.as_str() == self.name => self.found.push(f),
+                Stmt::FunctionDef(_) | Stmt::ClassDef(_) => {}
+                other => walk_stmt(self, other),
+            }
+        }
     }
     let Some(Stmt::Return(r)) = def.body.last() else {
         return false;
@@ -29063,11 +29402,23 @@ fn returns_identity_decorator(def: &ast::StmtFunctionDef) -> bool {
     let Some(Expr::Name(n)) = r.value.as_deref() else {
         return false;
     };
-    let inner = def.body.iter().find_map(|s| match s {
-        Stmt::FunctionDef(f) if f.name.id == n.id => Some(f),
-        _ => None,
-    });
-    inner.is_some_and(returns_first_parameter) && returns_only(def, n.id.as_str(), 1)
+    let mut inner = Inner {
+        name: n.id.as_str(),
+        found: Vec::new(),
+    };
+    for s in &def.body {
+        inner.visit_stmt(s);
+    }
+    let found = inner.found;
+    !found.is_empty()
+        && found.iter().all(|f| asked(f))
+        && returns_only(def, n.id.as_str(), found.len())
+}
+
+/// `@register("name")`: the function ends with `return inner` for its
+/// nested `def inner`, which gives back its first parameter.
+fn returns_identity_decorator(def: &ast::StmtFunctionDef) -> bool {
+    !def.is_async && returns_inner(def, returns_first_parameter)
 }
 
 /// Whether every `return` of the function's own body is `return name`,
@@ -29457,6 +29808,30 @@ fn module_bindings(module: &ParsedModule) -> Option<HashSet<String>> {
     let (mut names, star) = module_names(module);
     names.extend(dynamic.names);
     (!star).then_some(names)
+}
+
+/// `x` of the statement `globals().update(x)`.
+fn spread_in_globals(s: &Stmt) -> Option<&Expr> {
+    let Stmt::Expr(e) = s else { return None };
+    let Expr::Call(update) = &*e.value else {
+        return None;
+    };
+    let Expr::Attribute(a) = &*update.func else {
+        return None;
+    };
+    let names = matches!(&*a.value, Expr::Call(g)
+        if g.arguments.is_empty()
+            && matches!(&*g.func, Expr::Name(n) if n.id.as_str() == "globals"));
+    match &update.arguments.args[..] {
+        [x] if names
+            && a.attr.as_str() == "update"
+            && update.arguments.keywords.is_empty()
+            && !x.is_starred_expr() =>
+        {
+            Some(x)
+        }
+        _ => None,
+    }
 }
 
 /// Whether the module may bind names in ways its statements do not show
@@ -32428,6 +32803,10 @@ fn is_method_kind_decorator(expr: &Expr) -> bool {
 }
 
 /// Decorators that return the function unchanged for the evaluator.
+/// What stands before the error a run would raise if no base class from
+/// outside had the attribute or the operation.
+pub(crate) const OUTSIDE_BASE_MISUSE: &str = "is not known (";
+
 /// Captured-variable key prefix for defaults evaluated when a nested `def` ran.
 const DEFAULT_KEY: &str = "\u{0}default:";
 

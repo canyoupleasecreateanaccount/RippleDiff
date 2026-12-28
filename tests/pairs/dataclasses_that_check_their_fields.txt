@@ -1,0 +1,71 @@
+A dataclass that checks every field by name once it is made, and takes none of the made-up values.
+=== base m.py
+from dataclasses import dataclass, fields
+
+
+@dataclass(frozen=True)
+class Checked:
+    def __post_init__(self):
+        for f in fields(self):
+            if check := getattr(self, f"validate_{f.name}", None):
+                object.__setattr__(self, f.name, check())
+
+
+@dataclass(frozen=True)
+class Place(Checked):
+    name: str
+    ident: str | int
+    where: dict | None
+    fee: float | None
+
+    def validate_ident(self) -> str:
+        if not self.ident:
+            raise ValueError("ident expected")
+        return str(self.ident)
+
+    def validate_where(self) -> tuple:
+        if not isinstance(self.where, dict) or "lat" not in self.where or not isinstance(self.where["lat"], float):
+            raise ValueError("place expected")
+        return (self.where["lat"], 0)
+
+    def validate_fee(self) -> float | None:
+        if self.fee and not isinstance(self.fee, float):
+            raise ValueError("fee expected")
+        return self.fee
+=== head m.py
+from dataclasses import dataclass, fields
+
+
+@dataclass(frozen=True)
+class Checked:
+    def __post_init__(self):
+        for f in fields(self):
+            if check := getattr(self, f"validate_{f.name}", None):
+                object.__setattr__(self, f.name, check())
+
+
+@dataclass(frozen=True)
+class Place(Checked):
+    name: str
+    ident: str | int
+    where: dict | None
+    fee: float | None
+
+    def validate_ident(self) -> str:
+        if not self.ident:
+            raise ValueError("ident expected")
+        return str(self.ident)
+
+    def validate_where(self) -> tuple:
+        if not isinstance(self.where, dict) or "lat" not in self.where or not isinstance(self.where["lat"], float):
+            raise ValueError("place expected")
+        return (self.where["lat"], 0)
+
+    def validate_fee(self) -> float | None:
+        if self.fee and not isinstance(self.fee, float):
+            raise ValueError("fee expected")
+        return self.fee or 0.0
+=== expect
+m.Place.validate_fee: same output_changed
+m.Place.validate_ident: same same_error
+m.Place.validate_where: same_error

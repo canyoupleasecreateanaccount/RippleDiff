@@ -358,6 +358,11 @@ impl Interp<'_> {
                     return Some((false, false));
                 }
                 let (def, _, _) = self.snap.function(&f.symbol)?;
+                // `@asyncio.coroutine`: `asyncio` and `inspect` answer
+                // differently.
+                if self.made_coroutine(&f.symbol, def) {
+                    return None;
+                }
                 Some((def.is_async, super::is_generator(&def.body)))
             };
             let code_flag = |want: (bool, bool)| -> Option<bool> {

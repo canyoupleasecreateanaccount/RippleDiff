@@ -49,6 +49,10 @@ pub const STDLIB_EXCEPTIONS: &[(&str, &str)] = &[
         "asyncio.exceptions.SendfileNotAvailableError RuntimeError Exception BaseException",
     ),
     (
+        "asyncio.TimeoutError",
+        "TimeoutError OSError Exception BaseException",
+    ),
+    (
         "asyncio.exceptions.BrokenBarrierError",
         "asyncio.exceptions.BrokenBarrierError RuntimeError Exception BaseException",
     ),
@@ -71,6 +75,10 @@ pub const STDLIB_EXCEPTIONS: &[(&str, &str)] = &[
     (
         "asyncio.exceptions.SendfileNotAvailableError",
         "asyncio.exceptions.SendfileNotAvailableError RuntimeError Exception BaseException",
+    ),
+    (
+        "asyncio.exceptions.TimeoutError",
+        "TimeoutError OSError Exception BaseException",
     ),
     (
         "asyncio.queues.QueueEmpty",
@@ -113,6 +121,10 @@ pub const STDLIB_EXCEPTIONS: &[(&str, &str)] = &[
     (
         "concurrent.futures.InvalidStateError",
         "concurrent.futures._base.InvalidStateError concurrent.futures._base.Error Exception BaseException",
+    ),
+    (
+        "concurrent.futures.TimeoutError",
+        "TimeoutError OSError Exception BaseException",
     ),
     (
         "concurrent.futures.process.BrokenProcessPool",
@@ -498,6 +510,10 @@ pub const STDLIB_EXCEPTIONS: &[(&str, &str)] = &[
         "inspect.EndOfBlock Exception BaseException",
     ),
     (
+        "io.BlockingIOError",
+        "BlockingIOError OSError Exception BaseException",
+    ),
+    (
         "io.UnsupportedOperation",
         "io.UnsupportedOperation OSError ValueError Exception BaseException",
     ),
@@ -600,6 +616,10 @@ pub const STDLIB_EXCEPTIONS: &[(&str, &str)] = &[
     (
         "multiprocessing.queues.Empty",
         "_queue.Empty Exception BaseException",
+    ),
+    (
+        "multiprocessing.queues.Full",
+        "queue.Full Exception BaseException",
     ),
     (
         "multiprocessing.resource_tracker.ReentrantCallError",

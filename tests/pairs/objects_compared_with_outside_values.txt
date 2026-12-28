@@ -1,0 +1,114 @@
+Outside values compared with objects: a question names the fields that == compares.
+=== base m.py
+import dataclasses
+import store
+
+
+@dataclasses.dataclass(frozen=True)
+class Node:
+    name: str
+    args: tuple = ()
+
+
+@dataclasses.dataclass
+class Song:
+    title: str
+    owner: object = None
+    tags: list = dataclasses.field(default_factory=list)
+
+
+class Loose:
+    def __init__(self, a):
+        self.a = a
+
+    def __eq__(self, other):
+        return isinstance(other, Loose) and other.a == self.a
+
+
+def in_outside(name: str):
+    if Node(name) in store.nodes():
+        return 1
+    return 0
+
+
+def not_in_outside(name: str):
+    if Node(name) not in [store.first(), store.second()]:
+        return 1
+    return 0
+
+
+def equal(name: str):
+    return 1 if store.first() == Song(name) else 0
+
+
+def with_owner(name: str):
+    return 1 if store.first() == Song(name, store.owner(), ["a"]) else 0
+
+
+def loose(a: int):
+    return 1 if store.first() == Loose(a) else 0
+
+
+def listed(a: int):
+    items = [store.first()]
+    return 1 if {"a": a, "b": [store.owner()]} in items else 0
+=== head m.py
+import dataclasses
+import store
+
+
+@dataclasses.dataclass(frozen=True)
+class Node:
+    name: str
+    args: tuple = ()
+
+
+@dataclasses.dataclass
+class Song:
+    title: str
+    owner: object = None
+    tags: list = dataclasses.field(default_factory=list)
+
+
+class Loose:
+    def __init__(self, a):
+        self.a = a
+
+    def __eq__(self, other):
+        return isinstance(other, Loose) and other.a == self.a
+
+
+def in_outside(name: str):
+    if Node(name) in store.nodes():
+        return 2
+    return 0
+
+
+def not_in_outside(name: str):
+    if Node(name) not in [store.first(), store.second()]:
+        return 2
+    return 0
+
+
+def equal(name: str):
+    return 2 if store.first() == Song(name) else 0
+
+
+def with_owner(name: str):
+    return 2 if store.first() == Song(name, store.owner(), ["a"]) else 0
+
+
+def loose(a: int):
+    return 2 if store.first() == Loose(a) else 0
+
+
+def listed(a: int):
+    items = [store.first()]
+    return 2 if {"a": a, "b": [store.owner()]} in items else 0
+=== expect
+m.equal: same output_changed
+m.in_outside: same output_changed
+m.listed: same output_changed
+m.loose: same output_changed
+m.not_in_outside: same output_changed
+m.with_owner: same output_changed

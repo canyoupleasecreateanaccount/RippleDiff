@@ -1,0 +1,47 @@
+What a generator returns at its end is part of what it gives: a caller reads it with yield from.
+=== base m.py
+def returns(n: int):
+    yield n
+    return n + 1
+
+
+def same(n: int):
+    yield n
+    return n * 2
+
+
+def early(n: int):
+    if n > 2:
+        return "big"
+    yield n
+
+
+def unknown_end(n: int):
+    yield n
+    return format(n, "n")
+=== head m.py
+def returns(n: int):
+    yield n
+    return n + 2
+
+
+def same(n: int):
+    yield n
+    return 2 * n
+
+
+def early(n: int):
+    if n > 2:
+        return "large"
+    yield n
+
+
+def unknown_end(n: int):
+    m = n
+    yield m
+    return format(m, "n")
+=== expect
+m.early: same output_changed
+m.returns: output_changed
+m.same: same
+m.unknown_end: unknown

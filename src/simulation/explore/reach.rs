@@ -15,6 +15,7 @@ use super::{
     Exploration, ExploreOptions, SPENT, SimEnv, counts_of, explore_rounds, past_deadline,
     past_round_deadline,
 };
+use crate::languages::python::eval::environ;
 use crate::languages::python::eval::raising::raised_by;
 use crate::languages::python::value::Value;
 use crate::model::ExploreCase;
@@ -42,6 +43,24 @@ const EACH_RAISED: usize = 2;
 /// Whether `question` is whether an outside call raises an exception.
 pub(super) fn makes_raise(question: &str) -> bool {
     raised_by(question).is_some()
+}
+
+/// Rounds that set more variables of the environment, and variables set one
+/// by one.
+pub(super) const VARIABLES: usize = 3;
+const ALONE: usize = 4;
+
+/// The questions whether the variables of the environment are set that the
+/// cases read and did not find, but for those in `given`.
+pub(super) fn not_set(cases: &[ExploreCase], given: &BTreeMap<String, Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in cases.iter().flat_map(|c| &c.not_set) {
+        let q = environ::question(name);
+        if !given.contains_key(&q) && !out.contains(&q) {
+            out.push(q);
+        }
+    }
+    out
 }
 
 /// Whether `call` is known to raise `class`: such a call is tried before
@@ -89,6 +108,10 @@ pub(super) fn the_change(
         }
     };
     note(&best.cases, false, false);
+    let left = with_variables(before, after, best, options, &statements, left)?;
+    if left.iter().all(BTreeSet::is_empty) {
+        return Ok(());
+    }
     // With a constructor that goes on after what fails in it, for a method.
     let method = before.is_method(&entry) || after.is_method(&entry);
     for unfinished in [false, true] {
@@ -170,6 +193,74 @@ pub(super) fn the_change(
         best.counts = counts_of(&best.cases);
     }
     Ok(())
+}
+
+/// Runs the entry with the variables of the environment set that its cases
+/// did not find: all of them, more if the code then asks for others, and
+/// each one alone. Adds the cases that came to statements `left`, and gives
+/// those still left.
+fn with_variables(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+    statements: &Statements<'_>,
+    mut left: [BTreeSet<u32>; 2],
+) -> Result<[BTreeSet<u32>; 2]> {
+    let given = options.fixed_stubs;
+    let first = not_set(&best.cases, given);
+    let mut turns: Vec<Vec<String>> = Vec::new();
+    if first.len() > 1 {
+        turns.extend(first.iter().take(ALONE).map(|q| vec![q.clone()]));
+    }
+    let mut next_turn = Some(first);
+    let mut rounds = 0;
+    let mut added = 0;
+    let mut set = BTreeSet::new();
+    while let Some(questions) = next_turn.take().or_else(|| turns.pop()) {
+        if questions.is_empty()
+            || left.iter().all(BTreeSet::is_empty)
+            || past_deadline()
+            || past_round_deadline()
+        {
+            break;
+        }
+        rounds += 1;
+        SPENT.with(|s| s.set(0));
+        let mut stubs = given.clone();
+        stubs.extend(questions.iter().map(|q| (q.clone(), Value::Bool(true))));
+        let with_them = ExploreOptions {
+            fixed_stubs: &stubs,
+            preferred: &[],
+            ..*options
+        };
+        let next = explore_rounds(before, after, &best.entry, &with_them)?;
+        if rounds < VARIABLES {
+            let more = not_set(&next.cases, &stubs);
+            if !more.is_empty() {
+                next_turn = Some(questions.iter().cloned().chain(more).collect());
+            }
+        }
+        let came = these(next.cases, &left, EACH);
+        if !came.is_empty() {
+            added += came.len();
+            set.extend(
+                (questions.iter())
+                    .filter_map(|q| environ::asked_in(q))
+                    .map(str::to_owned),
+            );
+            best.cases.extend(came);
+            left = statements.left_by(&best.cases);
+        }
+    }
+    if added > 0 {
+        best.notes.push(format!(
+            "a changed line was not reached without variables of the environment; {added} case(s) with {} set were added",
+            set.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+        best.counts = counts_of(&best.cases);
+    }
+    Ok(left)
 }
 
 /// The cases that came to statements `left`, `each` for each of them, those

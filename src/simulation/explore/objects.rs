@@ -321,7 +321,7 @@ pub(super) fn only_there<'e>(
 }
 
 /// The parameters the constructor of `class` cannot be called without.
-fn required_parameters(env: &dyn SimEnv, class: &str) -> Vec<String> {
+pub(in crate::simulation) fn required_parameters(env: &dyn SimEnv, class: &str) -> Vec<String> {
     let init = env.enums().find_method(class, "__init__");
     let Some((def, _, _)) = init.and_then(|(symbol, _)| env.function(&symbol)) else {
         return Vec::new();

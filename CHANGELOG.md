@@ -22,6 +22,12 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 - An attribute that no class of the repository has, read by a mixin or by a base of a class that also derives from outside code (`self.attachments` in `class PicturesMixin`), is a value from outside. These methods failed with `AttributeError` in every case.
 
+- Code that reads variables of the environment runs with them too. When every case fails because a variable is not set (`sys.exit(1)`, `raise ValueError("no BUCKET")`), or a changed line is only reached with one, Explore sets it, and a note names it. A scenario does the same with the stub `"?os.environ['BUCKET'] is set": true`.
+
+- A method of a class whose framework calls `setup(...)` or the like before it gets the attributes that method sets, also when the class has a base outside the repository. A dataclass whose `__post_init__` refuses every value made up for it is used with these values, and what only such an object shows is of medium confidence.
+
+- Methods of a class whose constructor needs other arguments after the change (`Handler(name, enable_worker)`, then `Handler(name, config)`) are run: both objects are made without what only one version takes, and the attributes that come from it are the same values from outside in both. Every case of such methods was UNKNOWN. A note says so.
+
 - [`docs/INTERFACE.md`](docs/INTERFACE.md): what stays the same through every 1.x version (options, exit codes, fields, diagnostic codes, scenario files) and what may change. Every field of the schema has a description.
 
 - More of Python is run, each compared with CPython 3.13:
@@ -42,6 +48,9 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - The widths of a format that come from its arguments (`"%*d"`, `"%.*f"`); `math.isqrt`, `math.lcm`, `date.fromordinal`; functions of `math`, `os.path` and other modelled modules held in a value (`f = math.factorial`).
   - `datetime.strptime` of known texts, with its errors, and every form of `date.fromisoformat` and `datetime.fromisoformat`.
   - What a generator returns (`total = yield from count(rows)`, `StopIteration.value`), and `send()` to one that does not use what it is sent.
+  - Coroutines written as generators (`@asyncio.coroutine` with `yield from`), and generator functions behind other decorators from outside (`@defer.inlineCallbacks`, `@pytest.hookimpl(hookwrapper=True)`), when Explore runs them.
+  - `super().__doc__`, `fromkeys` of `OrderedDict` and on a dict, and `asyncio.TimeoutError` and `concurrent.futures.TimeoutError` as the `TimeoutError` they are.
+  - `__class__` in a method, `readline(n)` of `io.StringIO` and `io.BytesIO`, `"name" in Class.__dict__` of a class with a base from outside, annotations of `TypedDict` classes, `field(default_factory=list[str])`, `globals().update(...)`.
   - `dataclasses.fields`, `@dataclass(init=False)`, and the hooks of `json.loads` (`object_hook`, `parse_float`, ...).
   - `await event.wait()` of an event nobody has set: the run goes on as if another task had set it, with a note.
   - Attributes named by a value from outside (`setattr(self, section, {})` in a loop over a parser's sections), and `conns.pop(key)` or `del conns[key]` of a mapping from outside: the key is gone afterwards.
@@ -57,6 +66,14 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - The schema of `analysis.json` is 1.0, and so is the version of scenario files (`"scenario_version": "1.0"`); files that say `0.1` are read as before.
 
 ### Fixed
+
+- Functions that give a generator were "same" when only the value it returns at its end changed.
+
+- An outside value compared with an object that has fields (`Node("a") in store.nodes()`) was asked about by the class of the object alone, so a version with other values in the fields could count as the same.
+
+- An attribute that a class sets on itself while its module is imported (`cls.meta = ...` in a method that `__new__` calls) gave an `AttributeError` Python does not raise. So did an attribute of an object whose class shares its name with one that has a base outside the repository: there the case was UNKNOWN.
+
+- For new code whose inputs could not be built, the notes counted the errors of the constructor as errors of the function.
 
 - `r = yield from gen()` gave `None` for a generator with a `return` value. `gen.send(x)` was taken for a call outside the repository, and what the generator did with `x` was missing; for a generator that uses it the case is UNKNOWN now.
 

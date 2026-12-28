@@ -1,0 +1,109 @@
+Constructors that need other arguments in the two versions and set the same attributes:
+what comes from those arguments is the same value from outside in both.
+=== base m.py
+from abc import ABC, abstractmethod
+
+
+class Config:
+    def __init__(self, path):
+        self.postgres = path.get("postgres", True)
+        self.worker = path.get("worker", True)
+
+
+class Handler(ABC):
+    def __init__(self, name: str, scope: dict, enable_postgres: bool, enable_worker: bool):
+        self.name = name
+        self.scope = scope
+        self.enable_postgres = enable_postgres
+        self.enable_worker = enable_worker
+
+    @abstractmethod
+    def setup(self, n: int):
+        ...
+
+    def run(self, n: int):
+        done = []
+        if self.enable_postgres:
+            done.append(self.setup(n))
+        if self.enable_worker:
+            done.append("worker")
+        return done
+
+    def same(self, n: int):
+        if self.enable_worker:
+            return self.name, n
+        return n
+
+
+class Django(Handler):
+    def setup(self, n: int):
+        return n * 2
+
+
+class Policy:
+    def __init__(self, principal: str, account: str):
+        self.principal = principal
+        self.account = account
+        self.allow = []
+
+    def build(self, n: int):
+        return {"id": self.principal, "n": n + len(self.allow)}
+
+    def owner(self, n: int):
+        return f"{self.principal}/{self.account}"
+=== head m.py
+from abc import ABC, abstractmethod
+
+
+class Config:
+    def __init__(self, path):
+        self.postgres = path.get("postgres", True)
+        self.worker = path.get("worker", True)
+
+
+class Handler(ABC):
+    def __init__(self, name: str, scope: dict, config: Config):
+        self.name = name
+        self.scope = scope
+        self.enable_postgres = config.postgres
+        self.enable_worker = config.worker
+
+    @abstractmethod
+    def setup(self, n: int):
+        ...
+
+    def run(self, n: int):
+        done = []
+        if self.enable_postgres:
+            done.append(self.setup(n))
+        if self.enable_worker:
+            done.append("workers")
+        return done
+
+    def same(self, n: int):
+        if not self.enable_worker:
+            return n
+        return self.name, n
+
+
+class Django(Handler):
+    def setup(self, n: int):
+        return n * 2
+
+
+class Policy:
+    def __init__(self, principal: str, region: str):
+        self.principal = principal
+        self.account = region + ":x"
+        self.allow = []
+
+    def build(self, n: int):
+        return {"id": self.principal, "n": n + 1 + len(self.allow)}
+
+    def owner(self, n: int):
+        return f"{self.principal}-{self.account}"
+=== expect
+m.Handler.run: same output_changed
+m.Handler.same: branch_changed
+m.Policy.build: output_changed
+m.Policy.owner: output_changed

@@ -26,10 +26,11 @@ use crate::languages::python::enums::{
 };
 use crate::languages::python::eval::{
     CLOCK_CALLS, ENVIRONMENT_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv,
-    class_constant, environment_values, is_class_of_builtins, literal_default, stdlib_construct,
+    class_constant, environ, environment_values, is_class_of_builtins, literal_default,
+    stdlib_construct,
 };
 use crate::languages::python::value::Flow;
-use crate::languages::python::value::{Object, ObjectKind, Value};
+use crate::languages::python::value::{GOES_ON, Object, ObjectKind, Value};
 use crate::model::{
     CaseResult, CaseScenario, Comparison3, Confidence, Exploration, ExploreCase, ExploreCounts,
     ExploreDimension, NodeKind, RanCase, RunStatus, TypedValue,
@@ -56,7 +57,7 @@ mod json_texts;
 mod lookups;
 mod named;
 mod nested;
-mod objects;
+pub(super) mod objects;
 mod places;
 pub mod ran;
 mod reach;
@@ -320,9 +321,18 @@ impl Literals {
                 self.compared += 1;
             }
         }
-        if documented.is_empty() && !self.strs.iter().any(|s| s.contains("://")) {
-            self.strs
-                .insert(self.compared, "https://example.com/path?q=1".into());
+        // One of the code's own comes with the texts it compares, not after
+        // all that it only holds. A bare scheme (`"https://"`) is none.
+        let whole = |s: &String| {
+            s.split_once("://")
+                .is_some_and(|(_, host)| !host.is_empty())
+        };
+        if documented.is_empty() && !self.strs[..self.compared].iter().any(whole) {
+            let url = match self.strs.iter().position(whole) {
+                Some(at) => self.strs.remove(at),
+                None => "https://example.com/path?q=1".into(),
+            };
+            self.strs.insert(self.compared, url);
             self.compared += 1;
         }
         let hosts: Vec<String> = self.strs[..self.compared]
@@ -1763,10 +1773,11 @@ fn made_by_call(class: &str, def: &RecordDef, envs: &[&dyn SimEnv]) -> bool {
         && envs.iter().all(takes)
 }
 
-/// An object of a dataclass or NamedTuple with these field values, or the
-/// call that makes it.
-fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: bool) -> Value {
-    if call {
+/// An object of a dataclass or NamedTuple with these field values, or, with
+/// `call`, the call that makes it: `Some(true)` for one that goes on after
+/// what fails in it.
+fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: Option<bool>) -> Value {
+    if let Some(unfinished) = call {
         // `attrs` names a parameter without the underscores of its field.
         let name = |f: &crate::languages::python::enums::FieldDef| match def.attrs {
             true => f.name.trim_start_matches('_').to_owned(),
@@ -1776,7 +1787,7 @@ fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: bool) -> 
         return Value::New(std::rc::Rc::new(crate::languages::python::value::NewVal {
             class: class.to_owned(),
             args: taken.map(|(f, v)| (name(f), v)).collect(),
-            unfinished: false,
+            unfinished,
         }));
     }
     Value::Object(std::rc::Rc::new(Object {
@@ -1818,7 +1829,7 @@ fn record_candidates(
 ) -> Option<Vec<Value>> {
     let (def, per) = record_fields(class, lits, envs)?;
     let base: Vec<Value> = per.iter().map(|c| c[0].clone()).collect();
-    let call = made_by_call(class, &def, envs);
+    let call = made_by_call(class, &def, envs).then_some(lits.unfinished);
     let mut out = vec![make_record(class, &def, base.clone(), call)];
     // One other value of each field the code reads, then a further one, then
     // the fields it does not read.
@@ -3845,6 +3856,12 @@ fn explore_unguarded(
     Ok(best)
 }
 
+/// What either version lists, that of the first one before.
+fn of_both(before: &[String], after: &[String]) -> Vec<String> {
+    let new = after.iter().filter(|x| !before.contains(x));
+    before.iter().chain(new).cloned().collect()
+}
+
 /// The cases left unknown only because the versions use outside code
 /// differently say so instead. While the rounds of an entry are compared
 /// they count as unknown: a round that settles them says more.
@@ -4075,6 +4092,62 @@ fn explore_rounds(
     entry: &str,
     options: &ExploreOptions<'_>,
 ) -> Result<Exploration> {
+    let mut best = rounds_with_places(before, after, entry, options)?;
+    // Variables of the environment: it is empty, and the code may not do
+    // without them.
+    let mut stubs = options.fixed_stubs.clone();
+    for _ in 0..reach::VARIABLES {
+        let missing = reach::not_set(&best.cases, &stubs);
+        if best.skipped.is_some()
+            || missing.is_empty()
+            || !fails_everywhere(&best)
+            || past_deadline()
+            || past_round_deadline()
+        {
+            break;
+        }
+        stubs.extend(missing.iter().map(|q| (q.clone(), Value::Bool(true))));
+        SPENT.with(|s| s.set(0));
+        let with_them = ExploreOptions {
+            fixed_stubs: &stubs,
+            ..*options
+        };
+        let next = rounds_with_places(before, after, entry, &with_them)?;
+        if next.skipped.is_some() {
+            break;
+        }
+        let more = !reach::not_set(&next.cases, &stubs).is_empty();
+        if places::ran_through(&next) > places::ran_through(&best) || more {
+            let earlier = std::mem::replace(&mut best, next);
+            carry_changed(&mut best, earlier.cases);
+        }
+    }
+    let set: Vec<&str> = (stubs.keys())
+        .filter(|k| !options.fixed_stubs.contains_key(*k))
+        .filter(|k| best.cases.iter().any(|c| c.stubs.contains_key(*k)))
+        .filter_map(|k| environ::asked_in(k))
+        .collect();
+    if !set.is_empty() {
+        let set = set.into_iter().collect::<BTreeSet<_>>();
+        best.notes.push(format!(
+            "every case failed without variables of the environment; set here: {}",
+            set.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
+    Ok(best)
+}
+
+/// Whether no case of `e` came to its end in either version.
+fn fails_everywhere(e: &Exploration) -> bool {
+    !e.cases.is_empty() && places::ran_through(e) == 0.0
+}
+
+fn rounds_with_places(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    options: &ExploreOptions<'_>,
+) -> Result<Exploration> {
     places::begin();
     let mut best = rounds_with(before, after, entry, options)?;
     if best.skipped.is_some() || !places::fails_for_want(&best) {
@@ -4241,7 +4314,7 @@ fn rounds_with(
     let mut never_ran = None;
     let options = if best.skipped.is_none()
         && !options.unfinished
-        && never_built(&best)
+        && not_built(&best)
         && !past_deadline()
         && !past_round_deadline()
     {
@@ -4256,7 +4329,7 @@ fn rounds_with(
             &mut names,
             &mut next_held,
         )?;
-        if next.skipped.is_none() && !next.cases.is_empty() && !never_built(&next) {
+        if next.skipped.is_none() && !next.cases.is_empty() && !not_built(&next) {
             never_ran = Some(std::mem::replace(&mut best, next));
             missed = lookups::last();
             (found, held) = (names, next_held);
@@ -4646,7 +4719,7 @@ fn rounds_with(
     if never_ran.is_none()
         && best.skipped.is_none()
         && !options.unfinished
-        && never_built(&best)
+        && not_built(&best)
         && !past_deadline()
         && !past_round_deadline()
     {
@@ -4658,21 +4731,22 @@ fn rounds_with(
         };
         let mut next = rounds_with(before, after, entry, &went_on)?;
         SPENT.with(|s| s.set(s.get() + spent));
-        if next.skipped.is_none() && !nothing_settled(&next) && !never_built(&next) {
-            let why = best.cases.iter().find_map(|c| build_failure(&c.before));
-            next.notes.push(never_built_note(why.as_deref(), WENT_ON));
+        if next.skipped.is_none() && !nothing_settled(&next) && !not_built(&next) {
+            next.notes.push(went_on_note(&best));
             return Ok(next);
         }
     }
     if let Some(mut first) = never_ran {
-        let why = first.cases.iter().find_map(|c| build_failure(&c.before));
-        let note = |then: &str| never_built_note(why.as_deref(), then);
         if nothing_settled(&best) {
-            first.notes.push(note("the function itself was not run"));
+            let then = "the function itself was not run";
+            first.notes.push(match built_apart(&first) {
+                Some(why) => built_apart_note(&why, then),
+                None => never_built_note(first_failure(&first).as_deref(), then),
+            });
             first.ran.clear();
             return Ok(first);
         }
-        best.notes.push(note(WENT_ON));
+        best.notes.push(went_on_note(&first));
     }
     // Nothing is settled with objects either: that the code does not take
     // the other values is at least what both versions do.
@@ -4845,12 +4919,58 @@ fn enclosing_failure(r: &CaseResult) -> Option<String> {
 /// What the object is when its constructor went on after errors.
 const WENT_ON: &str = "the object is what the rest of the constructor makes, and the attributes it could not compute are values from outside";
 
+/// The note on constructors that need different arguments (see
+/// [`built_apart`]).
+fn built_apart_note(why: &str, then: &str) -> String {
+    format!("the constructors of the two versions need different arguments ({why}): {then}")
+}
+
+/// What the object is when both constructors ran without those.
+const LEFT_APART: &str = "both make the object without them, and the attributes that come from them are values from outside, the same in both";
+
 /// The note on a constructor that fails on all values, for the reason `why`.
 fn never_built_note(why: Option<&str>, then: &str) -> String {
     format!(
         "the constructor fails on every value made up for it ({}): {then}",
         why.unwrap_or("an error")
     )
+}
+
+/// Why no case could build its object in one of the versions when that is
+/// for the arguments: the constructors of the two versions need different
+/// ones.
+fn built_apart(e: &Exploration) -> Option<String> {
+    let lacks = |r: &CaseResult| {
+        build_failure(r).filter(|why| {
+            why.starts_with("TypeError: ")
+                && why.contains("() missing ")
+                && why.contains(" required ")
+        })
+    };
+    let mut why = None;
+    for c in &e.cases {
+        why = Some(lacks(&c.before).or_else(|| lacks(&c.after))?);
+    }
+    why
+}
+
+/// Whether no case ran the function in both versions, as an input of it
+/// could not be built.
+fn not_built(e: &Exploration) -> bool {
+    never_built(e) || built_apart(e).is_some()
+}
+
+fn first_failure(e: &Exploration) -> Option<String> {
+    e.cases.iter().find_map(|c| build_failure(&c.before))
+}
+
+/// The note on a function whose object its constructor made as far as it
+/// got, after the cases `first` in which it could not be made at all.
+fn went_on_note(first: &Exploration) -> String {
+    match built_apart(first) {
+        Some(why) => built_apart_note(&why, LEFT_APART),
+        None => never_built_note(first_failure(first).as_deref(), WENT_ON),
+    }
 }
 
 /// Whether neither version could build an input of any case.
@@ -4952,9 +5072,16 @@ fn carry_changed(best: &mut Exploration, earlier: Vec<ExploreCase>) {
 /// which exceptions it raises, each with the inputs of its first case.
 fn new_code_notes(e: &Exploration) -> Vec<String> {
     let mut raised: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    let mut unbuilt = 0;
     for c in e.cases.iter().filter(|c| c.same_error) {
+        let failure = build_failure(&c.after);
+        unbuilt += u32::from(failure.is_some());
         let reason = c.after.reason.as_deref().unwrap_or("an exception");
-        let kind = reason.split(':').next().unwrap_or(reason).trim().to_owned();
+        let error = failure.as_deref().unwrap_or(reason);
+        let mut kind = error.split(':').next().unwrap_or(error).trim().to_owned();
+        if failure.is_some() {
+            kind.push_str(" in the constructor of an input");
+        }
         let entry = raised.entry(kind).or_insert_with(|| {
             // The arguments, then the values the case made up for calls and
             // questions: a function without parameters is still shown with
@@ -4982,11 +5109,15 @@ fn new_code_notes(e: &Exploration) -> Vec<String> {
         entry.0 += 1;
     }
     let mut notes = vec![format!(
-        "new code, run alone on {} generated case(s): returns a value in {}, raises in {}, unknown in {}",
+        "new code, run alone on {} generated case(s): returns a value in {}, raises in {}, unknown in {}{}",
         e.cases.len(),
         e.counts.same,
-        e.counts.same_error,
-        e.counts.unknown
+        e.counts.same_error - unbuilt,
+        e.counts.unknown,
+        match unbuilt {
+            0 => String::new(),
+            n => format!(", does not run in {n} whose input cannot be built"),
+        }
     )];
     for (kind, (count, example)) in raised {
         let example: String = example.chars().take(300).collect();
@@ -7162,7 +7293,7 @@ fn explore_round(
         }
     }
     for (question, answer) in fixed_stubs {
-        if reach::makes_raise(question) {
+        if reach::makes_raise(question) || environ::asked_in(question).is_some() {
             dims.push((question.clone(), "stub", vec![answer.clone()]));
         }
     }
@@ -7395,7 +7526,7 @@ fn explore_round(
                 .iter()
                 .map(|&d| dims[d].2[idx[d]].clone())
                 .collect();
-            let call = made_by_call(class, def, &[after, before]);
+            let call = made_by_call(class, def, &[after, before]).then_some(unfinished);
             let v = make_record(class, def, values, call);
             inputs.insert(param.clone(), typed(&v));
             spec_inputs.insert(param.clone(), json(&v));
@@ -8148,13 +8279,8 @@ fn explore_round(
                 run.before.changed_ran.clone(),
                 run.after.changed_ran.clone(),
             ],
-            may_raise: {
-                let mut both = run.before.may_raise.clone();
-                let new =
-                    (run.after.may_raise.iter()).filter(|q| !run.before.may_raise.contains(q));
-                both.extend(new.cloned());
-                both
-            },
+            may_raise: of_both(&run.before.may_raise, &run.after.may_raise),
+            not_set: of_both(&run.before.not_set, &run.after.not_set),
             confidence: None,
             confidence_reason: None,
         };
@@ -8423,6 +8549,11 @@ fn confidence(
         (
             Confidence::Low,
             "only the error changed, past code outside the repository whose values are made up",
+        )
+    } else if (case.inputs.values()).any(|v| v.repr.contains(GOES_ON)) {
+        (
+            Confidence::Medium,
+            "the constructor of an input raises an exception on every value made up for it, so whether such an object can be there is not known",
         )
     } else if case.inputs.is_empty() && case.then_call.iter().all(BTreeMap::is_empty) {
         (Confidence::High, "no input is made up")
@@ -9169,6 +9300,7 @@ mod tests {
             none_place: None,
             changed_ran: Default::default(),
             may_raise: Default::default(),
+            not_set: Default::default(),
             status: RunStatus::Unknown,
             result: None,
             reason: None,
@@ -9212,6 +9344,7 @@ mod tests {
             none_place: None,
             changed_ran: Default::default(),
             may_raise: Default::default(),
+            not_set: Default::default(),
             status: RunStatus::Value,
             result: Some(crate::model::TypedValue::of(&Value::generator(
                 "tracks",
@@ -9330,6 +9463,7 @@ mod tests {
             hidden: Vec::new(),
             changed_ran: Default::default(),
             may_raise: Default::default(),
+            not_set: Default::default(),
             difference: None,
             confidence: None,
             confidence_reason: None,
@@ -9493,6 +9627,7 @@ mod tests {
             hidden: Vec::new(),
             changed_ran: Default::default(),
             may_raise: Default::default(),
+            not_set: Default::default(),
             difference: None,
             confidence: None,
             confidence_reason: None,

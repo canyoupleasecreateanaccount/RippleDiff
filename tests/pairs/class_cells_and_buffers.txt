@@ -1,0 +1,125 @@
+The class around a method, lines of a buffer, texts and bytes from outside.
+=== base m.py
+import io
+import store
+from contextlib import asynccontextmanager
+
+
+class Base:
+    def __setattr__(self, name, value):
+        if name in __class__.__dict__:
+            raise AttributeError(name)
+        super().__setattr__(name, value)
+
+    def who(self, x: int):
+        return __class__.__name__, x
+
+
+class Derived(Base):
+    def __init__(self, n):
+        self.n = n
+
+
+def cell(n: int):
+    return Derived(n).n, Derived(n).who(n)
+
+
+def lines(data: bytes):
+    f = io.BytesIO(data)
+    a = f.readline()
+    b = f.readline(3)
+    return a, b, f.readlines()
+
+
+def text_lines(data: str):
+    f = io.StringIO(data)
+    a = f.readline()
+    return a, f.readlines()
+
+
+def title(s: str):
+    return s.title(), s
+
+
+def raw(x: int):
+    return bytes.fromhex(store.text()), x
+
+
+@asynccontextmanager
+async def opened(n):
+    store.start(n)
+    try:
+        yield n + 1
+    finally:
+        store.stop(n)
+
+
+async def uses(n: int):
+    async with opened(n) as got:
+        return got * 2
+=== head m.py
+import io
+import store
+from contextlib import asynccontextmanager
+
+
+class Base:
+    def __setattr__(self, name, value):
+        if name in __class__.__dict__:
+            raise AttributeError(name)
+        super().__setattr__(name, value)
+
+    def who(self, x: int):
+        return __class__.__name__, x + 1
+
+
+class Derived(Base):
+    def __init__(self, n):
+        self.n = n
+
+
+def cell(n: int):
+    return Derived(n).n, Derived(n).who(n)
+
+
+def lines(data: bytes):
+    f = io.BytesIO(data)
+    a = f.readline()
+    b = f.readline(3)
+    return b, a, f.readlines()
+
+
+def text_lines(data: str):
+    f = io.StringIO(data)
+    a = f.readline()
+    return f.readlines()
+
+
+def title(s: str):
+    return s.title(), s + 'x'
+
+
+def raw(x: int):
+    return bytes.fromhex(store.text()), x + 1
+
+
+@asynccontextmanager
+async def opened(n):
+    store.start(n)
+    try:
+        yield n + 1
+    finally:
+        store.stop(n)
+
+
+async def uses(n: int):
+    async with opened(n) as got:
+        return got * 3
+=== expect
+m.Base.who: output_changed
+m.cell: output_changed
+m.lines: same output_changed
+m.raw: output_changed
+m.text_lines: output_changed
+m.title: output_changed
+m.uses: same output_changed

@@ -1,0 +1,53 @@
+Names a module binds with `globals().update(...)`: entries of the dict it
+is given, or of the value from outside.
+=== base m.py
+import conf
+import yaml
+
+
+def load(name):
+    with open(name) as f:
+        return yaml.safe_load(f)
+
+
+globals().update(load("a.yml"))
+globals().update({"LIMIT": 3})
+
+
+def limit(x: int) -> int:
+    return x + LIMIT
+
+
+def engine(x: int):
+    return connect(URL, x + 1)
+
+
+def port(x: int):
+    return conf.PORT, x
+=== head m.py
+import conf
+import yaml
+
+
+def load(name):
+    with open(name) as f:
+        return yaml.safe_load(f)
+
+
+globals().update(load("a.yml"))
+globals().update({"LIMIT": 4})
+
+
+def limit(x: int) -> int:
+    return x + LIMIT
+
+
+def engine(x: int):
+    return connect(URL, x + 2)
+
+
+def port(x: int):
+    return conf.PORT, x + 1
+=== expect
+m.engine: outside_changed
+m.port: output_changed

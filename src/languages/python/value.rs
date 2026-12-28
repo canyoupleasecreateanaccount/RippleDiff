@@ -2377,6 +2377,10 @@ impl Value {
                     && a.owner.is_none()
                     && b.owner.is_none()
                     && a.end.is_like(&b.end)
+                    && match (&a.returned, &b.returned) {
+                        (Some(x), Some(y)) => x.same_at(y, depth + 1, seen),
+                        _ => false,
+                    }
                     && seq(
                         &a.items[a.pos.min(a.items.len())..],
                         &b.items[b.pos.min(b.items.len())..],
@@ -2923,11 +2927,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
                 .collect::<Vec<_>>()
                 .join(", "),
-            if n.unfinished {
-                " as far as its constructor gets"
-            } else {
-                ""
-            }
+            if n.unfinished { GOES_ON } else { "" }
         ),
         other => ScalarRepr(other).to_string(),
     }
@@ -3299,7 +3299,10 @@ pub fn first_unknown_attr(v: &Value) -> Option<String> {
             Value::Tuple(items) => any(items.iter(), depth, seen),
             Value::View(_, d) => walk(&Value::Dict(d.clone()), depth + 1, seen),
             Value::Set(items, _) => any(items.borrow().iter(), depth, seen),
-            Value::Gen(g) => any(g.borrow().items.iter(), depth, seen),
+            Value::Gen(g) => {
+                let g = g.borrow();
+                any(g.items.iter().chain(&g.returned), depth, seen)
+            }
             _ => None,
         }
     }
@@ -3358,7 +3361,10 @@ pub fn unknown_beside(v: &Value, root: &Object) -> Option<String> {
             }
             Value::Tuple(items) => any(items.iter(), depth, seen),
             Value::Set(items, _) => any(items.quiet().iter(), depth, seen),
-            Value::Gen(g) => any(g.borrow().items.iter(), depth, seen),
+            Value::Gen(g) => {
+                let g = g.borrow();
+                any(g.items.iter().chain(&g.returned), depth, seen)
+            }
             _ => None,
         }
     }
@@ -3436,6 +3442,9 @@ pub fn is_external(class: &str) -> bool {
     class.starts_with(EXTERNAL_PREFIX)
 }
 
+/// What an object is told by whose constructor went on after errors.
+pub const GOES_ON: &str = " as far as its constructor gets";
+
 /// An external value that is the text of other external values (see
 /// `Interp::external_text`): a str whose content is not known.
 pub fn is_external_text(v: &Value) -> bool {
@@ -3457,9 +3466,10 @@ pub fn is_external_text(v: &Value) -> bool {
     }) {
         return true;
     }
-    // Made by the run, so without the `#n` of a call outside the code.
+    // Made by the run, so without the `#n` of a call outside the code. The
+    // last one is a variable of the environment a stub sets.
     label.ends_with(')')
-        && ["str(", "repr(", "join(", "format("]
+        && ["str(", "repr(", "join(", "format(", "os.getenv("]
             .iter()
             .any(|p| label.starts_with(p))
 }
@@ -7411,14 +7421,14 @@ pub fn needs_code(v: &Value) -> bool {
 pub fn compared_fields(v: &Value) -> Option<Vec<Value>> {
     match v {
         Value::Object(o) if o.custom || is_placeholder(&o.class) => None,
-        Value::Object(o)
-            if o.kind == ObjectKind::NamedTuple
-                || o.kind == ObjectKind::Dataclass && (o.eq || o.order) =>
-        {
-            o.field_values()
-        }
+        Value::Object(o) if compares_fields(o) => o.field_values(),
         _ => None,
     }
+}
+
+/// Whether the generated `==` of `o` compares its fields.
+pub fn compares_fields(o: &Object) -> bool {
+    o.kind == ObjectKind::NamedTuple || o.kind == ObjectKind::Dataclass && (o.eq || o.order)
 }
 
 fn holds(v: &Value, wanted: &dyn Fn(&Value) -> bool) -> bool {

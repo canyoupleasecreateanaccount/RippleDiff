@@ -249,6 +249,9 @@ struct Class {
     body: BTreeSet<String>,
     /// Attributes its methods set on their object.
     on_self: BTreeSet<String>,
+    /// Attributes in which it keeps an object of itself (`cls.only =
+    /// super().__new__(cls)`).
+    own_objects: BTreeSet<String>,
     at: [u32; 2],
 }
 
@@ -739,6 +742,9 @@ impl<'a> Visitor<'a> for Walk<'a, '_> {
                 };
                 for t in &a.targets {
                     self.holds(t, &a.value, false);
+                    if let Expr::Attribute(t) = t {
+                        self.keeps_own(t, &a.value);
+                    }
                     if let Expr::Name(n) = t
                         && !self.code().globals.contains(n.id.as_str())
                     {
@@ -890,6 +896,38 @@ impl<'a> Walk<'a, '_> {
             if returns.len() < MAX_SOURCES && !returns.contains(&s) {
                 returns.push(s);
             }
+        }
+    }
+
+    /// `cls.only = super().__new__(cls)`, `cls.only = cls()` in a method:
+    /// the class keeps an object of itself.
+    fn keeps_own(&mut self, t: &ast::ExprAttribute, value: &Expr) {
+        let Expr::Name(of) = t.value.as_ref() else {
+            return;
+        };
+        let code = &self.program.codes[self.cur];
+        let Some(class) = code.class.clone() else {
+            return;
+        };
+        let names_it = |n: &str| {
+            code.on_class && code.this.as_deref() == Some(n) || class.rsplit('.').next() == Some(n)
+        };
+        let made = match value {
+            Expr::Call(c) => {
+                is_new_call(c)
+                    || matches!(c.func.as_ref(), Expr::Name(n) if names_it(n.id.as_str()))
+            }
+            Expr::Name(n) => {
+                let path = code.locals.get(n.id.as_str());
+                matches!(path, Some(Some(p)) if p[..] == [MADE])
+            }
+            _ => false,
+        };
+        if made
+            && names_it(of.id.as_str())
+            && let Some(k) = self.program.classes.get_mut(&class)
+        {
+            k.own_objects.insert(t.attr.to_string());
         }
     }
 
@@ -1895,6 +1933,18 @@ impl Runner<'_, '_> {
                     if let Some(f) = self.method(&class, m) {
                         let on_class = self.program.codes[f].on_class;
                         start(f, Some(class), instance || !on_class);
+                    }
+                }
+                // `cls.only.start()` of an object the class keeps.
+                [attr, m] => {
+                    let keeps = |c: &String| {
+                        let k = self.program.classes.get(c);
+                        k.is_some_and(|k| k.own_objects.contains(attr))
+                    };
+                    if self.chain(&class).iter().any(keeps)
+                        && let Some(f) = self.method(&class, m)
+                    {
+                        start(f, Some(class), true);
                     }
                 }
                 _ => {}

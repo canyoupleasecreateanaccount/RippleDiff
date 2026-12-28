@@ -15,6 +15,9 @@ use ruff_python_ast::{Expr, Stmt};
 use super::value::{self, Value};
 use super::{Abort, Interp, R, Val};
 
+/// The exception `twisted.internet.defer.returnValue()` raises.
+pub(super) const RETURN_VALUE: &str = "_DefGen_Return";
+
 /// Whether the body of a generator function uses the value of a `yield`
 /// (`x = yield`), or hands what is sent on (`yield from`).
 pub(super) fn reads_sent(body: &[Stmt]) -> bool {

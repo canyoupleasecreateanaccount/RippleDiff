@@ -893,6 +893,7 @@ impl SideOutcome {
                 none_place: None,
                 changed_ran: Default::default(),
                 may_raise: Default::default(),
+                not_set: Default::default(),
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 built_conditions: 0,
@@ -1034,6 +1035,7 @@ fn run_side_unguarded(
                 none_place: None,
                 changed_ran: Default::default(),
                 may_raise: Default::default(),
+                not_set: Default::default(),
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 built_conditions: 0,
@@ -1330,6 +1332,9 @@ fn run_side_unguarded(
             crate::languages::python::value::GenEnd::Unknown(r) => {
                 Some(format!("the generator it returns stops: {r}"))
             }
+            crate::languages::python::value::GenEnd::Done if g.borrow().returned.is_none() => {
+                Some("what the generator returns at its end is not known".into())
+            }
             _ => None,
         },
         _ => None,
@@ -1495,6 +1500,7 @@ fn run_side_unguarded(
             none_place: out.none_place.clone(),
             changed_ran: std::mem::take(&mut out.changed_ran),
             may_raise: std::mem::take(&mut out.may_raise),
+            not_set: std::mem::take(&mut out.not_set),
             facts: out.facts.clone(),
             known_conditions,
             built_conditions,
@@ -1593,6 +1599,7 @@ fn holds_code(v: &Value, opaque: bool) -> bool {
                     || matches!(g.end, crate::languages::python::value::GenEnd::Unknown(_))
                     || g.items[g.pos.min(g.items.len())..]
                         .iter()
+                        .chain(&g.returned)
                         .any(|x| walk(x, opaque, depth + 1, seen))
             }
             Value::List(l) => {
@@ -2094,63 +2101,119 @@ fn run_in_order(
     )
 }
 
+/// Whether the dataclass or named tuple `class` has the field `name`;
+/// `None` for another class.
+fn has_field(env: &dyn SimEnv, class: &str, name: &str) -> Option<bool> {
+    use crate::languages::python::enums::RecordKind;
+    let def = env.enums().module_record(class)?;
+    (def.kind != RecordKind::Plain).then(|| def.fields.iter().any(|f| f.name == name))
+}
+
 /// The inputs of one version, and what they leave out of the scenario's.
 type OwnArguments = (BTreeMap<String, serde_json::Value>, Vec<String>);
 
 /// The inputs of the version `env` when an object among them is built with
 /// an argument its constructor there does not take, and that of the `other`
 /// version cannot do without: as a parameter of the entry that one version
-/// alone has, it goes to that version.
+/// alone has, it goes to that version. So does a field a dataclass or a
+/// named tuple has in the `other` version only.
+///
+/// An object whose constructor goes on without what it lacks, as the two
+/// versions need different arguments, gets none of these in either: what
+/// comes from them is the same value from outside in both.
 fn own_arguments(
     spec: &ScenarioSpec,
     given: &BTreeMap<String, serde_json::Value>,
     env: &dyn SimEnv,
     other: &dyn SimEnv,
 ) -> Option<OwnArguments> {
-    /// Takes them out of `v` and all it holds: the class and the argument.
+    /// How an input gives an object its values: the key of its class, that
+    /// of the values, and what they are.
+    const FORMS: [(&str, &str, bool); 2] = [("new", "args", false), ("object", "fields", true)];
+    type Given = serde_json::Map<String, serde_json::Value>;
+    /// Takes them out of `v` and all it holds: the class, the argument or
+    /// field, and whether it is a field.
     fn take_out(
         v: &mut serde_json::Value,
-        foreign: &dyn Fn(&str, &str) -> bool,
-        out: &mut BTreeSet<(String, String)>,
+        foreign: &dyn Fn(&str, &str, bool) -> bool,
+        apart: &dyn Fn(&str, &Given) -> Vec<String>,
+        out: &mut BTreeSet<(String, String, bool)>,
     ) {
-        let class = v.get("new").and_then(|c| c.as_str()).map(str::to_owned);
-        if let (Some(class), Some(args)) = (
-            class,
-            v.get_mut("args").and_then(serde_json::Value::as_object_mut),
-        ) {
-            let theirs: Vec<String> = args
-                .keys()
-                .filter(|k| foreign(&class, k))
-                .cloned()
-                .collect();
-            for k in theirs {
-                args.remove(&k);
-                out.insert((class.clone(), k));
+        for (key, held, field) in FORMS {
+            let class = v.get(key).and_then(|c| c.as_str()).map(str::to_owned);
+            let goes_on = v.get("unfinished").and_then(|u| u.as_bool()) == Some(true);
+            if let (Some(class), Some(args)) = (
+                class,
+                v.get_mut(held).and_then(serde_json::Value::as_object_mut),
+            ) {
+                let own = match goes_on && !field {
+                    true => apart(&class, args),
+                    false => Vec::new(),
+                };
+                let theirs: Vec<String> = args
+                    .keys()
+                    .filter(|k| own.contains(k) || foreign(&class, k, field))
+                    .cloned()
+                    .collect();
+                for k in theirs {
+                    args.remove(&k);
+                    out.insert((class.clone(), k, field));
+                }
             }
         }
         match v {
-            serde_json::Value::Object(o) => o.values_mut().for_each(|v| take_out(v, foreign, out)),
-            serde_json::Value::Array(a) => a.iter_mut().for_each(|v| take_out(v, foreign, out)),
+            serde_json::Value::Object(o) => {
+                (o.values_mut()).for_each(|v| take_out(v, foreign, apart, out));
+            }
+            serde_json::Value::Array(a) => {
+                (a.iter_mut()).for_each(|v| take_out(v, foreign, apart, out));
+            }
             _ => {}
         }
     }
-    let foreign = |class: &str, k: &str| {
+    let foreign = |class: &str, k: &str, field: bool| {
+        if field {
+            return has_field(env, class, k) == Some(false)
+                && has_field(other, class, k) == Some(true);
+        }
         !explore::constructor_accepts(env, class, k)
             && explore::constructor_requires(other, class, k)
+    };
+    // The arguments the constructor here needs alone, when the other one
+    // needs some that are not given.
+    let apart = |class: &str, args: &Given| {
+        let alone = |env: &dyn SimEnv, other: &dyn SimEnv| {
+            let mut names = explore::objects::required_parameters(env, class);
+            names.retain(|k| !explore::constructor_accepts(other, class, k));
+            names
+        };
+        let (here, there) = (alone(env, other), alone(other, env));
+        match there.iter().chain(&here).all(|k| args.contains_key(k)) {
+            true => Vec::new(),
+            false => here,
+        }
     };
     let mut inputs = None;
     let mut left_out = Vec::new();
     for (name, v) in &spec.inputs {
         let mut own = given.get(name).unwrap_or(v).clone();
         let mut out = BTreeSet::new();
-        take_out(&mut own, &foreign, &mut out);
+        take_out(&mut own, &foreign, &apart, &mut out);
         if out.is_empty() {
             continue;
         }
-        for (class, k) in out {
-            left_out.push(format!(
-                "input {name:?} is built without '{k}', which the constructor of {class} does not take in this version"
-            ));
+        for (class, k, field) in out {
+            left_out.push(match field {
+                true => format!(
+                    "input {name:?} is built without '{k}', which is no field of {class} in this version"
+                ),
+                false if explore::constructor_accepts(env, &class, &k) => format!(
+                    "input {name:?} is built without '{k}', which only the constructor of {class} in this version takes"
+                ),
+                false => format!(
+                    "input {name:?} is built without '{k}', which the constructor of {class} does not take in this version"
+                ),
+            });
         }
         inputs
             .get_or_insert_with(|| given.clone())

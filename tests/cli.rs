@@ -14037,11 +14037,11 @@ fn an_entry_behind_an_outside_decorator_runs_as_written() {
     );
 }
 
-/// A generator function behind a decorator from outside the analyzed code
-/// does not run as written: `@asyncio.coroutine` makes it a coroutine, and
-/// its generator object is not what `async def` gives (prometheus-async).
+/// `@asyncio.coroutine` makes a coroutine function of a generator function:
+/// `yield from` is its `await`, so `async def` is no change
+/// (prometheus-async).
 #[test]
-fn a_generator_behind_an_outside_decorator_stays_unknown() {
+fn a_coroutine_written_as_a_generator_is_one() {
     let server = "import asyncio\n\n\nclass Server:\n    def __init__(self, port):\n        self.port = port\n\n\n";
     let before = format!(
         "{server}@asyncio.coroutine\ndef start(loop, port=0):\n    yield from loop.create_server(port)\n    return Server(port)\n"
@@ -14052,7 +14052,8 @@ fn a_generator_behind_an_outside_decorator_stays_unknown() {
     let data = explore_files(&[("m.py", &before, &after)]);
     let e = exploration(&data, "m.start");
     assert_eq!(e["counts"]["output_changed"], 0, "{e:#}");
-    assert!(e["counts"]["unknown"].as_u64().unwrap() > 0, "{e:#}");
+    assert_eq!(e["counts"]["unknown"], 0, "{e:#}");
+    assert!(e["counts"]["same"].as_u64().unwrap() > 0, "{e:#}");
 }
 
 /// A run stopped by SIGTERM (`timeout`, a cancelled CI job) removes the

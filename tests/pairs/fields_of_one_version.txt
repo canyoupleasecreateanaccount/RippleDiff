@@ -1,0 +1,86 @@
+A field a dataclass or a named tuple has in one version only: the other
+version gets the same object without it.
+=== base m.py
+from dataclasses import dataclass
+from typing import NamedTuple
+
+
+@dataclass
+class Config:
+    username: str
+    password: str
+
+
+class Point(NamedTuple):
+    x: int
+    old: int = 0
+
+
+@dataclass
+class Holder:
+    point: Point
+    size: int
+
+
+def label(cfg: Config) -> str:
+    return cfg.username + ":" + cfg.password
+
+
+def shown(cfg: Config):
+    return cfg
+
+
+def path(cfg: Config) -> str:
+    return cfg.username
+
+
+def moved(p: Point) -> int:
+    return p.x + 1
+
+
+def held(h: Holder) -> int:
+    return h.point.x + h.size
+=== head m.py
+from dataclasses import dataclass
+from typing import NamedTuple
+
+
+@dataclass
+class Config:
+    username: str
+    password: str
+    store: str
+
+
+class Point(NamedTuple):
+    x: int
+    y: int
+
+
+@dataclass
+class Holder:
+    point: Point
+    size: int
+
+
+def label(cfg: Config) -> str:
+    return cfg.username + ":" + cfg.password
+
+
+def shown(cfg: Config):
+    return cfg
+
+
+def path(cfg: Config) -> str:
+    return cfg.store or cfg.username
+
+
+def moved(p: Point) -> int:
+    return p.x + p.y
+
+
+def held(h: Holder) -> int:
+    return h.point.x + h.size
+=== expect
+m.moved: same output_changed
+m.path: same output_changed

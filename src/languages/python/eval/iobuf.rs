@@ -219,8 +219,11 @@ pub(super) fn call(
             store(o, &buf, end.max(pos));
             ok(v)
         }
-        ("readline", []) => {
-            let end = buf.find_newline(pos).map_or(buf.len(), |i| i + 1).max(pos);
+        ("readline", [] | [_]) if let Some(most) = size(args.first()) => {
+            let end = buf.find_newline(pos).map_or(buf.len(), |i| i + 1);
+            let end = end
+                .min(most.map_or(end, |n| pos.saturating_add(n)))
+                .max(pos);
             let v = buf.slice(pos, end);
             store(o, &buf, end.max(pos));
             ok(v)

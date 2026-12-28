@@ -1,0 +1,125 @@
+Coroutines written as generators (`@asyncio.coroutine`, `@types.coroutine`):
+`yield from` awaits, and calling one makes a coroutine.
+=== base m.py
+import asyncio
+import types
+from asyncio import coroutine
+
+
+class Server:
+    def __init__(self, port):
+        self.port = port
+
+
+@asyncio.coroutine
+def start(loop, port=0):
+    yield from loop.create_server(port)
+    return Server(port)
+
+
+@coroutine
+def twice(x):
+    yield from asyncio.sleep(1)
+    return x * 2
+
+
+@types.coroutine
+def pause(x):
+    yield
+    return x + 1
+
+
+def total(x):
+    @asyncio.coroutine
+    def inner(y):
+        a = yield from twice(y)
+        return a + x
+    return inner
+
+
+async def caller(x):
+    return await twice(x) + await pause(x)
+
+
+@asyncio.coroutine
+def nested(x):
+    f = total(x)
+    a = yield from f(3)
+    b = yield from pause(a)
+    return [a, b]
+
+
+@asyncio.coroutine
+def passes_on(xs):
+    yield from xs
+    return 1
+
+
+def makes(x):
+    c = twice(x)
+    return type(c).__name__ == "int"
+=== head m.py
+import asyncio
+import types
+from asyncio import coroutine
+
+
+class Server:
+    def __init__(self, port):
+        self.port = port
+
+
+async def start(loop, port=0):
+    await loop.create_server(port)
+    return Server(port)
+
+
+@coroutine
+def twice(x):
+    yield from asyncio.sleep(1)
+    return x * 3
+
+
+@types.coroutine
+def pause(x):
+    yield
+    return x + 1
+
+
+def total(x):
+    @asyncio.coroutine
+    def inner(y):
+        a = yield from twice(y)
+        return a + x
+    return inner
+
+
+async def caller(x):
+    return await twice(x) + await pause(x)
+
+
+@asyncio.coroutine
+def nested(x):
+    f = total(x)
+    a = yield from f(3)
+    b = yield from pause(a)
+    return [a, b]
+
+
+@asyncio.coroutine
+def passes_on(xs):
+    yield from xs
+    return 2
+
+
+def makes(x):
+    c = twice(x)
+    return type(c).__name__ == "int"
+=== expect
+m.caller: same output_changed
+m.makes: same
+m.nested: output_changed
+m.passes_on: output_changed unknown
+m.start: same
+m.total: same output_changed
+m.twice: same output_changed

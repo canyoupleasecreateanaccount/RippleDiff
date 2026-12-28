@@ -43,6 +43,7 @@ impl<'s> Interp<'s> {
             watch: None,
             cm: None,
             class_body: None,
+            awaits: false,
         }
     }
 
@@ -1276,6 +1277,62 @@ impl<'s> Interp<'s> {
         Ok(Some(made))
     }
 
+    /// [`Interp::class_annotations`] of a class with a base outside the
+    /// analyzed code: those of its own body. A `TypedDict` has those of its
+    /// bases before them, and a text among them is a `ForwardRef`.
+    fn annotations_over_outside(&mut self, class: &str, depth: usize) -> R<Val> {
+        let typed = |b: &String| {
+            matches!(
+                b.as_str(),
+                "typing.TypedDict" | "typing_extensions.TypedDict"
+            )
+        };
+        let typed_dict = self.outside_bases(class).iter().any(typed);
+        let own = match self.class_annotations(class, depth)? {
+            Some(Value::Dict(d)) => d.borrow().to_vec(),
+            _ => return Ok(None),
+        };
+        if !typed_dict {
+            return match own.is_empty() {
+                // Python before 3.14 gives those of a base then.
+                true => Ok(None),
+                false => Ok(self.class_annotations(class, depth)?),
+            };
+        }
+        let full = format!("{class}.(typed)");
+        if let Some(part) = self.class_parts.get(&full) {
+            return Ok(Some(part.clone()));
+        }
+        let mut items: Vec<(Value, Value)> = Vec::new();
+        let mut put = |k: Value, v: Value| match items.iter_mut().find(|(name, _)| *name == k) {
+            Some(held) => held.1 = v,
+            None => items.push((k, v)),
+        };
+        let bases = match self.snap.enums().record_def(class) {
+            Some(rec) if depth < self.limits.max_depth => rec.bases.clone(),
+            _ => return Ok(None),
+        };
+        for b in bases.iter().filter(|b| !typed(b)) {
+            match self.annotations_over_outside(b, depth + 1)? {
+                Some(Value::Dict(d)) => d
+                    .borrow()
+                    .iter()
+                    .for_each(|(k, v)| put(k.clone(), v.clone())),
+                _ => return Ok(None),
+            }
+        }
+        for (k, v) in own {
+            let v = match &v {
+                Value::Str(text) => value::external_object(&format!("typing.ForwardRef({text:?})")),
+                _ => v,
+            };
+            put(k, v);
+        }
+        let made = Value::dict(items);
+        self.class_parts.insert(full, made.clone());
+        Ok(Some(made))
+    }
+
     /// Whether nothing `class` derives from is written as `Base[T]`, for
     /// which Python keeps the bases as they are written.
     pub(super) fn lacks_orig_bases(&self, class: &str) -> bool {
@@ -1296,11 +1353,21 @@ impl<'s> Interp<'s> {
         depth: usize,
     ) -> R<Option<Val>> {
         let index = self.snap.enums();
-        if index.record_def(class).is_none() || self.class_line(class).is_none() {
+        if index.record_def(class).is_none() {
             return Ok(None);
         }
+        if self.class_line(class).is_none() {
+            return match name {
+                "__annotations__" => Ok(self.annotations_over_outside(class, depth)?.map(Some)),
+                _ => Ok(None),
+            };
+        }
         Ok(match name {
-            "__doc__" => Some(self.doc_of_class(class).unwrap_or(Some(Value::None))),
+            "__doc__" => Some(match self.doc_of_class(class) {
+                Some(doc) => doc,
+                // Made by a decorator, as for a dataclass without one.
+                None => self.unknown(format!("the __doc__ of {class} is not known")),
+            }),
             "__firstlineno__" | "__static_attributes__" => {
                 self.added_to_dict(class, name, depth)?.map(Some)
             }
@@ -1326,6 +1393,40 @@ impl<'s> Interp<'s> {
             }
             _ => None,
         })
+    }
+
+    /// `Class.__dict__[name]` of a class whose whole dictionary is not
+    /// known, because of a base from outside: its own body and the code
+    /// that ran say whether the name is there. `Some(None)`: it is not.
+    pub(super) fn class_dict_item(
+        &mut self,
+        class: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<Option<Value>> {
+        let rec = self.snap.enums().record_def(class)?;
+        if name.starts_with("__")
+            || rec.kind != super::super::enums::RecordKind::Plain
+            || !(rec.class_decorators.is_empty() || rec.runs_decorators)
+            || rec.metaclass.is_some()
+            || self.ready_class(class).is_some()
+        {
+            return None;
+        }
+        let body = self.body_names(class)?;
+        if let Some(v) = self.module_state.get(&format!("{class}.{name}")) {
+            return v.clone().map(Some);
+        }
+        if !body.names.iter().any(|n| n == name) {
+            let base = self.outside_base(class)?;
+            self.notes.insert(format!(
+                "{class} is taken to have only the names its own code gives it, not what its base class {base} from outside adds"
+            ));
+            return Some(None);
+        }
+        let held = self.name_of_body(class, name, depth).ok()?;
+        held.or_else(|| self.external_name(&format!("{class}.__dict__['{name}']")))
+            .map(Some)
     }
 
     /// `Class.__dict__`: what the class body binds, with what Python adds.

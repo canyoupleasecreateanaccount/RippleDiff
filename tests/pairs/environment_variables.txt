@@ -1,0 +1,59 @@
+Variables of the environment: it is empty, and set when the code cannot do without them or a changed line is behind them.
+=== base m.py
+import os
+import sys
+
+
+def bucket():
+    b = os.environ.get("BUCKET")
+    if b is None:
+        sys.exit(1)
+    return b
+
+
+def direct(x: int):
+    b = os.environ.get("BUCKET")
+    if b is None:
+        raise ValueError("no BUCKET")
+    return b, x
+
+
+def nested(x: int):
+    return bucket(), x
+
+
+def getenv(x: int):
+    if os.getenv("DEBUG", "0") == "1":
+        return x + 1
+    return x
+=== head m.py
+import os
+import sys
+
+
+def bucket():
+    b = os.environ.get("BUCKET")
+    if b is None:
+        sys.exit(1)
+    return b
+
+
+def direct(x: int):
+    b = os.environ.get("BUCKET")
+    if b is None:
+        raise ValueError("no BUCKET")
+    return b, x + 1
+
+
+def nested(x: int):
+    return bucket(), x + 1
+
+
+def getenv(x: int):
+    if os.getenv("DEBUG", "0") == "1":
+        return x + 2
+    return x
+=== expect
+m.direct: output_changed
+m.getenv: same output_changed
+m.nested: output_changed

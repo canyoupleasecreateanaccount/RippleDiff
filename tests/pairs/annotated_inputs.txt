@@ -317,7 +317,7 @@ def h():
     return e([Item(3)], Box([Item(4)])), p(Item(1))
 === expect
 m.a: output_changed
-m.b: output_changed unknown
+m.b: same_error output_changed unknown
 k.a: output_changed
 k.b: output_changed
 k.c: output_changed

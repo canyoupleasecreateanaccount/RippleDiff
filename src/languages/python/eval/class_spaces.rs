@@ -6,12 +6,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::visitor::{Visitor, walk_comprehension, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Stmt};
+use ruff_text_size::TextRange;
 
 use super::value::Value;
 use super::{Abort, Ctl, Frame, Interp, R, Val, rebinding};
 use crate::fast::HashSet;
 use crate::languages::python::enums::{
-    ANY_NAME, FieldDefault, REBOUND, RecordDef, expr_names, names_bound_in,
+    ANY_NAME, FieldDefault, REBOUND, RecordDef, expr_names, names_bound_in, reads_rebound,
 };
 use crate::languages::python::flow::target_names;
 
@@ -89,23 +90,51 @@ impl<'s> Interp<'s> {
         let mut order = Bound::default();
         body.iter().for_each(|s| order.visit_stmt(s));
         let order = order.0;
-        for s in body {
-            let Err(why) = self.body_statement(&mut frame, owner, rec, s, &used.all, depth)? else {
-                continue;
+        // Of one expression, but of names the body binds again.
+        let rebound: BTreeSet<String> = (rec.class_exprs.iter())
+            .filter(|(_, [start, end])| {
+                let at = TextRange::new((*start).into(), (*end).into());
+                super::assigned_value(&module.ast.body, at)
+                    .is_some_and(|e| reads_rebound(rec, &module.ast.body, e))
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        for (i, s) in body.iter().enumerate() {
+            let done =
+                self.body_statement(&mut frame, owner, rec, s, &rebound, &used.all, depth)?;
+            let bound = names_bound_in(s);
+            // Those the statement leaves without a known value.
+            let mut touched = bound.clone();
+            let why = match done {
+                Ok(()) => {
+                    touched.retain(|n| matches!(frame.env.get(n), Some(None)));
+                    "its value is unknown".to_owned()
+                }
+                // What it would bind, and the containers it may have
+                // changed.
+                Err(why) => {
+                    let mut loads = Loads::default();
+                    loads.visit_stmt(s);
+                    let held = frame.env.iter();
+                    let held = held.filter(|(k, v)| {
+                        loads.all.contains(k.as_str())
+                            && v.as_ref().is_some_and(super::is_mutable_arg)
+                    });
+                    touched.extend(held.map(|(k, _)| k.clone()));
+                    why
+                }
             };
-            // What the statement would bind, and the containers it may
-            // have changed.
-            let mut touched = names_bound_in(s);
-            let mut loads = Loads::default();
-            loads.visit_stmt(s);
-            let held = frame.env.iter();
-            let held = held.filter(|(k, v)| {
-                loads.all.contains(k.as_str()) && v.as_ref().is_some_and(super::is_mutable_arg)
-            });
-            touched.extend(held.map(|(k, _)| k.clone()));
             for n in touched {
-                frame.env.insert(n.clone(), None);
-                unknown.insert(n, why.clone());
+                // What it stands for to those who read it later too.
+                let last = || !body[i + 1..].iter().any(|s| names_bound_in(s).contains(&n));
+                let v = match bound.contains(&n) && last() {
+                    true => self.settled_value(&format!("{owner}.{n}"), None),
+                    false => None,
+                };
+                if v.is_none() {
+                    unknown.insert(n.clone(), why.clone());
+                }
+                frame.env.insert(n, v);
             }
         }
         for name in &order {
@@ -113,10 +142,9 @@ impl<'s> Interp<'s> {
                 continue;
             };
             let key = format!("{owner}.{name}");
-            if snap.enums().bound_by_statements(owner, name).as_deref() != Some(owner)
-                || self.module_state.contains_key(&key)
-                || self.class_gone.contains(&key)
-            {
+            let by_body = snap.enums().bound_by_statements(owner, name).as_deref() == Some(owner)
+                || rebound.contains(name);
+            if !by_body || self.module_state.contains_key(&key) || self.class_gone.contains(&key) {
                 continue;
             }
             let v = match v {
@@ -140,13 +168,16 @@ impl<'s> Interp<'s> {
     }
 
     /// Runs one statement of a class body. `Err`: why what it does is not
-    /// known. `used`: the names statements of the body read.
+    /// known. `used`: the names statements of the body read; `rebound`: the
+    /// names of the body to compute from what others hold when it runs.
+    #[allow(clippy::too_many_arguments)]
     fn body_statement(
         &mut self,
         f: &mut Frame<'s>,
         owner: &str,
         rec: &RecordDef,
         s: &'s Stmt,
+        rebound: &BTreeSet<String>,
         used: &HashSet<&str>,
         depth: usize,
     ) -> R<Result<(), String>> {
@@ -178,6 +209,7 @@ impl<'s> Interp<'s> {
             _ => None,
         };
         if let Some(name) = single
+            && !rebound.contains(&name)
             && let Some(v) = self.known_in_body(owner, rec, &name, depth)?
         {
             f.env.insert(name, v);

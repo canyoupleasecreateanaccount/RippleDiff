@@ -11844,6 +11844,23 @@ fn gaps_in_tests_and_examples_do_not_make_a_change_partial() {
     assert!(c["reasons"].to_string().contains("(`predict`)"), "{c}");
 }
 
+/// What a new example script does when it is run (`login()` at its top
+/// level) is no part of the import of the code the example shows.
+#[test]
+fn an_example_script_does_not_change_the_state_of_the_code_it_shows() {
+    let api = "import web\n\n\nclass Session:\n    user = None\n\n\ndef login(name):\n    Session.user = web.login(name)\n\n\ndef ready():\n    return Session.user is not None\n";
+    let head = api.replace(
+        "    return Session.user is not None\n",
+        "    user = Session.user\n    return user is not None\n",
+    );
+    let script = "from api import login\n\nlogin('ann')\n";
+    for name in ["queue_example.py", "example_queue.py", "examples/queue.py"] {
+        let data = explore_files(&[("api.py", api, &head), (name, "", script)]);
+        let f = exploration(&data, "api.ready");
+        assert_eq!(f["counts"]["same"], 1, "{name}: {f}");
+    }
+}
+
 /// More classes than the call graph follows, whose objects come through many
 /// functions: the first search for what `row.load(n)` calls ends before it
 /// has all of them, the one with more states has them.

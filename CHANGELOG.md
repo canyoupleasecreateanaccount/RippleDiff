@@ -55,6 +55,15 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - `await event.wait()` of an event nobody has set: the run goes on as if another task had set it, with a note.
   - Attributes named by a value from outside (`setattr(self, section, {})` in a loop over a parser's sections), and `conns.pop(key)` or `del conns[key]` of a mapping from outside: the key is gone afterwards.
   - Decorators and marks over `@contextmanager` and `@property` (`@final`, `@override`), names that a module only gives on from outside (`from ._native import column_index`), and an import inside a function of a name the module does not have: `ImportError`.
+  - A class or a name that a module gives in one branch only (`try: from fastjson import Encoder` with a class of its own in the `except`, `if FLAG: ... else: class Options`): Explore asks which branch ran and runs both, also when another module imports it. The bases of such a class are those of its branch.
+  - Models whose base comes with `from mongoengine import *`, and `super().__call__(x)` or any other `super().method()` whose class is outside, on objects made up for a parameter too.
+  - Special names that the program loading a module gives it (`__salt__`, `__opts__`, `__grains__`): values from outside instead of a `NameError`.
+  - Functions given to `threading.Thread`, `multiprocessing.Process` and `atexit.register` are compared with their arguments.
+  - `getattr(model, "__call__")` and `hasattr(model, "__call__")` of an input: the method of its class, or a question.
+  - `eval` of a text that holds plain data, operators and the names it is given, with its `SyntaxError` and `NameError`.
+  - Methods that a package adds to loggers (`log.trace(...)`): they log, and give `None`.
+  - A class body that binds a name again (`x = 10` after `x = 1`, a loop, an `if`), and what its later lines read; a mutable default of a `NamedTuple`, which its objects share.
+  - `int()`, `str()`, `float()` and `bool()` without arguments, `f.cache_clear()` of a cached function, and surrogates in the character classes of a regular expression.
 - An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
 - Texts that the code reads as dates (`datetime.strptime(text, "%d.%m.%Y")`) are dates in that format, one of them a leap day, or a text that does not fit. An input used as a date (`day.replace(day=1).isoformat()`) is one.
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.

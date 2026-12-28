@@ -1,0 +1,79 @@
+Special names nothing in the module binds (`__salt__`): the program that loads the module gives them.
+=== base m.py
+import logging
+
+log = logging.getLogger(__name__)
+
+__virtualname__ = "probe"
+
+
+def __virtual__():
+    return __virtualname__
+
+
+def targets(name):
+    opts = __opts__.get("x", {})
+    return __utils__["args.clean"](name, opts) + "1"
+
+
+def ping(name):
+    if __grains__["os"] == "x":
+        return __salt__["test.ping"]() + 1
+    return 1
+
+
+def missing(name):
+    return __undefined + name + 1
+
+
+def traced(x):
+    log.trace("x %s", x)
+    log.setLevel(3)
+    return 1
+
+
+class K:
+    def go(self):
+        return __class__.__name__ + "1"
+=== head m.py
+import logging
+
+log = logging.getLogger(__name__)
+
+__virtualname__ = "probe"
+
+
+def __virtual__():
+    return __virtualname__
+
+
+def targets(name):
+    opts = __opts__.get("x", {})
+    return __utils__["args.clean"](name, opts) + "2"
+
+
+def ping(name):
+    if __grains__["os"] == "x":
+        return __salt__["test.ping"]() + 2
+    return 2
+
+
+def missing(name):
+    return __undefined + name + 2
+
+
+def traced(x):
+    log.trace("x %s", x)
+    log.setLevel(3)
+    return 2
+
+
+class K:
+    def go(self):
+        return __class__.__name__ + "2"
+=== expect
+m.K.go: output_changed
+m.missing: same_error
+m.ping: output_changed
+m.targets: output_changed
+m.traced: output_changed

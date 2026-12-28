@@ -11,6 +11,9 @@ use super::names::{names_of, no_annotations, parameters};
 use super::value::{self, FuncVal, Value};
 use super::{Abort, Interp, R, Val, dotted, is_identity_decorator, is_method_kind_decorator};
 
+/// `f.cache_clear` of a function whose results are kept, as a value.
+pub(super) const CACHE_CLEAR: &str = "functools.cache_clear";
+
 /// What every function has besides the names answered here.
 const FUNCTION_DUNDERS: &[&str] = &[
     "__annotations__",
@@ -203,6 +206,10 @@ impl<'s> Interp<'s> {
                 }
                 _ => None,
             });
+        }
+        if name == "cache_clear" && self.keeps_results(f) {
+            let clear = super::builtin_func_of(CACHE_CLEAR, Some(obj.clone()));
+            return Ok(Some(Some(clear)));
         }
         let mut kept = true;
         if self.one_function(f) {
@@ -434,6 +441,23 @@ impl<'s> Interp<'s> {
     /// `f` is bound from).
     fn made_by_others(&self, f: &FuncVal) -> bool {
         self.has_decorators(&f.symbol)
+    }
+
+    /// Whether `f` is what `@functools.cache` or `@functools.lru_cache`,
+    /// written last above the `def`, makes of it.
+    fn keeps_results(&self, f: &FuncVal) -> bool {
+        let of = || {
+            let (def, _, _) = self.snap.function(&f.symbol)?;
+            let head = match &def.decorator_list.first()?.expression {
+                Expr::Call(c) => c.func.as_ref(),
+                e => e,
+            };
+            let module = self.snap.module_of(&f.symbol).unwrap_or_default();
+            self.snap.enums().resolve(module, &dotted(head)?)
+        };
+        !f.raw
+            && f.lambda.is_none()
+            && of().is_some_and(|d| matches!(d.as_str(), "functools.cache" | "functools.lru_cache"))
     }
 
     /// Whether no code sets `name` on the function `f`, which the run has

@@ -748,6 +748,17 @@ struct Frame<'a> {
     awaits: bool,
 }
 
+/// Whether `v` is what a call of outside code gave for the function
+/// `symbol` alone, as a decorator is called.
+fn given_to_outside(v: &Value, symbol: &str) -> bool {
+    let Value::Object(o) = v else { return false };
+    value::is_external(&o.class)
+        && matches!(value::opaque_args(o), Some(Value::Tuple(args))
+            // What the decorator itself was made from comes first.
+            if matches!(&args[..], [Value::Func(f)] | [_, Value::Func(f)]
+                if f.raw && f.symbol == symbol && f.bound.is_none() && f.lambda.is_none()))
+}
+
 /// A function of the analyzed code whose run stopped before its end while
 /// the code that called it went on (see [`RunResult::stopped`]).
 #[derive(Clone, Debug)]
@@ -1340,53 +1351,62 @@ fn is_given_text(v: &Value) -> bool {
 
 /// What `ast.literal_eval` gives for a text, where that is plain data.
 fn literal_text(text: &str) -> Option<Value> {
-    fn data(e: &Expr) -> Option<Value> {
-        let all = |elts: &[Expr]| elts.iter().map(data).collect::<Option<Vec<Value>>>();
-        fn hashable(v: &Value) -> bool {
-            match v {
-                Value::Tuple(t) => t.iter().all(hashable),
-                v => !matches!(v, Value::List(_) | Value::Dict(_) | Value::Set(..)),
+    let text = expression_text(text)?;
+    literal_data(crate::languages::python::nesting::parse_expression(text)?.expr())
+}
+
+/// A text as `eval` reads it: without the spaces before and after.
+fn expression_text(text: &str) -> Option<&str> {
+    let text = text.trim_start_matches([' ', '\t']).trim_end();
+    (!text.starts_with(char::is_whitespace)).then_some(text)
+}
+
+/// The value of an expression that is plain data.
+fn literal_data(e: &Expr) -> Option<Value> {
+    let all = |elts: &[Expr]| {
+        elts.iter()
+            .map(literal_data)
+            .collect::<Option<Vec<Value>>>()
+    };
+    fn hashable(v: &Value) -> bool {
+        match v {
+            Value::Tuple(t) => t.iter().all(hashable),
+            v => !matches!(v, Value::List(_) | Value::Dict(_) | Value::Set(..)),
+        }
+    }
+    match e {
+        Expr::List(l) => all(&l.elts).map(Value::list),
+        Expr::Tuple(t) => all(&t.elts).map(Value::tuple),
+        Expr::Set(s) => {
+            let items = all(&s.elts)?;
+            match items
+                .iter()
+                .all(hashable)
+                .then(|| value::make_set(items, false))
+            {
+                Some(Flow::Value(set)) => Some(set),
+                _ => None,
             }
         }
-        match e {
-            Expr::List(l) => all(&l.elts).map(Value::list),
-            Expr::Tuple(t) => all(&t.elts).map(Value::tuple),
-            Expr::Set(s) => {
-                let items = all(&s.elts)?;
-                match items
-                    .iter()
-                    .all(hashable)
-                    .then(|| value::make_set(items, false))
-                {
-                    Some(Flow::Value(set)) => Some(set),
-                    _ => None,
-                }
-            }
-            Expr::Dict(d) => {
-                let out = Value::dict(Vec::new());
-                let Value::Dict(items) = &out else {
+        Expr::Dict(d) => {
+            let out = Value::dict(Vec::new());
+            let Value::Dict(items) = &out else {
+                return None;
+            };
+            for item in &d.items {
+                let key = literal_data(item.key.as_ref()?).filter(hashable)?;
+                let Flow::Value(_) = value::dict_set(items, key, literal_data(&item.value)?) else {
                     return None;
                 };
-                for item in &d.items {
-                    let key = data(item.key.as_ref()?).filter(hashable)?;
-                    let Flow::Value(_) = value::dict_set(items, key, data(&item.value)?) else {
-                        return None;
-                    };
-                }
-                Some(out)
             }
-            Expr::UnaryOp(u) if matches!(*u.operand, Expr::UnaryOp(_)) => None,
-            Expr::UnaryOp(u) if u.op == UnaryOp::UAdd => {
-                literal(&u.operand).filter(|v| matches!(v, Value::Int(_) | Value::Float(_)))
-            }
-            e => literal(e),
+            Some(out)
         }
+        Expr::UnaryOp(u) if matches!(*u.operand, Expr::UnaryOp(_)) => None,
+        Expr::UnaryOp(u) if u.op == UnaryOp::UAdd => {
+            literal(&u.operand).filter(|v| matches!(v, Value::Int(_) | Value::Float(_)))
+        }
+        e => literal(e),
     }
-    let text = text.trim_start_matches([' ', '\t']).trim_end();
-    if text.starts_with(char::is_whitespace) {
-        return None;
-    }
-    data(crate::languages::python::nesting::parse_expression(text)?.expr())
 }
 
 /// A parameter default that can be reproduced without running module code.
@@ -1857,6 +1877,43 @@ impl<'s> Interp<'s> {
             partial_kwargs: Vec::new(),
             attrs: Default::default(),
         })))))
+    }
+
+    /// `x.__call__` of an input `obj` made up for a parameter: the method
+    /// of the one class of the analyzed code the input is named after, else
+    /// as any other special attribute (`made_up_dunder`).
+    fn made_up_call(&mut self, obj: &Value, o: &value::Object) -> Option<Val> {
+        if !value::is_synthesized(&o.class) {
+            return None;
+        }
+        let label = value::synthesized_label(&o.class).to_owned();
+        let index = self.snap.enums();
+        let classes: Vec<&String> = index.named_classes(&label).collect();
+        let with: Vec<(String, &str)> = (classes.iter())
+            .filter_map(|c| index.find_method(c, "__call__"))
+            .collect();
+        match (classes.len(), with.as_slice()) {
+            (1, [(symbol, "")]) => {
+                return Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                    symbol: symbol.clone(),
+                    captured: Vec::new(),
+                    bound: Some(obj.clone()),
+                    raw: false,
+                    lambda: None,
+                    partial: Vec::new(),
+                    partial_kwargs: Vec::new(),
+                    attrs: Default::default(),
+                }))));
+            }
+            (_, []) => {}
+            _ => return None,
+        }
+        let question = format!("hasattr({label}, '__call__')");
+        match self.decide(std::slice::from_ref(&label), &question) {
+            Some(true) => Some(self.external_name(&format!("{label}.__call__"))),
+            Some(false) => Some(Some(Value::Bool(false))),
+            None => Some(self.unknown(unanswered(&question))),
+        }
     }
 
     /// `func.__module__`, `func.__code__` of an input made up for a
@@ -2856,6 +2913,11 @@ impl<'s> Interp<'s> {
             let bound = self.bound_by(&body, module, module_name, name, depth);
             self.finding.pop();
             let bound = bound?;
+            if bound.is_none() && snap.enums().branch_records.contains_key(full) {
+                return Ok(Some(self.unknown(format!(
+                    "whether {full} is the class one branch of its module defines is not known"
+                ))));
+            }
             if let Some(Some(AtImport::Def(d))) = &bound
                 && let Some((def, _, _)) = snap.function(full)
                 && std::ptr::eq(def, *d)
@@ -3013,7 +3075,9 @@ impl<'s> Interp<'s> {
                     around.push((n, Some(Value::Func(std::rc::Rc::new(method)))));
                     continue;
                 }
-                super::enums::InBody::Class | super::enums::InBody::Open => {
+                super::enums::InBody::Class
+                | super::enums::InBody::Again
+                | super::enums::InBody::Open => {
                     around.push((n, None));
                     continue;
                 }
@@ -3077,6 +3141,19 @@ impl<'s> Interp<'s> {
             let Some(expr) = assigned_value(&module.ast.body, range) else {
                 return Ok(None);
             };
+            // What a name the body binds in an `if` or again held then is
+            // known once the body has run.
+            if super::enums::reads_rebound(rec, &module.ast.body, expr) {
+                self.run_class_body(&owner, depth)?;
+                if let Some(v) = self.module_state.get(&key).cloned() {
+                    if v.is_none()
+                        && let Some(r) = self.module_reasons.get(&key).cloned()
+                    {
+                        self.set_reason(r);
+                    }
+                    return Ok(Some(v));
+                }
+            }
             let around = self.names_of_class(&owner, expr, depth)?;
             match self.import_time_value(&key, &rec.module, name, module, expr, around, depth)? {
                 Some(Some(held @ Value::Object(_))) => {
@@ -3387,10 +3464,15 @@ impl<'s> Interp<'s> {
         let owner = classes.find(here).map(str::to_owned);
         let v = self.class_value(name, module_name, start, end, owner.as_deref(), depth)?;
         // `dataclass` refuses such a default when the class is defined.
-        if matches!(
-            v,
-            Some(Value::List(_) | Value::Dict(_) | Value::Set(_, false))
-        ) {
+        // The objects of a `NamedTuple` share it.
+        let shared = (self.snap.enums().record_def(class))
+            .is_some_and(|r| r.kind == super::enums::RecordKind::NamedTuple);
+        if !shared
+            && matches!(
+                v,
+                Some(Value::List(_) | Value::Dict(_) | Value::Set(_, false))
+            )
+        {
             return Ok(self.unknown("a mutable default, which dataclasses do not allow"));
         }
         Ok(v)
@@ -6230,6 +6312,26 @@ impl<'s> Interp<'s> {
         )
     }
 
+    /// `super().attr` on `o` where the next class is `base`, outside the
+    /// analyzed code. `o` may be a value from outside itself, one the run
+    /// takes for an object of the class (`net(x)` of an input `net: Net`).
+    fn super_outside(
+        &mut self,
+        o: &std::rc::Rc<value::Object>,
+        attr: &str,
+        base: &str,
+    ) -> Option<Value> {
+        if !value::is_placeholder(&o.class) {
+            return self.inherited_outside(o, attr);
+        }
+        let v = o.grow(&format!("super().{attr}"))?;
+        self.notes.insert(format!(
+            "an attribute or method inherited from {base}, a base class outside the analyzed code, was used"
+        ));
+        self.external_seen(&v);
+        Some(v)
+    }
+
     /// The external value that reading `attr` on `o` gives when code
     /// outside the analyzed code decides it (an inherited attribute, a
     /// class attribute that holds an outside value, which may be a
@@ -8856,6 +8958,12 @@ impl<'s> Interp<'s> {
                         .filter_map(|full| full.rsplit_once('.'))
                         .map(|(c, a)| (c.to_owned(), a.to_owned()))
                         .collect();
+                    // Attributes of modules from outside.
+                    for full in (changed.whole.iter())
+                        .filter_map(|w| w.strip_prefix(super::mutation::OUTSIDE_NAME))
+                    {
+                        self.outside_set(full.to_owned(), &None);
+                    }
                     // And module-level names.
                     for full in (changed.whole.iter())
                         .filter_map(|w| w.strip_prefix(super::mutation::GLOBAL_NAME))
@@ -10780,7 +10888,22 @@ impl<'s> Interp<'s> {
                 self.unknown_calls.len(),
                 self.external_log.len(),
             );
+            let generator = is_generator(&def.body);
             let value = match self.decorated(symbol, depth)? {
+                // A decorator of the analyzed code that gives the function
+                // to one from outside (`def command(self, *args): return
+                // super().command(*args)`): as below.
+                Ok(v) if (entry || !generator) && given_to_outside(&v, symbol) => {
+                    let (first, calls, logged) = marks;
+                    self.first_cause = first;
+                    self.unknown_calls.truncate(calls);
+                    self.external_log.truncate(logged);
+                    self.notes.insert(format!(
+                        "the decorators of {symbol} give it to code outside the analyzed one: it ran as written, without what they add around it"
+                    ));
+                    self.raw_next = true;
+                    return self.invoke_body(symbol, binding, depth);
+                }
                 Ok(v) => v,
                 Err(text) => {
                     let why = match self.reason.take() {
@@ -10793,7 +10916,6 @@ impl<'s> Interp<'s> {
                     // written, what the decorator adds around it left out.
                     // A dispatcher (`@singledispatch`) may run another one
                     // for a caller.
-                    let generator = is_generator(&def.body);
                     if self.decorator_from_outside(symbol, &text)
                         && (entry || !generator && !text.contains("dispatch"))
                     {
@@ -13963,7 +14085,9 @@ impl<'s> Interp<'s> {
                     // import tomllib`).
                     None if let Some(full) = imported_in_try(&f.module.ast.body, n.id.as_str())
                         && (self.outside_code(&full) || is_stdlib_module(&full))
-                        && !self.import_refused(f, n.id.as_str()) =>
+                        && !self.import_refused(f, n.id.as_str())
+                        // A class of its own there: which one is asked below.
+                        && !self.names_a_branch_class(f, n.id.as_str()) =>
                     {
                         Ok(self.external_name(&full))
                     }
@@ -14049,6 +14173,9 @@ impl<'s> Interp<'s> {
                     None if let Some(v) = self.spread_name(f, n.id.as_str(), depth)? => {
                         Ok(Some(v))
                     }
+                    // `__opts__`, `__salt__`: what loads the module puts them
+                    // there.
+                    None if let Some(v) = self.loader_name(f, n.id.as_str()) => Ok(v),
                     None => Ok(self.unknown(format!(
                         "name '{}' is not a local of {} or a module constant",
                         n.id, f.symbol
@@ -17497,7 +17624,10 @@ impl<'s> Interp<'s> {
     /// `name` from the one module outside the analyzed code that `f`'s
     /// module imports with `*`, when the module binds it nowhere else.
     fn star_name(&self, f: &Frame<'s>, name: &str) -> Option<String> {
-        if PY_BUILTIN_NAMES.contains(&name) || f.locals.contains(name) {
+        // `*` leaves out names that begin with an underscore, unless the
+        // module lists them, which none does for special ones.
+        let special = name.starts_with("__") && name.ends_with("__");
+        if special || PY_BUILTIN_NAMES.contains(&name) || f.locals.contains(name) {
             return None;
         }
         let [base] = self
@@ -17514,6 +17644,26 @@ impl<'s> Interp<'s> {
             return None;
         }
         Some(format!("{base}.{name}"))
+    }
+
+    /// A special name (`__opts__`) that neither the module nor Python binds:
+    /// a value the program that loads the module gives it.
+    fn loader_name(&mut self, f: &Frame<'s>, name: &str) -> Option<Val> {
+        let special = name.len() > 4 && name.starts_with("__") && name.ends_with("__");
+        if !special
+            || f.module_name.is_empty()
+            || PY_BUILTIN_NAMES.contains(&name)
+            || f.locals.contains(name)
+            || f.imports.contains_key(name)
+            || module_binds(f.module, name)
+        {
+            return None;
+        }
+        self.notes.insert(format!(
+            "{name} is bound nowhere in {}: a value that the program which loads the module gives it",
+            f.module_name
+        ));
+        Some(self.external_name(&format!("{}.{name}", f.module_name)))
     }
 
     /// A name read in a module-level function or method that neither the
@@ -18092,7 +18242,7 @@ impl<'s> Interp<'s> {
                     && base != "object"
                     && self.snap.enums().body_of(base).is_none()
                     && !after[i + 1..].iter().any(later)
-                    && let Some(v) = self.inherited_outside(o, attr)
+                    && let Some(v) = self.super_outside(o, attr, base)
                 {
                     return Ok(Some(v));
                 }
@@ -18350,9 +18500,11 @@ impl<'s> Interp<'s> {
                         None => Ok(self.unknown(unanswered(&question))),
                     };
                 }
-                return Ok(match self.inherited_outside(o, method) {
+                return Ok(match self.super_outside(o, method, base) {
                     Some(Value::Object(m)) => self.external_on(&m, "", &args, &kwargs),
-                    _ => None,
+                    _ => self.unknown(format!(
+                        "super().{method} reaches {base}, a base class outside the analyzed code"
+                    )),
                 });
             };
             if let Some(kind) = base_def.methods.get(method).cloned() {
@@ -18584,6 +18736,14 @@ impl<'s> Interp<'s> {
                 made
             }
             Value::Func(func) if func.symbol.starts_with("<builtin>.logging.Logger.") => {
+                Ok(Some(Value::None))
+            }
+            // Every call runs the function, so there is nothing to clear.
+            Value::Func(func)
+                if func.symbol.strip_prefix("<builtin>.") == Some(func_attrs::CACHE_CLEAR)
+                    && args.is_empty()
+                    && kwargs.is_empty() =>
+            {
                 Ok(Some(Value::None))
             }
             Value::Func(func)
@@ -19833,7 +19993,11 @@ impl<'s> Interp<'s> {
                         return Ok(Some(d));
                     }
                     let sure = matches!(name, "__module__" | "__doc__");
-                    if let Some(v) = self.made_up_dunder(o, name, sure) {
+                    let made_up = match name {
+                        "__call__" => self.made_up_call(obj, o),
+                        _ => self.made_up_dunder(o, name, sure),
+                    };
+                    if let Some(v) = made_up {
                         return Ok(match v {
                             Some(Value::Bool(false)) => None,
                             v => Some(v),
@@ -19908,7 +20072,7 @@ impl<'s> Interp<'s> {
                 .chain(parts[1..].iter().copied())
                 .collect::<Vec<_>>()
                 .join(".");
-            return Some(self.resolve_dotted(full));
+            return Some(self.resolve_dotted(full)).filter(|n| !self.in_a_branch(f, parts[0], n));
         }
         let base = self.snap.enums().alias(&f.module_name, parts[0])?;
         if self.import_refused(f, parts[0]) {
@@ -19918,7 +20082,37 @@ impl<'s> Interp<'s> {
             .chain(parts[1..].iter().copied())
             .collect::<Vec<_>>()
             .join(".");
-        Some(self.resolve_dotted(full))
+        Some(self.resolve_dotted(full)).filter(|n| !self.in_a_branch(f, parts[0], n))
+    }
+
+    /// Whether `name` in `f` leads to a class its module defines in one
+    /// branch only.
+    fn names_a_branch_class(&self, f: &Frame<'s>, name: &str) -> bool {
+        let index = self.snap.enums();
+        if index.branch_records.is_empty() {
+            return false;
+        }
+        let full = match f.imports.get(name).map(String::as_str) {
+            Some(to) => self.resolve_dotted(to.to_owned()),
+            None => match index.alias(&f.module_name, name) {
+                Some(to) => self.resolve_dotted(to.to_owned()),
+                None => format!("{}.{name}", f.module_name),
+            },
+        };
+        index.branch_records.contains_key(&full)
+    }
+
+    /// Whether `full`, which `name` in `f` leads to, is a class its module
+    /// defines in one branch only (or a name in one) and the run has not
+    /// found yet what the import binds (`find_name`).
+    fn in_a_branch(&self, f: &Frame<'s>, name: &str, full: &str) -> bool {
+        let branches = &self.snap.enums().branch_records;
+        !branches.is_empty()
+            && (full.match_indices('.').map(|(at, _)| &full[..at]))
+                .chain([full])
+                .any(|part| branches.contains_key(part))
+            && !(self.finding.iter())
+                .any(|x| x.strip_suffix(name) == Some(&format!("{}.", f.module_name)))
     }
 
     /// `EnumIndex::resolve_dotted`, kept for the next runs on the snapshot.
@@ -20951,10 +21145,82 @@ impl<'s> Interp<'s> {
         };
         match (o.class.as_str(), method.as_str()) {
             ("logging.Logger", m) if LOGGER_NOOPS.contains(&m) => Some(Some(Value::None)),
+            // `log.trace(...)`: a method that packages outside the analyzed
+            // code put on loggers.
+            ("logging.Logger", m) if self.added_to_loggers(m) => {
+                self.notes.insert(format!(
+                    "loggers of the standard library have no .{m}(): taken for a method another package puts on them, which logs and gives None"
+                ));
+                Some(Some(Value::None))
+            }
             ("threading.Lock" | "threading.RLock", "acquire") => Some(Some(Value::Bool(true))),
             ("threading.Lock" | "threading.RLock", "release") => Some(Some(Value::None)),
             _ => None,
         }
+    }
+
+    /// Whether a logger has the method `name` only when code outside the
+    /// analyzed one gives it.
+    fn added_to_loggers(&self, name: &str) -> bool {
+        let index = self.snap.enums();
+        !name.starts_with('_')
+            && !LOGGER_ATTRS.contains(&name)
+            && !index.logger_methods.contains_key(name)
+            && !(index.records.iter()).any(|(_, r)| {
+                r.methods.contains_key(name) && r.bases.iter().any(|b| b.starts_with("logging."))
+            })
+    }
+
+    /// The value of `e`, code in a text given to `eval` with `names` (its
+    /// globals and locals): operators on plain data and on the names it was
+    /// given. `None` when it does more, or reads names of the code around.
+    fn eval_text(&mut self, e: &Expr, names: &[Value], depth: usize) -> R<Option<Val>> {
+        if let Some(v) = literal_data(e) {
+            return Ok(Some(Some(v)));
+        }
+        Ok(match e {
+            Expr::Name(n) => {
+                let key = Value::str(n.id.as_str());
+                let found = names.iter().rev().find_map(|v| {
+                    let Value::Dict(items) = v else { return None };
+                    let items = items.borrow();
+                    let at = value::dict_find(&items, &key).ok()??;
+                    Some(items[at].1.clone())
+                });
+                match found {
+                    Some(v) => Some(Some(v)),
+                    // Its globals are those it was given, and the builtins.
+                    None if matches!(names.first(), Some(Value::Dict(_)))
+                        && !PY_BUILTIN_NAMES.contains(&n.id.as_str()) =>
+                    {
+                        return Err(Abort::Raise {
+                            exc: "NameError".into(),
+                            msg: format!("name '{}' is not defined", n.id),
+                        });
+                    }
+                    None => None,
+                }
+            }
+            Expr::BinOp(b) => {
+                let Some(l) = self.eval_text(&b.left, names, depth)? else {
+                    return Ok(None);
+                };
+                let Some(r) = self.eval_text(&b.right, names, depth)? else {
+                    return Ok(None);
+                };
+                Some(self.binop(b.op, l, r)?)
+            }
+            Expr::Subscript(s) => {
+                let Some(Some(of)) = self.eval_text(&s.value, names, depth)? else {
+                    return Ok(None);
+                };
+                let Some(Some(key)) = self.eval_text(&s.slice, names, depth)? else {
+                    return Ok(None);
+                };
+                Some(self.subscript(of, key, depth)?)
+            }
+            _ => None,
+        })
     }
 
     /// The module `name` imports while the code runs (`__import__(name)`,
@@ -23074,6 +23340,10 @@ impl<'s> Interp<'s> {
                 }
                 Err(e) => self.flow(e),
             },
+            ("int", []) => Ok(Some(Value::Int(0))),
+            ("float", []) => Ok(Some(Value::Float(0.0))),
+            ("bool", []) => Ok(Some(Value::Bool(false))),
+            ("str", []) => Ok(Some(Value::str(""))),
             ("list", []) => Ok(Some(Value::list(Vec::new()))),
             ("tuple", []) => Ok(Some(Value::tuple(Vec::new()))),
             ("dict", []) => Ok(Some(Value::dict(Vec::new()))),
@@ -24171,6 +24441,31 @@ impl<'s> Interp<'s> {
                 if rest.len() <= 2 && literal_text(text).is_some() =>
             {
                 Ok(literal_text(text))
+            }
+            ("eval", [Value::Str(text), rest @ ..])
+                if rest.len() <= 2
+                    && !rest
+                        .iter()
+                        .any(|v| !matches!(v, Value::Dict(_) | Value::None)) =>
+            {
+                let parsed = expression_text(text).and_then(super::nesting::parse_expression);
+                let Some(parsed) = parsed else {
+                    if compiles(text, "eval") == Some(false) {
+                        self.notes
+                            .insert("the text of a SyntaxError is not the one Python gives".into());
+                        return Err(Abort::Raise {
+                            exc: "SyntaxError".into(),
+                            msg: "invalid syntax".into(),
+                        });
+                    }
+                    return Ok(self.unknown("eval() of a text that the run cannot read"));
+                };
+                match self.eval_text(parsed.expr(), rest, depth)? {
+                    Some(v) => Ok(v),
+                    None => Ok(self.unknown(
+                        "builtin eval(str) is outside the simulation subset; stub <builtin>.eval to supply a value",
+                    )),
+                }
             }
             ("eval", [v, ..])
                 if known.len() <= 3
@@ -25987,6 +26282,7 @@ impl<'s> Interp<'s> {
         const MAX_MODULES: usize = 6;
         if f.module_name.is_empty()
             || PY_BUILTIN_NAMES.contains(&name)
+            || is_dunder(name) && !module_binds(f.module, name)
             || self.finding.contains(&format!("{}.{name}", f.module_name))
         {
             return Ok(None);
@@ -26029,6 +26325,7 @@ impl<'s> Interp<'s> {
                     if snap.parsed_module(&m).is_none()
                         || snap.function(&path).is_some()
                         || snap.enums().record_def(&path).is_some()
+                            && (path == full || !snap.enums().branch_records.contains_key(&path))
                         || snap.enums().constant(&path).is_some()
                     {
                         return Ok(Some(
@@ -26096,6 +26393,9 @@ impl<'s> Interp<'s> {
                         imported.then_some(Found::Missing(full))
                     });
                 }
+                // A class one branch defines, and which branch runs is not
+                // known.
+                None if snap.enums().branch_records.contains_key(&full) => return Ok(None),
                 None | Some(Some(AtImport::Value(_))) => {
                     return Ok(snap
                         .enums()
@@ -27814,6 +28114,17 @@ impl<'s> Interp<'s> {
         let resolved_name = dotted(&call.func)
             .filter(|p| !shadowed(f, p[0]))
             .and_then(|p| self.resolve_in(f, &p));
+        // A class one branch of its module defines: what the import left.
+        if resolved_name.is_none()
+            && let Expr::Name(n) = call.func.as_ref()
+            && !shadowed(f, n.id.as_str())
+            && self.names_a_branch_class(f, n.id.as_str())
+        {
+            return match self.eval(f, &call.func, depth)? {
+                Some(func) => self.call_value(&func, args, kwargs, depth),
+                None => Ok(None),
+            };
+        }
         match resolved_name.as_deref() {
             Some(maker)
                 if super::dispatch::makes_dispatcher(maker)
@@ -31451,7 +31762,11 @@ fn keeps_arguments(callee: &str) -> bool {
         "pathlib.PurePath",
         "pathlib.PurePosixPath",
         "threading.Event",
+        "threading.Thread",
         "threading.Timer",
+        "multiprocessing.Process",
+        "multiprocessing.context.Process",
+        "atexit.register",
         "asyncio.Handle",
         "asyncio.TimerHandle",
         "json.dumps",
@@ -34206,6 +34521,43 @@ const LOGGER_STATE: &[&str] = &[
     "parent",
     "propagate",
     "root",
+];
+
+/// What every logger has, beyond the names that begin with an underscore.
+const LOGGER_ATTRS: &[&str] = &[
+    "addFilter",
+    "addHandler",
+    "callHandlers",
+    "critical",
+    "debug",
+    "disabled",
+    "error",
+    "exception",
+    "fatal",
+    "filter",
+    "filters",
+    "findCaller",
+    "getChild",
+    "getChildren",
+    "getEffectiveLevel",
+    "handle",
+    "handlers",
+    "hasHandlers",
+    "info",
+    "isEnabledFor",
+    "level",
+    "log",
+    "makeRecord",
+    "manager",
+    "name",
+    "parent",
+    "propagate",
+    "removeFilter",
+    "removeHandler",
+    "root",
+    "setLevel",
+    "warn",
+    "warning",
 ];
 
 /// Logger methods with no effect on values.

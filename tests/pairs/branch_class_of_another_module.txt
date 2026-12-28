@@ -1,0 +1,102 @@
+A class another module defines in one branch: read, called and asked for with `isinstance`.
+=== base m.py
+import store
+from store import Encoder
+
+
+def read(x: int):
+    e = Encoder
+    return [e is None, 1]
+
+
+def kind(e):
+    return [isinstance(e, Encoder), 1]
+
+
+def kind_by_module(e):
+    return [isinstance(e, store.Encoder), 1]
+
+
+def call(x: int):
+    return Encoder(";").encode(["a", "b"]) + "1"
+
+
+def call_by_module(x: int):
+    return store.Encoder(";").encode(["a", "b"]) + "1"
+
+
+def call_imported_inside(x: int):
+    from store import Encoder as E
+
+    return E(";").encode(["a", "b"]) + "1"
+=== head m.py
+import store
+from store import Encoder
+
+
+def read(x: int):
+    e = Encoder
+    return [e is None, 2]
+
+
+def kind(e):
+    return [isinstance(e, Encoder), 2]
+
+
+def kind_by_module(e):
+    return [isinstance(e, store.Encoder), 2]
+
+
+def call(x: int):
+    return Encoder(";").encode(["a", "b"]) + "2"
+
+
+def call_by_module(x: int):
+    return store.Encoder(";").encode(["a", "b"]) + "2"
+
+
+def call_imported_inside(x: int):
+    from store import Encoder as E
+
+    return E(";").encode(["a", "b"]) + "2"
+=== base store.py
+import os
+
+try:
+    from fastjson import Encoder
+except ImportError:
+
+    class Encoder:
+        def __init__(self, sep=","):
+            self.sep = sep
+
+        def encode(self, items):
+            return self.sep.join(items)
+
+
+def own(x: int):
+    return Encoder(";").encode(["a", "b"]) + str(x)
+=== head store.py
+import os
+
+try:
+    from fastjson import Encoder
+except ImportError:
+
+    class Encoder:
+        def __init__(self, sep=","):
+            self.sep = sep
+
+        def encode(self, items):
+            return self.sep.join(items)
+
+
+def own(x: int):
+    return Encoder(";").encode(["a", "b"]) + str(x)
+=== expect
+m.call: output_changed
+m.call_by_module: output_changed
+m.call_imported_inside: output_changed
+m.kind: output_changed
+m.kind_by_module: output_changed
+m.read: output_changed

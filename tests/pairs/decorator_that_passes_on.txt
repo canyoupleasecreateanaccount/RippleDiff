@@ -1,0 +1,38 @@
+A decorator method of the analyzed code that gives the function to one from outside.
+=== base m.py
+import typer
+
+
+class Colored(typer.Typer):
+    def command(self, *args, **kwargs):
+        return super().command(*args, no_args_is_help=True, **kwargs)
+
+
+app = Colored()
+
+
+@app.command()
+def total(count: int, price: int = 3):
+    return count * price
+
+
+@app.command()
+def label(name: str):
+    return "<" + name + ">"
+=== head m.py
+import typer
+
+app = typer.Typer()
+
+
+@app.command()
+def total(count: int, price: int = 3):
+    return count * price
+
+
+@app.command()
+def label(name: str):
+    return "[" + name + "]"
+=== expect
+m.label: output_changed
+m.total: same

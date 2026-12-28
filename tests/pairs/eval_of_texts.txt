@@ -83,7 +83,7 @@ def e8():
 === expect
 m.e1: same
 m.e2: same
-m.e3: unknown
+m.e3: same_error unknown
 m.e4: output_changed
 m.e5: outside_changed
 m.e6: same

@@ -1,0 +1,119 @@
+A class a module defines in one branch only: there when that branch ran, else what the other branch gives the name.
+=== base m.py
+import os
+
+FLAG = bool(os.getenv("FLAG", False))
+
+if FLAG:
+    from bson import Options
+else:
+
+    class Options(object):
+        def __init__(self, n=0):
+            self.n = n
+
+
+try:
+    from bson import Other
+except ImportError:
+
+    class Other(object):
+        def __init__(self, n=0):
+            self.n = n
+
+
+if os.getenv("USE_BSON"):
+    from bson import Encoder, dumps
+else:
+    from json import JSONEncoder, dumps
+
+    class Encoder(JSONEncoder):
+        def default(self, o):
+            return repr(o)
+
+    class Wide(Encoder):
+        width = 2
+
+
+def check(options):
+    if not isinstance(options, Options):
+        raise TypeError("no")
+    return 1
+
+
+def make(n):
+    return Options(n).n + 1
+
+
+def make_other(n):
+    return Other(n).n + 1
+
+
+def encode(x: int):
+    return Encoder().default(x) + "1"
+
+
+def wide():
+    return Wide().width + 1
+=== head m.py
+import os
+
+FLAG = bool(os.getenv("FLAG", False))
+
+if FLAG:
+    from bson import Options
+else:
+
+    class Options(object):
+        def __init__(self, n=0):
+            self.n = n
+
+
+try:
+    from bson import Other
+except ImportError:
+
+    class Other(object):
+        def __init__(self, n=0):
+            self.n = n
+
+
+if os.getenv("USE_BSON"):
+    from bson import Encoder, dumps
+else:
+    from json import JSONEncoder, dumps
+
+    class Encoder(JSONEncoder):
+        def default(self, o):
+            return repr(o)
+
+    class Wide(Encoder):
+        width = 2
+
+
+def check(options):
+    if not isinstance(options, Options):
+        raise TypeError("no")
+    return 2
+
+
+def make(n):
+    return Options(n).n + 2
+
+
+def make_other(n):
+    return Other(n).n + 2
+
+
+def encode(x: int):
+    return Encoder().default(x) + "2"
+
+
+def wide():
+    return Wide().width + 2
+=== expect
+m.check: same_error output_changed
+m.encode: output_changed
+m.make: output_changed
+m.make_other: output_changed
+m.wide: output_changed

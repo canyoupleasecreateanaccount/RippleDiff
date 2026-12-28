@@ -165,6 +165,10 @@ pub const CLASS_HELD: &str = "\u{0}held:";
 /// by `module.name`.
 pub const GLOBAL_NAME: &str = "\u{0}global:";
 
+/// Marks an assignment to an attribute of a module or class from outside
+/// the analyzed code (`sys.excepthook = hook`), followed by its full name.
+pub const OUTSIDE_NAME: &str = "\u{0}outside:";
+
 /// Builtins that never change their arguments.
 const PURE_BUILTINS: &[&str] = &[
     "len",
@@ -1675,6 +1679,11 @@ impl<'a, 'c> Analysis<'a, 'c> {
             }
             // Storing into something reachable from a parameter changes it.
             Expr::Attribute(_) | Expr::Subscript(_) => {
+                if target.is_attribute_expr()
+                    && let Some(full) = self.outside_function(target)
+                {
+                    self.mark([format!("{OUTSIDE_NAME}{full}")]);
+                }
                 if self.active
                     && let Some((p, attr)) = self.held_root(target)
                 {
@@ -1724,7 +1733,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             return;
         };
         let marked = |w: &&String| {
-            [CLASS_ATTR, CLASS_HELD, GLOBAL_NAME]
+            [CLASS_ATTR, CLASS_HELD, GLOBAL_NAME, OUTSIDE_NAME]
                 .iter()
                 .any(|kind| w.starts_with(kind))
         };

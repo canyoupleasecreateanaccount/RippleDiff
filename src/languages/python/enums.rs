@@ -314,6 +314,11 @@ pub struct EnumIndex {
     /// whose methods read the variables of the call that defines them.
     #[serde(default)]
     pub local_records: BTreeMap<String, RecordDef>,
+    /// The same for classes a module defines in one branch of an `if` or a
+    /// `try` only (`except ImportError: class Options`): whether the name
+    /// holds the class is for the run to find out.
+    #[serde(default)]
+    pub branch_records: BTreeMap<String, RecordDef>,
     /// Whether some class of the analyzed code has `no_repr`.
     #[serde(default)]
     pub hides_text: bool,
@@ -355,6 +360,15 @@ pub struct EnumIndex {
     pub annotation_aliases: BTreeMap<String, String>,
     #[serde(default)]
     aliases: BTreeMap<String, BTreeMap<String, String>>,
+    /// The classes of `branch_records` by symbol, with what another branch
+    /// gives the name (`""`: nothing does).
+    #[serde(skip)]
+    in_branches: HashMap<String, String>,
+    /// For modules that import `*` from outside the analyzed code, by
+    /// themselves or through one another: those outside, and the names the
+    /// modules bind.
+    #[serde(skip)]
+    star_sources: HashMap<String, (String, std::collections::BTreeSet<String>)>,
     /// Names a module-level `try` imports from outside the analyzed code,
     /// with another binding in its handler.
     #[serde(skip)]
@@ -2745,6 +2759,9 @@ struct LocalScope {
     names: std::collections::BTreeSet<String>,
     /// Classes defined once in a function, by name, with their symbols.
     classes: BTreeMap<String, String>,
+    /// For a class in a branch of its module: what the branch imports and
+    /// the classes it defines, by name.
+    imports: BTreeMap<String, String>,
 }
 
 /// The statements of a function body, those in its blocks too.
@@ -2835,8 +2852,10 @@ pub(crate) fn not_imported_by_product(module: &str) -> bool {
                 | "scripts"
                 | "script"
         ) || p.starts_with("test_")
-            || p.ends_with("_test")
-            || p.ends_with("_tests")
+            || p.starts_with("example_")
+            || ["_test", "_tests", "_example", "_examples"]
+                .iter()
+                .any(|end| p.ends_with(end))
     })
 }
 
@@ -3090,6 +3109,140 @@ pub(crate) fn absolute(
     }
 }
 
+/// The statements of `stmts` and of the blocks of their `if` and `try`
+/// statements, in order.
+fn in_blocks<'a>(stmts: Vec<&'a Stmt>, out: &mut Vec<&'a Stmt>) {
+    for s in stmts {
+        match s {
+            Stmt::If(i) => {
+                in_blocks(i.body.iter().collect(), out);
+                for c in &i.elif_else_clauses {
+                    in_blocks(c.body.iter().collect(), out);
+                }
+            }
+            Stmt::Try(t) => {
+                for b in [&t.body, &t.orelse, &t.finalbody] {
+                    in_blocks(b.iter().collect(), out);
+                }
+                for h in &t.handlers {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    in_blocks(h.body.iter().collect(), out);
+                }
+            }
+            _ => out.push(s),
+        }
+    }
+}
+
+/// The class `class` in `stmts` or in the blocks of their `if` and `try`
+/// statements, with what the blocks around it bind before it. `module`: its
+/// name, and whether it is a package.
+fn class_in_blocks<'a>(
+    stmts: Vec<&'a Stmt>,
+    class: &str,
+    module: (&str, bool),
+    mut around: LocalScope,
+) -> Option<(&'a ast::StmtClassDef, LocalScope)> {
+    for s in stmts {
+        let blocks: Vec<&[Stmt]> = match s {
+            Stmt::ClassDef(c) if c.name.id.as_str() == class => return Some((c, around)),
+            Stmt::ClassDef(c) => {
+                let symbol = format!("{}.{}", module.0, c.name.id);
+                around.imports.insert(c.name.id.to_string(), symbol);
+                continue;
+            }
+            Stmt::If(i) => std::iter::once(&i.body[..])
+                .chain(i.elif_else_clauses.iter().map(|c| &c.body[..]))
+                .collect(),
+            Stmt::Try(t) => [&t.body[..], &t.orelse, &t.finalbody]
+                .into_iter()
+                .chain(t.handlers.iter().map(|h| {
+                    let ast::ExceptHandler::ExceptHandler(h) = h;
+                    &h.body[..]
+                }))
+                .collect(),
+            _ => {
+                around.imports.extend(import_aliases(module.0, module.1, s));
+                continue;
+            }
+        };
+        for b in blocks {
+            let found = class_in_blocks(b.iter().collect(), class, module, around.clone());
+            if found.is_some() {
+                return found;
+            }
+        }
+    }
+    None
+}
+
+/// The classes the module `name` defines inside an `if` or a `try`, with a
+/// name no other class of the module has: by symbol, with what another
+/// branch gives the name (see `EnumIndex::in_branches`).
+fn branch_defined(
+    name: &str,
+    m: &ParsedModule,
+    aliases: &BTreeMap<String, String>,
+) -> Vec<(String, String)> {
+    let body = super::effective_body(&m.ast.body);
+    let blocks = |s: &&Stmt| matches!(s, Stmt::If(_) | Stmt::Try(_));
+    if !body.iter().any(blocks) {
+        return Vec::new();
+    }
+    let mut all = Vec::new();
+    in_blocks(body.iter().copied().filter(blocks).collect(), &mut all);
+    let mut classes: BTreeMap<&str, usize> = BTreeMap::new();
+    for s in all.iter().chain(body.iter().filter(|s| !blocks(s))) {
+        if let Stmt::ClassDef(c) = s {
+            *classes.entry(c.name.id.as_str()).or_default() += 1;
+        }
+    }
+    let imported: BTreeMap<String, String> = (all.iter())
+        .flat_map(|s| import_aliases(name, is_package(m), s))
+        .collect();
+    let mut found = Vec::new();
+    for s in &all {
+        let Stmt::ClassDef(c) = s else { continue };
+        let class = c.name.id.as_str();
+        if classes[class] != 1 || aliases.contains_key(class) {
+            continue;
+        }
+        let assigned = all.iter().find_map(|s| match s {
+            Stmt::Assign(a) if a.targets.iter().any(|t| names_bound_by_target(t, class)) => {
+                Some(a.value.as_ref())
+            }
+            _ => None,
+        });
+        let other = match (imported.get(class), assigned) {
+            (Some(full), _) => full.clone(),
+            (None, Some(value)) => match dotted(value) {
+                Some(parts) if parts == ["object"] => String::new(),
+                Some(parts) => {
+                    let first = (aliases.get(parts[0])).or_else(|| imported.get(parts[0]));
+                    std::iter::once(first.map_or(parts[0], String::as_str))
+                        .chain(parts[1..].iter().copied())
+                        .collect::<Vec<_>>()
+                        .join(".")
+                }
+                None => format!("{name}.{class} of another branch"),
+            },
+            (None, None) => String::new(),
+        };
+        found.push((format!("{name}.{class}"), other));
+    }
+    found
+}
+
+/// Whether an assignment to `target` binds `name`.
+fn names_bound_by_target(target: &Expr, name: &str) -> bool {
+    match target {
+        Expr::Name(n) => n.id.as_str() == name,
+        Expr::Tuple(t) => t.elts.iter().any(|e| names_bound_by_target(e, name)),
+        Expr::List(t) => t.elts.iter().any(|e| names_bound_by_target(e, name)),
+        _ => false,
+    }
+}
+
 /// The names a module-level `try` imports that nothing outside it binds
 /// (`aliases`), with their origins outside the analyzed code.
 fn names_tried(
@@ -3336,6 +3489,45 @@ fn has_inside(modules: &std::collections::BTreeSet<String>, name: &str) -> bool 
     (modules.range(inside.clone()..).next()).is_some_and(|m| m.starts_with(&inside))
 }
 
+/// What `EnumIndex::star_sources` holds; `stars`: the modules with an
+/// `import *`, and what they import it from.
+fn star_sources(
+    modules: &BTreeMap<String, ParsedModule>,
+    stars: &[(String, String)],
+    ours: &std::collections::BTreeSet<String>,
+) -> HashMap<String, (String, std::collections::BTreeSet<String>)> {
+    let mut out = HashMap::default();
+    for (name, _) in stars {
+        if out.contains_key(name) {
+            continue;
+        }
+        let mut outside: Vec<&str> = Vec::new();
+        let mut through = vec![name];
+        let mut at = 0;
+        while let Some(m) = through.get(at).copied() {
+            at += 1;
+            for (_, base) in stars.iter().filter(|(n, _)| n == m) {
+                if modules.contains_key(base) {
+                    if !through.contains(&base) {
+                        through.push(base);
+                    }
+                } else if !is_ours(ours, base) && !outside.contains(&base.as_str()) {
+                    outside.push(base);
+                }
+            }
+        }
+        if outside.is_empty() {
+            continue;
+        }
+        let bound = (through.iter().filter_map(|m| modules.get(*m)))
+            .flat_map(|m| m.ast.body.iter().flat_map(names_bound_in))
+            .filter(|n| n != ANY_NAME)
+            .collect();
+        out.insert(name.clone(), (outside.join("|"), bound));
+    }
+    out
+}
+
 /// Whether `full` is a module, a package with modules in it, or a name in a
 /// module.
 fn is_ours(modules: &std::collections::BTreeSet<String>, full: &str) -> bool {
@@ -3382,6 +3574,8 @@ impl EnumIndex {
             if !names.is_empty() {
                 index.tried.insert(name.clone(), names);
             }
+            let classes = branch_defined(name, m, &all_aliases[name]);
+            index.in_branches.extend(classes);
         }
         let (mut changed, mut contributors, touched) =
             changed_everywhere(modules, &all_aliases, &index.modules);
@@ -3808,6 +4002,7 @@ impl EnumIndex {
                     .push(base.clone());
             }
         }
+        index.star_sources = star_sources(modules, &stars, &index.modules);
         let known = |full: &str| {
             index.constants.contains_key(full)
                 || index.module_objects.contains_key(full)
@@ -3955,6 +4150,10 @@ impl EnumIndex {
         let locals = index.local_classes(modules);
         let local_names: Vec<String> = locals.iter().map(|(s, _)| s.clone()).collect();
         index.records.extend(locals);
+        // Those defined in one branch, too.
+        let in_branches = index.branch_classes(modules);
+        let branch_names: Vec<String> = in_branches.iter().map(|(s, _)| s.clone()).collect();
+        index.records.extend(in_branches);
         // A class decorator of the analyzed code that gives the class back
         // and only reads, stores or registers it leaves the class as written
         // (`@unicode_compatible` returning `cls` under Python 3).
@@ -4350,7 +4549,48 @@ impl EnumIndex {
                 index.local_records.insert(s, r);
             }
         }
+        for s in branch_names {
+            if let Some(r) = index.records.remove(&s) {
+                index.branch_records.insert(s, r);
+            }
+        }
         index
+    }
+
+    /// The classes of `in_branches`, with what they are.
+    fn branch_classes(&self, modules: &BTreeMap<String, ParsedModule>) -> Vec<(String, RecordDef)> {
+        let mut found = Vec::new();
+        for symbol in self.in_branches.keys() {
+            let Some((name, class)) = symbol.rsplit_once('.') else {
+                continue;
+            };
+            let Some(m) = modules.get(name) else {
+                continue;
+            };
+            let body = super::effective_body(&m.ast.body);
+            let blocks = |s: &&Stmt| matches!(s, Stmt::If(_) | Stmt::Try(_));
+            let def = (body.into_iter().filter(blocks)).find_map(|s| {
+                class_in_blocks(vec![s], class, (name, is_package(m)), LocalScope::default())
+            });
+            if let Some((c, around)) = def
+                && !self.classes.contains_key(symbol)
+                && self.enum_kind(name, c).is_none()
+            {
+                let def = self.record(name, &m.ast.body, c, Some(&around));
+                found.push((symbol.clone(), def));
+            }
+        }
+        found
+    }
+
+    /// What the base class `full` of a class is when its module defines it
+    /// in one branch only: what another branch gives the name, which the
+    /// program is written for.
+    fn of_other_branch(&self, full: String) -> String {
+        match self.in_branches.get(&full) {
+            Some(other) if !other.is_empty() => other.clone(),
+            _ => full,
+        }
     }
 
     /// The classes defined inside functions, by symbol: those defined once
@@ -4865,6 +5105,11 @@ impl EnumIndex {
                 [name] => l.classes.get(*name).cloned(),
                 _ => None,
             },
+            Some(l) if let Some(full) = l.imports.get(parts[0]) => {
+                let rest = parts[1..].iter().copied();
+                let full: Vec<&str> = std::iter::once(full.as_str()).chain(rest).collect();
+                Some(self.resolve_dotted(full.join(".")))
+            }
             _ => self.resolve(module, parts),
         };
         let mut def = RecordDef {
@@ -5110,7 +5355,8 @@ impl EnumIndex {
                 def.abstract_inherited
                     .extend(abstracts.iter().map(|m| (*m).to_owned()));
             }
-            match resolve(&parts).as_deref() {
+            let full = resolve(&parts).map(|full| self.of_other_branch(full));
+            match full.as_deref() {
                 Some("typing.NamedTuple") => def.kind = RecordKind::NamedTuple,
                 Some("abc.ABC") => def.abc = true,
                 Some("typing.Generic" | "typing.Protocol") => {}
@@ -5148,6 +5394,19 @@ impl EnumIndex {
                     && crate::languages::python::eval::is_builtin_exception(name) =>
                 {
                     def.exception_base = Some(name.to_owned());
+                }
+                None if parts.len() == 1
+                    && let own = format!("{module}.{}", parts[0])
+                    && self.in_branches.contains_key(&own) =>
+                {
+                    def.bases.push(self.of_other_branch(own));
+                }
+                // `from mongoengine import *`, then `class User(Document)`.
+                None if !super::eval::PY_BUILTIN_NAMES.contains(&parts[0])
+                    && let Some((outside, bound)) = self.star_sources.get(module)
+                    && !bound.contains(parts[0]) =>
+                {
+                    def.bases.push(format!("{outside}.{}", parts.join(".")));
                 }
                 Some(other) if !self.classes.contains_key(other) => def
                     .bases
@@ -5610,6 +5869,7 @@ impl EnumIndex {
         self.records
             .get(symbol)
             .or_else(|| self.local_records.get(symbol))
+            .or_else(|| self.branch_records.get(symbol))
             .or_else(|| super::library::record(symbol))
     }
 
@@ -6128,12 +6388,20 @@ impl EnumIndex {
                 .filter(|(_, r)| modules.contains(r.module.as_str()))
                 .map(|(k, r)| (k.clone(), r.clone()))
                 .collect(),
+            branch_records: self
+                .branch_records
+                .iter()
+                .filter(|(_, r)| modules.contains(r.module.as_str()))
+                .map(|(k, r)| (k.clone(), r.clone()))
+                .collect(),
             hides_text: self.hides_text,
             registered: self.registered.clone(),
             abc_registered: self.abc_registered,
             generated: self.generated.clone(),
             logger_methods: self.logger_methods.clone(),
             tried: HashMap::default(),
+            in_branches: HashMap::default(),
+            star_sources: HashMap::default(),
             dispatch: self.dispatch.clone(),
             rebound: self.rebound.clone(),
             flag_dicts: BTreeMap::new(),
@@ -7382,8 +7650,18 @@ pub(super) enum InBody {
     /// A method of the body, whatever the name is bound to after `e`
     /// (`run = traced(run)`).
     Def,
-    /// Bound more than once, or read in a scope of its own.
+    /// Bound more than once, or in a statement that may not run.
+    Again,
+    /// Read in a scope of its own, or not in a class.
     Open,
+}
+
+/// Whether `e`, an expression of the body of the class `rec`, reads a name
+/// the body binds more than once or in an `if`.
+pub(super) fn reads_rebound(rec: &RecordDef, module: &[Stmt], e: &Expr) -> bool {
+    expr_names(e)
+        .iter()
+        .any(|n| rec.body_names.contains(n) && name_in_body(module, n, e) == InBody::Again)
 }
 
 pub(super) fn name_in_body(module: &[Stmt], name: &str, e: &Expr) -> InBody {
@@ -7421,7 +7699,7 @@ fn name_in_class(body: Vec<&Stmt>, top: &[Stmt], name: &str, e: &Expr) -> InBody
             InBody::Def
         }
         (1, 1) => InBody::Once,
-        _ => InBody::Open,
+        _ => InBody::Again,
     }
 }
 

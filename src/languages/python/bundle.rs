@@ -155,6 +155,18 @@ impl PythonSnapshot {
                         .filter(|k| k.rsplit_once('.').is_some_and(|(o, _)| o == f))
                         .cloned(),
                 );
+                // Classes defined in one branch of its module, or of the one a
+                // name it uses comes from.
+                let branches = &self.enums.branch_records;
+                if !branches.is_empty() {
+                    let of = scope_of.get(f.as_str()).map(|s| s.module.as_str());
+                    records.extend(
+                        (branches.iter())
+                            .filter(|(_, r)| Some(r.module.as_str()) == of)
+                            .map(|(k, _)| k.clone()),
+                    );
+                    records.extend(self.named_in(&f, |full| branches.contains_key(full)));
+                }
                 // Enum classes and what they derive from: their methods run on
                 // members, when they are made, compared or shown.
                 let mut enums = self.enums_named_in(&f);

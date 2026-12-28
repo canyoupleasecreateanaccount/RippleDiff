@@ -478,8 +478,31 @@ impl Parser<'_> {
                 }
                 Node::Backref(n, fl.icase)
             }
-            c => Node::Char(self.char_escape(c)?, fl.icase),
+            c => match self.code_escape(c)? {
+                Ok(c) => Node::Char(c, fl.icase),
+                // No text of the simulation holds a surrogate.
+                Err(_) => Node::Set(Set {
+                    items: Vec::new(),
+                    negated: false,
+                    icase: false,
+                    ascii: fl.ascii,
+                }),
+            },
         })
+    }
+
+    /// [`Parser::char_escape`], or the surrogate (`\ud800`) it stands for.
+    fn code_escape(&mut self, c: char) -> Result<Result<char, u32>, Unsupported> {
+        let (from, digits) = (self.pos, if c == 'u' { 4 } else { 8 });
+        let text = self.src.get(from..from + digits);
+        let code = (matches!(c, 'u' | 'U'))
+            .then(|| u32::from_str_radix(&text?.iter().collect::<String>(), 16).ok())
+            .flatten();
+        if let Some(code @ 0xD800..=0xDFFF) = code {
+            self.pos += digits;
+            return Ok(Err(code));
+        }
+        self.char_escape(c).map(Ok)
     }
 
     /// An escape that stands for one character (also inside a set).
@@ -568,12 +591,12 @@ impl Parser<'_> {
                     continue;
                 }
                 match e {
-                    'b' => '\x08',
+                    'b' => Ok('\x08'),
                     '1'..='9' => return no("octal escapes are outside the simulation subset"),
-                    e => self.char_escape(e)?,
+                    e => self.code_escape(e)?,
                 }
             } else {
-                c
+                Ok(c)
             };
             if self.peek() == Some('-') && self.src.get(self.pos + 1).is_some_and(|&x| x != ']') {
                 self.pos += 1;
@@ -587,20 +610,25 @@ impl Parser<'_> {
                     };
                     self.pos += 1;
                     match e {
-                        'b' => '\x08',
+                        'b' => Ok('\x08'),
                         'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
                             return no("a range with a class is a pattern error");
                         }
-                        e => self.char_escape(e)?,
+                        e => self.code_escape(e)?,
                     }
                 } else {
-                    h
+                    Ok(h)
                 };
-                if hi < lo {
+                let code = |c: Result<char, u32>| c.map_or_else(|s| s, u32::from);
+                if code(hi) < code(lo) {
                     return no("a bad character range is a pattern error");
                 }
-                items.push(Item::Range(lo, hi));
-            } else {
+                // Of a range the characters that are no surrogates.
+                let (lo, hi) = (lo.unwrap_or('\u{E000}'), hi.unwrap_or('\u{D7FF}'));
+                if lo <= hi {
+                    items.push(Item::Range(lo, hi));
+                }
+            } else if let Ok(lo) = lo {
                 items.push(Item::Range(lo, lo));
             }
         }

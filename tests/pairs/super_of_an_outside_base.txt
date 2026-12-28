@@ -1,0 +1,92 @@
+`super().method()` where the base class is outside the analyzed code, on objects made up for a parameter too.
+=== base m.py
+import torch
+from mongoengine import *
+
+
+class Net(torch.nn.Module):
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+
+    def __call__(self, x, *args):
+        out = super(Net, self).__call__(x, *args)
+        return out + 1
+
+    def other(self, x):
+        out = super(Net, self).other(x)
+        return out + 1
+
+
+def run(net: Net, x):
+    return net(x) * 2
+
+
+def run_other(net: Net, x):
+    return net.other(x) * 2
+
+
+def run_new(x):
+    net = Net(2)
+    return net(x) * 2
+
+
+class Member(Document):
+    discord = IntField()
+    name = StringField()
+
+
+def member(user):
+    found = Member.objects(discord=user).first()
+    if found:
+        return found.name + "1"
+    return None
+=== head m.py
+import torch
+from mongoengine import *
+
+
+class Net(torch.nn.Module):
+    def __init__(self, size):
+        super().__init__()
+        self.size = size
+
+    def __call__(self, x, *args):
+        out = super(Net, self).__call__(x, *args)
+        return out + 2
+
+    def other(self, x):
+        out = super(Net, self).other(x)
+        return out + 2
+
+
+def run(net: Net, x):
+    return net(x) * 2
+
+
+def run_other(net: Net, x):
+    return net.other(x) * 2
+
+
+def run_new(x):
+    net = Net(2)
+    return net(x) * 2
+
+
+class Member(Document):
+    discord = IntField()
+    name = StringField()
+
+
+def member(user):
+    found = Member.objects(discord=user).first()
+    if found:
+        return found.name + "2"
+    return None
+=== expect
+m.Net.__call__: output_changed
+m.Net.other: output_changed
+m.member: same output_changed
+m.run: output_changed
+m.run_new: output_changed
+m.run_other: output_changed

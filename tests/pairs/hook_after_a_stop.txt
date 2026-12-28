@@ -1,0 +1,56 @@
+A callee that stops before the statement that sets a hook of `sys` may still set it.
+=== base m.py
+import sys
+
+import service
+
+
+def start(command, follow):
+    if follow == "no":
+        return None
+
+    def hook(error):
+        return None
+
+    sys.unraisablehook = hook
+    return service.run(command)
+
+
+def copy(command, mount=None):
+    if service.checked(mount):
+        command = mount + command
+    start(command, "yes")
+
+
+def cell(text):
+    args = service.parse(text)
+    start("cp", "yes")
+    copy(text, args.mount)
+=== head m.py
+import sys
+
+import service
+
+
+def start(command, follow):
+    if follow == "no":
+        return None
+
+    def hook(error):
+        return None
+
+    sys.unraisablehook = hook
+    return service.run(command)
+
+
+def copy(command, mount=None):
+    if service.checked(mount):
+        command = mount + command
+    start(command, "yes")
+
+
+def cell(text):
+    args = service.parse(text)
+    copy(text, args.mount)
+=== expect
+m.cell: outside_changed

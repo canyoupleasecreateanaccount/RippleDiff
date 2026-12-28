@@ -1,0 +1,53 @@
+A thread is given the changed function: started with it, the run does not wait for what it does.
+=== base m.py
+import threading
+
+
+def new_thread(fn):
+    def wrapper(*args, **kwargs):
+        thread = threading.Thread(target=fn, args=args, kwargs=kwargs)
+        thread.start()
+        return thread
+
+    return wrapper
+
+
+class Helper:
+    @new_thread
+    def paused(self, api, gid):
+        gid = gid + "1"
+        api.stop(gid)
+
+
+def own(api, gid):
+    thread = threading.Thread(target=api.stop, args=(gid + "1",))
+    thread.start()
+    return gid
+=== head m.py
+import threading
+
+
+def new_thread(fn):
+    def wrapper(*args, **kwargs):
+        thread = threading.Thread(target=fn, args=args, kwargs=kwargs)
+        thread.start()
+        return thread
+
+    return wrapper
+
+
+class Helper:
+    @new_thread
+    def paused(self, api, gid):
+        gid = gid + "2"
+        api.stop(gid)
+
+
+def own(api, gid):
+    thread = threading.Thread(target=api.stop, args=(gid + "2",))
+    thread.start()
+    return gid
+=== expect
+m.Helper.paused: outside_changed
+m.new_thread: same
+m.own: outside_changed

@@ -521,7 +521,7 @@ fn load_from(
             }
             let bytes = std::fs::read(file).map_err(unreadable)?;
             let files = git::patch::parse(&String::from_utf8_lossy(&bytes))?;
-            let before_snap = git::export_python(repo, &requested_base_sha)?;
+            let before_snap = git::export_python(repo, &requested_base_sha, source_root)?;
             let id = git::digest(&[requested_base_sha.as_bytes(), &bytes]);
             let (after_snap, changed) = git::apply_patch(repo, &before_snap, &files, &id)?;
             (
@@ -542,8 +542,8 @@ fn load_from(
                 ),
                 ModeArg::Direct => (ComparisonMode::Direct, requested_base_sha.clone()),
             };
-            let before_snap = git::export_python(repo, &base_sha)?;
-            let after_snap = git::export_python(repo, &head_sha)?;
+            let before_snap = git::export_python(repo, &base_sha, source_root)?;
+            let after_snap = git::export_python(repo, &head_sha, source_root)?;
             (mode, base_sha, head_sha, before_snap, after_snap, None)
         }
     };
@@ -743,6 +743,18 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 message: format!("skipped: {reason}"),
                 snapshot: Some(side.name()),
                 path: Some(path.clone()),
+            });
+        }
+        for (dir, files) in &snap.stats.installed {
+            diagnostics.push(Diagnostic {
+                code: "RD002",
+                severity: Severity::Info,
+                message: format!(
+                    "installed packages, not analyzed ({} Python file(s)); name a directory in it with --source-root to analyze it",
+                    files.len()
+                ),
+                snapshot: Some(side.name()),
+                path: Some(dir.clone()),
             });
         }
     }

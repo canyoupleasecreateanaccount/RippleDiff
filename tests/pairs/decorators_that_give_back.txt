@@ -1,0 +1,196 @@
+Decorators that keep what they get and give it back: a name stays the function or class it was, and what is kept is still reached.
+=== base m.py
+import dataclasses
+
+TOOLS = {}
+
+
+def register(name: str):
+    def keep(cls):
+        TOOLS[name] = cls
+        return cls
+
+    return keep
+
+
+def both(cls=None, *, label: str = ""):
+    def keep(cls):
+        made = dataclasses.dataclass(cls)
+        TOOLS[label] = made
+        return made
+
+    if cls is None:
+        return keep
+    return keep(cls)
+
+
+def plain(f):
+    TOOLS[f.__name__] = f
+    return f
+
+
+@register("a")
+class A:
+    def go(self, x: int):
+        return x + 1
+
+
+@register("b")
+class B(A):
+    def go(self, x: int):
+        return x + 10
+
+
+@both(label="c")
+class C:
+    size: int = 1
+
+    def go(self, x: int):
+        return x + self.size
+
+
+@both
+class D:
+    size: int = 2
+
+    def go(self, x: int):
+        return x * self.size
+
+
+@plain
+def one(x: int):
+    return x
+
+
+@plain
+def two(x: int):
+    return x * 2
+
+
+def use_a(x: int):
+    return A().go(x)
+
+
+def use_b(x: int):
+    return B().go(x)
+
+
+def use_c(x: int):
+    return C(3).go(x)
+
+
+def use_d(x: int):
+    return D().go(x)
+
+
+def use_one(x: int):
+    return one(x)
+
+
+def use_two(x: int):
+    return two(x)
+
+
+def use_kept(name: str, x: int):
+    return TOOLS[name]().go(x)
+=== head m.py
+import dataclasses
+
+TOOLS = {}
+
+
+def register(name: str):
+    def keep(cls):
+        TOOLS[name] = cls
+        return cls
+
+    return keep
+
+
+def both(cls=None, *, label: str = ""):
+    def keep(cls):
+        made = dataclasses.dataclass(cls)
+        TOOLS[label] = made
+        return made
+
+    if cls is None:
+        return keep
+    return keep(cls)
+
+
+def plain(f):
+    TOOLS[f.__name__] = f
+    return f
+
+
+@register("a")
+class A:
+    def go(self, x: int):
+        return x + 1
+
+
+@register("b")
+class B(A):
+    def go(self, x: int):
+        return x + 11
+
+
+@both(label="c")
+class C:
+    size: int = 1
+
+    def go(self, x: int):
+        return x + self.size
+
+
+@both
+class D:
+    size: int = 2
+
+    def go(self, x: int):
+        return x * self.size + 1
+
+
+@plain
+def one(x: int):
+    return x
+
+
+@plain
+def two(x: int):
+    return x * 3
+
+
+def use_a(x: int):
+    return A().go(x)
+
+
+def use_b(x: int):
+    return B().go(x)
+
+
+def use_c(x: int):
+    return C(3).go(x)
+
+
+def use_d(x: int):
+    return D().go(x)
+
+
+def use_one(x: int):
+    return one(x)
+
+
+def use_two(x: int):
+    return two(x)
+
+
+def use_kept(name: str, x: int):
+    return TOOLS[name]().go(x)
+=== expect
+m.B.go: output_changed
+m.D.go: output_changed
+m.two: same output_changed
+m.use_b: output_changed
+m.use_d: output_changed
+m.use_two: same output_changed

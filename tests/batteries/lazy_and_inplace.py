@@ -175,6 +175,11 @@ def combinations_big(n):
     return list(islice(itertools.combinations(range(40), 4), n))
 
 
+def combinations_of_most(n, r):
+    # The last ones have few places to choose from.
+    return len(list(itertools.combinations(range(n), r)))
+
+
 def cwr_big(n):
     return list(islice(itertools.combinations_with_replacement(range(30), 4), n))
 
@@ -344,6 +349,11 @@ def dumps_counter(xs):
 
 
 CASES = [
+    ("combinations_of_most", [40, 38]),
+    ("combinations_of_most", [30, 30]),
+    ("combinations_of_most", [6, 3]),
+    ("combinations_of_most", [3, 5]),
+    ("combinations_of_most", [4, 0]),
     ("compat_text", ["x"]),
     ("compat_text", [1]),
     ("compat_major", []),

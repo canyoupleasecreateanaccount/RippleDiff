@@ -33,9 +33,11 @@ pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 pub use crate::error::InputError;
 
-pub mod interrupt;
+pub mod installed;
+mod interrupt;
 pub mod patch;
 
+use installed::Installed;
 pub use interrupt::TempDir;
 
 /// A path that names nothing, for settings that must not point at a file.
@@ -180,6 +182,8 @@ pub struct ExportStats {
     /// Object id of every `.py` entry, skipped ones included: tells which
     /// files the comparison changed.
     pub objects: BTreeMap<String, String>,
+    /// Files of installed packages, which are not read.
+    pub installed: installed::LeftOut,
 }
 
 /// A snapshot of the `.py` files of one commit, written to a private
@@ -190,6 +194,7 @@ pub struct Snapshot {
     pub dir: TempDir,
     pub files: Vec<String>,
     pub stats: ExportStats,
+    pub installed: Installed,
 }
 
 fn safe_relative(path: &str) -> Option<PathBuf> {
@@ -355,11 +360,20 @@ fn read_blobs(
     Ok(())
 }
 
-pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
+/// `root` is the source root: what holds it is not taken for installed
+/// packages.
+pub fn export_python(repo: &Path, sha: &str, root: &str) -> Result<Snapshot> {
     let mut stats = ExportStats::default();
     let mut wanted: Vec<(String, String)> = Vec::new();
-    for e in list_tree(repo, sha)? {
+    let tree = list_tree(repo, sha)?;
+    let installed = Installed::of(tree.iter().map(|e| e.path.as_str()), root);
+    for e in tree {
         if !e.path.ends_with(".py") {
+            continue;
+        }
+        if let Some(dir) = installed.dir_of(&e.path) {
+            let files = stats.installed.entry(dir.to_owned()).or_default();
+            files.insert(e.path, e.object);
             continue;
         }
         stats.objects.insert(e.path.clone(), e.object.clone());
@@ -384,6 +398,7 @@ pub fn export_python(repo: &Path, sha: &str) -> Result<Snapshot> {
         dir,
         files,
         stats,
+        installed,
     })
 }
 
@@ -548,7 +563,9 @@ pub fn apply_patch(
     patch: &[patch::FilePatch],
     id: &str,
 ) -> Result<(Snapshot, ChangedFiles)> {
-    let py = |p: &Option<String>| p.as_deref().is_some_and(|p| p.ends_with(".py"));
+    let left_out = |p: &str| base.installed.dir_of(p).map(str::to_owned);
+    let read = |p: &str| p.ends_with(".py") && left_out(p).is_none();
+    let py = |p: &Option<String>| p.as_deref().is_some_and(read);
     let other: std::collections::BTreeSet<String> = patch
         .iter()
         .filter(|f| !py(&f.old))
@@ -590,6 +607,7 @@ pub fn apply_patch(
             .cloned()
             .collect(),
         objects: base.stats.objects.clone(),
+        installed: base.stats.installed.clone(),
     };
     let mut changed = ChangedFiles::default();
     for f in patch {
@@ -597,7 +615,7 @@ pub fn apply_patch(
         let python = py(&f.old) || py(&f.new);
         let old_text: Option<String> = match &f.old {
             None => None,
-            Some(o) if o.ends_with(".py") => {
+            Some(o) if read(o) => {
                 if let Some(reason) = skipped.get(o.as_str()) {
                     return Err(InputError(format!(
                         "the patch changes {o}, which RippleDiff does not read ({reason})"
@@ -625,8 +643,19 @@ pub fn apply_patch(
         if let Some(o) = &f.old {
             stats.objects.remove(o);
         }
+        for (path, new) in [(&f.old, false), (&f.new, true)] {
+            if let Some(p) = path.as_ref().filter(|p| p.ends_with(".py"))
+                && let Some(dir) = left_out(p)
+            {
+                let files = stats.installed.entry(dir).or_default();
+                match new {
+                    true => files.insert(p.clone(), format!("patch:{id}")),
+                    false => files.remove(p),
+                };
+            }
+        }
         if let (Some(n), Some(text)) = (&f.new, &applied)
-            && n.ends_with(".py")
+            && read(n)
         {
             write(n, text.as_bytes())?;
             files.push(n.clone());
@@ -650,6 +679,7 @@ pub fn apply_patch(
             dir,
             files,
             stats,
+            installed: base.installed.clone(),
         },
         changed,
     ))

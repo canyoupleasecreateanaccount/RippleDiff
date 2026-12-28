@@ -231,6 +231,9 @@ pub fn other_deeds(
                     && let (Some(b), Some(a)) = (value::opaque_args(o), value::opaque_args(p))
                 {
                     let call = value::placeholder_label(&o.class);
+                    if CLASS_MAKERS.iter().any(|m| call.starts_with(m)) {
+                        continue;
+                    }
                     if let Some(code) = cx.changed_code(&b, &a) {
                         return Some(outside::given_to(call, &code));
                     }
@@ -369,6 +372,15 @@ fn root_reason(why: &str) -> &str {
         .map_or(why, |(_, w)| w.strip_suffix(')').unwrap_or(w));
     if why.is_empty() { "unknown" } else { why }
 }
+
+/// Calls that add methods to the class they get and run none of it: that
+/// its other methods changed is nothing they can tell.
+const CLASS_MAKERS: [&str; 4] = [
+    "dataclasses.dataclass(",
+    "functools.total_ordering(",
+    "typing.final(",
+    "typing.runtime_checkable(",
+];
 
 /// Loggers from outside the standard library: what the versions log is not
 /// compared, as with `logging`.

@@ -23,9 +23,19 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ### Changed
 
+- Packages installed in the repository (`site-packages`, `dist-packages`, `node_modules`, a directory with a `pyvenv.cfg`) are not analyzed: they are not the project's code. The report names them (RD002), and is partial when a file in them changed. `--source-root` with a directory in them analyzes it. On a repository with a committed virtual environment a run went from 197 s to under a second.
+
 - The schema of `analysis.json` is 1.0, and so is the version of scenario files (`"scenario_version": "1.0"`); files that say `0.1` are read as before.
 
 ### Fixed
+
+- Classes and functions decorated by a function of the repository that keeps what it gets and gives it back (`@registry.register("name")`) stay apart. A call of one of them could count as a call of every other, which gave dozens of callers that are none, and on a large registry (pandera) the analysis did not end within 10 minutes.
+
+- `itertools.combinations` of most of a long list (38 of 40) takes no longer than of few.
+
+- An input that Explore made and could not read back ended the run with exit code 2; now only that function is skipped, with the reason. A dictionary whose keys are objects of outside code is read back.
+
+- `dataclasses.dataclass(cls)`, called on a class with changed methods, is no longer a use of outside code that differs.
 
 - Readers of a changed name that take it by a name they compute are found: `globals()["RATE"]`, `getattr(config, f"LIMIT_{kind}")`, `getattr(self, kind + "_rows")`, `vars(config)`. So are calls of what is taken from a module that way (`globals()["do_" + action](x)`, `getattr(handlers, name)(x)`). A report could say "complete" and "0 direct callers" without them.
 

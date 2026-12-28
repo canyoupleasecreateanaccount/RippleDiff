@@ -722,7 +722,13 @@ impl Interp<'_> {
                         ("itertools.combinations_with_replacement", Some(&l)) => l,
                         _ => 0,
                     };
-                    for i in from..n {
+                    // No start that leaves too few items for the rest: with
+                    // `r` near `n` nearly all of them do.
+                    let to = match name {
+                        "itertools.combinations" => (n + idx.len() + 1).saturating_sub(r),
+                        _ => n,
+                    };
+                    for i in from..to {
                         if name == "itertools.permutations" && idx.contains(&i) {
                             continue;
                         }

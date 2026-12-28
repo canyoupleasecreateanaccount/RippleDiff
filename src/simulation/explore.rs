@@ -3829,6 +3829,11 @@ pub(crate) fn explore_with_inputs(
         )
     });
     match explored {
+        // An input Explore made that cannot be read back.
+        Ok(Err(e)) if e.is::<crate::error::InputError>() => Ok(Exploration::skipped(
+            entry,
+            super::guard::internal_error(&e.to_string()),
+        )),
         Ok(exploration) => exploration,
         Err(message) => Ok(Exploration::skipped(
             entry,

@@ -24,6 +24,8 @@ pub mod dispatch;
 pub mod enums;
 pub mod eval;
 pub mod flow;
+#[cfg(feature = "cli")]
+mod given_back;
 mod hooks;
 mod implicit;
 mod kinds;
@@ -2608,7 +2610,8 @@ pub fn stage(
     }
 
     // Only in the files the call graph reads (see `descriptors`).
-    let read_as = descriptors::as_property(&modules);
+    let mut read_as = descriptors::as_property(&modules);
+    let moved = given_back::apart(&modules, &mut read_as);
     for (name, text) in &read_as {
         let path = &modules[name].path;
         let staged = path.strip_prefix(&root_prefix).map(|p| moves.staged(p));
@@ -2754,6 +2757,7 @@ pub fn stage(
             }
             let mut results = analysed.results;
             moves.merge(&mut results);
+            moved.put_back(&mut results);
             let mut nodes: BTreeMap<String, Node> = BTreeMap::new();
             for (symbol, c) in &callables {
                 nodes.insert(

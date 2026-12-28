@@ -16261,3 +16261,186 @@ fn a_scenario_makes_an_outside_call_raise() {
         assert!(reason.starts_with("PermissionError"), "{reason}");
     }
 }
+
+/// A virtual environment and `node_modules` in the repository are not the
+/// project's code: they are left out, and the report says so.
+#[test]
+fn installed_packages_in_the_repository_are_left_out() {
+    let repo = Repo::new();
+    let site = "tools/env/lib/python3.13/site-packages";
+    repo.write("tools/env/pyvenv.cfg", "version = 3.13.1\n");
+    repo.write(
+        &format!("{site}/req/__init__.py"),
+        "def get(x):\n    return x\n",
+    );
+    repo.write("tools/env/bin/run.py", "import app\n\napp.price(1)\n");
+    repo.write(
+        "web/node_modules/gyp/make.py",
+        "def price(x):\n    return x\n",
+    );
+    repo.write(
+        "app.py",
+        "import req\n\n\ndef price(x: int):\n    return x + 1\n",
+    );
+    repo.commit("before");
+    repo.write(
+        "app.py",
+        "import req\n\n\ndef price(x: int):\n    return x + 2\n",
+    );
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let run = |name: &str, extra: &[&str]| {
+        let dir = out.path().join(name);
+        let result = analyze(&repo, &dir, &[&["--no-html"], extra].concat());
+        let text = String::from_utf8_lossy(&result.stderr).into_owned();
+        assert!(result.status.success(), "{text}");
+        report(&dir)
+    };
+    let r = run("commit", &["--base", "HEAD~1"]);
+    assert_eq!(
+        r["completeness"]["after"]["python_files"], 1,
+        "{:#}",
+        r["completeness"]
+    );
+    let mut left: Vec<(&str, &str)> = (r["diagnostics"].as_array().unwrap().iter())
+        .filter(|d| d["code"] == "RD002" && d["snapshot"] == "after")
+        .map(|d| (d["path"].as_str().unwrap(), d["message"].as_str().unwrap()))
+        .collect();
+    left.sort();
+    assert_eq!(left.len(), 2, "{left:?}");
+    assert!(
+        left[0].0 == "tools/env" && left[0].1.contains("(2 Python file(s))"),
+        "{left:?}"
+    );
+    assert!(left[1].0 == "web/node_modules", "{left:?}");
+    assert_eq!(r["completeness"]["static_status"], "complete");
+    let notes = r["completeness"]["notes"].to_string();
+    assert!(
+        notes.contains("installed packages in the repository are not analyzed"),
+        "{notes}"
+    );
+
+    // A patch may change what is installed; the project's part is analyzed.
+    repo.write(
+        &format!("{site}/req/__init__.py"),
+        "def get(x):\n    return x + 1\n",
+    );
+    repo.write(&format!("{site}/more.py"), "X = 1\n");
+    repo.write(
+        "app.py",
+        "import req\n\n\ndef price(x: int):\n    return x + 3\n",
+    );
+    repo.commit("both");
+    let patch = out.path().join("both.patch");
+    std::fs::write(&patch, repo.git(&["diff", "HEAD~1", "HEAD"]) + "\n").unwrap();
+    let patched = run(
+        "patch",
+        &["--base", "HEAD~1", "--patch", patch.to_str().unwrap()],
+    );
+    for r in [run("both", &["--base", "HEAD~1"]), patched] {
+        assert_eq!(r["changed_symbols"].as_array().unwrap().len(), 1);
+        assert_eq!(r["completeness"]["static_status"], "partial");
+        let reasons = r["completeness"]["reasons"].to_string();
+        assert!(
+            reasons.contains("1 Python file(s) of installed packages"),
+            "{reasons}"
+        );
+    }
+
+    // Named as the source root, the directory is what is analyzed.
+    let r = run("root", &["--base", "HEAD~1", "--source-root", site]);
+    let changed = r["changed_symbols"].to_string();
+    assert!(changed.contains("req.get"), "{changed}");
+}
+
+/// A decorator that keeps the class and gives it back does not make each
+/// decorated name every decorated class.
+#[test]
+fn decorated_classes_stay_apart() {
+    let repo = Repo::new();
+    let text = |size: usize| {
+        let mut text = String::from(
+            "import inspect
+
+
+class Meta(type):
+    def register(cls, given=None, *, same=None):
+        def keep(given):
+            if not inspect.isclass(given):
+                raise ValueError(given)
+            cls.known.append((given, same))
+            return given
+
+        if given:
+            return keep(given)
+        return keep
+
+
+class Engine(metaclass=Meta):
+    known = []
+
+
+class Base:
+    def size(self, x: int):
+        return x
+
+
+class Part:
+    pass
+",
+        );
+        for i in 0..12 {
+            let bases = match i {
+                0 | 1 => "Base".to_owned(),
+                _ => format!("C{}, D{}", i - 1, i - 2),
+            };
+            let n = if i == 9 { size } else { i };
+            text += &format!(
+                "
+
+@Engine.register(same=[{i}])
+class C{i}({bases}):
+    def size(self, x: int):
+        return super().size(x) + {n}
+
+
+@Engine.register
+class D{i}(Part):
+    pass
+"
+            );
+        }
+        text + "
+
+def use(x: int):
+    return C9().size(x)
+
+
+def other(x: int):
+    return C5().size(x)
+"
+    };
+    repo.write("m.py", &text(9));
+    repo.commit("before");
+    repo.write("m.py", &text(10));
+    repo.commit("after");
+    let out = tempfile::tempdir().unwrap();
+    let result = analyze(&repo, out.path(), &["--base", "HEAD~1", "--no-html"]);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let r = report(out.path());
+    let callers: Vec<&str> = (r["impacts"][0]["callers"].as_array())
+        .expect("callers")
+        .iter()
+        .map(|c| c["symbol"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        callers,
+        ["m.C10.size", "m.use", "m.C11.size"],
+        "{:#}",
+        r["impacts"][0]
+    );
+}

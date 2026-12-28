@@ -284,8 +284,14 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 let Some([k, v]) = pair.as_array().map(Vec::as_slice).and_then(|p| <&[_; 2]>::try_from(p).ok()) else {
                     return Err(InputError(format!("{what}: \"dict\" must be a list of [key, value] pairs")).into());
                 };
-                let flow = dict_set(cell, json_value(k, what)?, json_value(v, what)?);
-                if !matches!(flow, Flow::Value(_)) {
+                let (key, value) = (json_value(k, what)?, json_value(v, what)?);
+                let flow = dict_set(cell, key.clone(), value.clone());
+                // Keys written one after another are different ones, also
+                // when no one can tell (objects of a class from outside).
+                let room = cell.borrow().len() < MAX_ITEMS;
+                if matches!(flow, Flow::Unknown(_)) && room {
+                    cell.borrow_mut().push((key, value));
+                } else if !matches!(flow, Flow::Value(_)) {
                     return Err(InputError(format!("{what}: invalid dict key {k}")).into());
                 }
             }

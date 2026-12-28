@@ -87,6 +87,7 @@ A code keeps its meaning. A diagnostic of severity `warning` may make the analys
 | Code | Severity | Meaning |
 |---|---|---|
 | RD001 | warning | A file was left out when the commit was read (too large, a link, not readable) |
+| RD002 | info | A directory of installed packages in the repository (`site-packages`, `node_modules`, a virtual environment) is not analyzed |
 | RD101 | warning | A Python file is not valid UTF-8 and was skipped |
 | RD102 | warning | A Python file has a syntax error and was skipped |
 | RD103 | warning | A Python file is nested deeper than 200 levels and was skipped |

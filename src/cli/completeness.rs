@@ -859,6 +859,20 @@ impl Coverage {
                 "{unrelated} unchanged Python file(s) could not be analyzed; none of them uses the name of a changed function or of its callers"
             ));
         }
+        let sides = [&before.1.stats.installed, &after.1.stats.installed];
+        let dirs: BTreeSet<String> = sides.iter().flat_map(|s| s.keys().cloned()).collect();
+        if !dirs.is_empty() {
+            match git::installed::changed(sides[0], sides[1]) {
+                0 => notes.push(format!(
+                    "installed packages in the repository are not analyzed: {}",
+                    listed(&dirs)
+                )),
+                n => reasons.push(format!(
+                    "{n} Python file(s) of installed packages in the repository changed ({}): what is installed is not analyzed",
+                    listed(&dirs)
+                )),
+            }
+        }
         // Imports written from above the source root resolve to nothing:
         // callers through them are missing (see diagnostic RD105).
         if let Some(d) = diagnostics

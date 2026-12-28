@@ -1,0 +1,42 @@
+A module that cannot be imported gives none of the names of its `try:`.
+=== base m.py
+try:
+    import pycuda.driver as cuda
+    from det import Detector
+except ImportError:
+    pass
+
+
+def gpus():
+    n = 0
+    try:
+        cuda.init()
+        n = cuda.Device.count()
+    except (RuntimeError, NameError):
+        pass
+    if n == 0:
+        return
+    for i in range(n):
+        yield i, Detector
+=== base det.py
+import pycuda.driver as cuda
+
+
+class Detector:
+    pass
+=== head m.py
+def gpus():
+    n = 0
+    try:
+        import pycuda.driver as cuda
+        from det import Detector
+        cuda.init()
+        n = cuda.Device.count()
+    except (RuntimeError, ImportError):
+        pass
+    if n == 0:
+        return
+    for i in range(n):
+        yield i, Detector
+=== expect
+m.gpus: same branch_changed

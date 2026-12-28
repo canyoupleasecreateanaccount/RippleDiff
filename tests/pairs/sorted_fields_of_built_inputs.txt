@@ -1,0 +1,75 @@
+Inputs whose `__post_init__` sorts their lists.
+=== base models.py
+from dataclasses import dataclass, field
+
+
+@dataclass(eq=True)
+class Word:
+    text: str
+    start: float
+    end: float
+
+
+@dataclass(eq=True)
+class Segment:
+    words: list[Word] = field(default_factory=list)
+    start: float = field(init=False, default=0.0)
+    end: float = field(init=False, default=0.0)
+
+    def __post_init__(self) -> None:
+        self.refresh()
+
+    def refresh(self) -> None:
+        self.words.sort(key=lambda w: w.start)
+        if self.words:
+            self.start = self.words[0].start
+            self.end = self.words[-1].end
+        else:
+            self.start = self.end = 0
+
+    def __str__(self) -> str:
+        return " ".join(word.text for word in self.words)
+
+
+@dataclass
+class Subs:
+    segments: list[Segment] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        self.segments.sort(key=lambda s: s.start)
+
+    def __str__(self) -> str:
+        return "\n".join(str(s) for s in self.segments)
+=== base gen.py
+from models import Subs
+
+
+def stamp(seconds: float) -> str:
+    return "%d" % seconds
+
+
+def srt(subs: Subs) -> str:
+    out = []
+    for i, segment in enumerate(subs.segments, 1):
+        start = stamp(segment.start)
+        out.append(f"{i} {start}\n{segment}\n")
+    return "\n".join(out)
+=== head gen.py
+from models import Subs
+
+
+
+def stamp(seconds: float) -> str:
+    assert seconds >= 0
+    return "%d" % seconds
+
+
+def srt(subs: Subs) -> str:
+    out = []
+    for i, segment in enumerate(subs.segments, 1):
+        start = stamp(segment.start)
+        out.append(f"{i} {start}\n{segment}\n")
+    return "\n".join(out)
+=== expect
+gen.srt: same
+gen.stamp: same branch_changed error_changed

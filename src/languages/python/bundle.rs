@@ -48,6 +48,9 @@ pub struct BundleData {
     pub modules: Vec<BundleModule>,
     pub scopes: Vec<BundleScope>,
     pub call_targets: BTreeMap<String, Vec<String>>,
+    /// See `SimEnv::uneven_call`.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub uneven_calls: BTreeSet<String>,
     pub methods: Vec<String>,
     pub flow: FlowGraph,
     /// Enum classes and the import names that refer to them.
@@ -278,6 +281,13 @@ impl PythonSnapshot {
             prefix: self.prefix.into(),
             modules,
             scopes,
+            uneven_calls: (self.uneven_calls.iter())
+                .filter(|id| {
+                    let of = id.split_once(":call:").and_then(|(_, t)| t.split_once('@'));
+                    of.is_some_and(|(function, _)| closure.contains(function))
+                })
+                .cloned()
+                .collect(),
             call_targets,
             methods: methods.into_iter().collect(),
             flow,
@@ -534,6 +544,7 @@ pub struct SimBundle {
     scopes: Vec<Scope>,
     scope_index: HashMap<String, usize>,
     call_targets: HashMap<String, Vec<String>>,
+    uneven_calls: BTreeSet<String>,
     methods: BTreeSet<String>,
     flow: FlowGraph,
     enums: EnumIndex,
@@ -596,6 +607,7 @@ impl SimBundle {
             scope_index: super::index_scopes(&scopes),
             scopes,
             call_targets: data.call_targets.into_iter().collect(),
+            uneven_calls: data.uneven_calls,
             methods: data.methods.into_iter().collect(),
             flow: data.flow,
             enums: data.enums,
@@ -627,6 +639,10 @@ impl SimEnv for SimBundle {
 
     fn call_targets(&self, callsite: &str) -> Option<&Vec<String>> {
         self.call_targets.get(callsite)
+    }
+
+    fn uneven_call(&self, callsite: &str) -> bool {
+        self.uneven_calls.contains(callsite)
     }
 
     fn flow(&self) -> &FlowGraph {

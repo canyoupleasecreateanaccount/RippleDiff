@@ -1,0 +1,55 @@
+Pydantic models built from outside values.
+=== base m.py
+from pydantic import BaseModel
+
+from db import find
+
+
+class Settings(BaseModel):
+    guild: int
+    prefix: str = ""
+
+
+def prefix(i: int):
+    row = find(i)
+    if row is None:
+        raise ValueError("none")
+    return Settings(**row).prefix
+
+
+def named(i: int):
+    row = {"guild": i, "prefix": "a"}
+    return Settings(**row).prefix
+
+
+def old(i: int):
+    return Settings.parse_obj(find(i)).prefix
+=== head m.py
+from pydantic import BaseModel
+
+from db import find
+
+
+class Settings(BaseModel):
+    guild: int
+    prefix: str = ""
+
+
+def prefix(i: int):
+    row = find(i)
+    if row is None:
+        raise ValueError("none")
+    return Settings.model_validate(row).prefix
+
+
+def named(i: int):
+    row = {"guild": i, "prefix": "a"}
+    return Settings.model_validate(row).prefix
+
+
+def old(i: int):
+    return Settings.model_validate(find(i)).prefix
+=== expect
+m.named: same
+m.old: same
+m.prefix: same same_error

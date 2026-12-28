@@ -1,0 +1,21 @@
+`.get` with keywords is not that of a dict.
+=== base m.py
+def user_class(store, name: str):
+    user = store.user.get(name, as_obj=False)
+    return user["score"]
+
+
+def plain(store, name: str):
+    return store.get(name, as_obj=False)
+=== head m.py
+def user_class(store, name: str):
+    user = store.user.get(name, as_obj=False)
+    other = store.alert.get(name, as_obj=False)
+    return user["score"], other
+
+
+def plain(store, name: str):
+    return store.get(name, as_obj=False), 1
+=== expect
+m.plain: output_changed
+m.user_class: output_changed

@@ -1,0 +1,43 @@
+A call of outside code that depends on its arguments alone, made once or twice.
+=== base m.py
+import ast
+
+
+def names(tree: ast.Module):
+    a = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+    b = [n.arg for n in ast.walk(tree) if isinstance(n, ast.keyword)]
+    return a, b
+
+
+def cleared(tree: ast.Module):
+    a = list(ast.walk(tree))
+    tree.body.clear()
+    b = list(ast.walk(tree))
+    return a, b
+
+
+def other(tree: ast.Module, more: ast.Module):
+    return list(ast.walk(tree)), list(ast.walk(tree))
+=== head m.py
+import ast
+
+
+def names(tree: ast.Module):
+    nodes = list(ast.walk(tree))
+    a = {n.id for n in nodes if isinstance(n, ast.Name)}
+    b = [n.arg for n in nodes if isinstance(n, ast.keyword)]
+    return a, b
+
+
+def cleared(tree: ast.Module):
+    a = list(ast.walk(tree))
+    tree.body.clear()
+    return a, a
+
+
+def other(tree: ast.Module, more: ast.Module):
+    return list(ast.walk(tree)), list(ast.walk(more))
+=== expect
+m.cleared: outside_changed output_changed
+m.names: same
+m.other: outside_changed

@@ -45,6 +45,7 @@ pub mod paths;
 pub mod readers;
 pub mod rebinding;
 pub mod regex;
+mod shared_targets;
 pub mod sharing;
 pub mod stdlib_classes;
 pub mod stdlib_exceptions;
@@ -52,6 +53,8 @@ pub mod stdlib_names;
 pub mod unicode;
 pub mod value;
 pub mod watch;
+
+pub use shared_targets::share_call_targets;
 
 use crate::fast::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
@@ -150,6 +153,8 @@ pub struct PythonSnapshot {
     /// changed function or of one of its callers, by callsite id: whether
     /// the analyzed code gives them something to call (see `find_callers`).
     pub(crate) traced_calls: HashMap<String, bool>,
+    /// See `eval::SimEnv::uneven_call`.
+    pub(crate) uneven_calls: crate::fast::HashSet<String>,
 }
 
 /// Explore threads share the two snapshots (`cli::explore_entries`).
@@ -3101,6 +3106,7 @@ impl Staged {
             lookups: Default::default(),
             changed_code: Default::default(),
             traced_calls: HashMap::default(),
+            uneven_calls: Default::default(),
         }
         .with_followed_metaclasses()
     }
@@ -3228,6 +3234,9 @@ impl eval::SimEnv for PythonSnapshot {
     }
     fn call_targets(&self, callsite: &str) -> Option<&Vec<String>> {
         self.call_targets.get(callsite)
+    }
+    fn uneven_call(&self, callsite: &str) -> bool {
+        self.uneven_calls.contains(callsite)
     }
     fn flow(&self) -> &FlowGraph {
         &self.flow

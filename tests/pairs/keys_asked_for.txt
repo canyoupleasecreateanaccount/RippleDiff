@@ -1,0 +1,98 @@
+A key asked for with `in`, and one read in a `try:`.
+=== base m.py
+def playlist(data):
+    if "playlist" in data:
+        return data["playlist"]
+    return ""
+
+
+def album(data):
+    if "a" in data and data["a"]:
+        return data["a"]
+    return None
+
+
+def both(data: dict):
+    if "a" not in data:
+        return "none"
+    return str(data["a"])
+
+
+def anything(data):
+    size = data.size
+    if "k" in data:
+        return data["k"], size
+    return None, size
+
+
+def default(data):
+    size = data.size
+    if "k" in data:
+        return data["k"], size
+    return 0, size
+
+
+def filled(data, make):
+    if "k" not in data:
+        make(data)
+    return data["k"], data.size
+
+
+def written(data):
+    if "k" not in data:
+        data["k"] = data.size
+    return data["k"]
+=== head m.py
+def playlist(data):
+    try:
+        return data["playlist"]
+    except KeyError:
+        return ""
+
+
+def album(data):
+    try:
+        return data["a"] or None
+    except KeyError:
+        return None
+
+
+def both(data: dict):
+    try:
+        return str(data["a"])
+    except KeyError:
+        return "none"
+
+
+def anything(data):
+    size = data.size
+    try:
+        return data["k"], size
+    except KeyError:
+        return None, size
+
+
+def default(data):
+    size = data.size
+    return data.get("k", 0), size
+
+
+def filled(data, make):
+    if "k" not in data:
+        make(data)
+    return data["k"], data.size + 0
+
+
+def written(data):
+    if "k" not in data:
+        data["k"] = data.size
+    found = data["k"]
+    return found
+=== expect
+m.album: same branch_changed
+m.anything: same branch_changed
+m.both: same branch_changed
+m.default: same outside_changed
+m.filled: same
+m.playlist: same branch_changed
+m.written: same

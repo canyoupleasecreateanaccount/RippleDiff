@@ -4,7 +4,7 @@
 use super::*;
 
 /// Whether `v` describes an object to build, itself or inside.
-pub(super) fn holds_new(v: &Value, depth: usize) -> bool {
+pub(crate) fn holds_new(v: &Value, depth: usize) -> bool {
     let inside = |x: &Value| holds_new(x, depth + 1);
     depth < 8
         && match v {
@@ -17,7 +17,19 @@ pub(super) fn holds_new(v: &Value, depth: usize) -> bool {
         }
 }
 
+/// Most nested items of one module-level value copied as the entry starts.
+const STATE_ITEMS: usize = 1_000;
+
 impl Interp<'_> {
+    /// A copy of the module-level names and class attributes the run read or
+    /// set so far.
+    pub(super) fn state_now(&self) -> Vec<(String, Option<Value>)> {
+        let copy = |v: &Val| v.as_ref().and_then(|v| v.snapshot(STATE_ITEMS));
+        (self.module_state.iter())
+            .map(|(n, v)| (n.clone(), copy(v)))
+            .collect()
+    }
+
     /// An input just built, with the fields its dataclass leaves to code
     /// that runs later (`tick: int = field(init=False)`, set by a method
     /// that is called first): each is a value from outside.

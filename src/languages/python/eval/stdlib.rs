@@ -345,8 +345,10 @@ impl Interp<'_> {
                 let question = format!("{name}({})", value::question_label(o));
                 return Ok(self.decide(&about, &question).map(Value::Bool));
             }
-            let plain_func =
-                |f: &value::FuncVal| !f.symbol.starts_with("<builtin>.") && !f.is_partial();
+            let plain_func = |f: &value::FuncVal| {
+                (f.symbol == value::MANAGED || !f.symbol.starts_with("<builtin>."))
+                    && !f.is_partial()
+            };
             // What kind of def a function value runs (`async def`, with
             // `yield`); `None` when it is not a def of the snapshot.
             let def_kind = |f: &value::FuncVal| -> Option<(bool, bool)> {
@@ -358,6 +360,9 @@ impl Interp<'_> {
             };
             let code_flag = |want: (bool, bool)| -> Option<bool> {
                 match v {
+                    Value::Func(f) if f.symbol == value::MANAGED => {
+                        Some(want == (true, false) && self.managed_is_async(f))
+                    }
                     Value::Func(f) if f.symbol.starts_with("<builtin>.") => Some(false),
                     Value::Func(f) if f.is_partial() => None,
                     Value::Func(f) => def_kind(f).map(|k| k == want),

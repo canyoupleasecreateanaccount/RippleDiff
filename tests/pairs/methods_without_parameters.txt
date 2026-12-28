@@ -1,0 +1,57 @@
+A method that takes no `self` fails when it is called on an object.
+=== base m.py
+class A:
+    def __init__():
+        return
+
+
+class B:
+    def go():
+        return 1
+
+
+def make():
+    try:
+        A()
+    except TypeError as e:
+        return str(e)
+    return "made"
+
+
+def go():
+    try:
+        return B().go()
+    except TypeError as e:
+        return str(e)
+=== head m.py
+class A:
+    def __init__():
+        print(region)
+        return
+
+
+class B:
+    def go():
+        return 2
+
+
+def make():
+    try:
+        A()
+    except TypeError as e:
+        return str(e)
+    except NameError as e:
+        return "name"
+    return "made"
+
+
+def go():
+    try:
+        return B().go()
+    except TypeError as e:
+        return str(e)
+=== expect
+m.A.__init__: same_error
+m.B.go: output_changed
+m.go: same
+m.make: same

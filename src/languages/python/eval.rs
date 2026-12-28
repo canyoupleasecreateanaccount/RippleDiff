@@ -39,11 +39,14 @@ mod dynamic;
 mod func_attrs;
 mod global_names;
 mod held;
-mod inputs;
+pub(crate) mod inputs;
 mod iobuf;
+mod keys;
+mod managed;
 mod matching;
 mod members;
 mod messages;
+mod models;
 mod names;
 mod numbers;
 mod object_dicts;
@@ -53,6 +56,8 @@ mod places;
 pub mod raising;
 mod re_calls;
 mod rebinding;
+mod refused;
+mod repeats;
 mod shell;
 mod signature;
 mod stdlib;
@@ -81,6 +86,12 @@ pub trait SimEnv {
     ) -> Option<(&ast::StmtFunctionDef, AnyNodeRef<'_>, &ParsedModule)>;
     fn is_method(&self, symbol: &str) -> bool;
     fn call_targets(&self, callsite: &str) -> Option<&Vec<String>>;
+    /// Whether the function of the call is the same in both versions while
+    /// the call graph has other targets for the call in each of them: which
+    /// one a value from outside has is not to be told by them.
+    fn uneven_call(&self, _callsite: &str) -> bool {
+        false
+    }
     fn flow(&self) -> &FlowGraph;
     fn enums(&self) -> &EnumIndex;
     /// Module that defines a function symbol.
@@ -634,6 +645,10 @@ pub struct RunResult {
     /// then): what the entry leaves in them (`self` after a method) is
     /// compared too.
     pub built: Vec<(String, Value, Option<Value>)>,
+    /// A copy of the module-level names and class attributes building those
+    /// objects read or set, as the entry started (`None`: not known or too
+    /// large to copy). Empty when no input was built.
+    pub state_built: Vec<(String, Option<Value>)>,
     /// The module-level names and class attributes the run read or set, by
     /// full symbol, with their values as it left them.
     pub module_state: Vec<(String, Val)>,
@@ -795,15 +810,53 @@ impl ItemSource {
     }
 }
 
+impl<'s> Frame<'s> {
+    /// The frame of `symbol` with nothing bound yet.
+    fn blank(
+        symbol: String,
+        root: AnyNodeRef<'s>,
+        module: &'s ParsedModule,
+        module_name: String,
+    ) -> Self {
+        Frame {
+            symbol,
+            root,
+            module,
+            module_name,
+            locals: Default::default(),
+            imports: HashMap::default(),
+            handling: None,
+            supers: Default::default(),
+            env: HashMap::default(),
+            blocked: None,
+            current_stmt: None,
+            globals: Default::default(),
+            cells: HashMap::default(),
+            yields: None,
+            watch: None,
+            cm: None,
+            class_body: None,
+        }
+    }
+}
+
+/// What runs in the `with` of a `@contextmanager` generator: the items
+/// after its own, then the body, or a call instead of both (a function the
+/// manager decorates).
+type CmBody<'s> = (
+    &'s [ast::WithItem],
+    &'s [Stmt],
+    Option<(Value, Vec<Val>, Vec<(String, Val)>)>,
+);
+
 /// The `with` statement of a `@contextmanager` generator being run: its
 /// body runs where the generator yields.
 struct CmHook<'s> {
     /// The frame of the code with the `with` statement, moved here while
     /// the generator runs.
     frame: Frame<'s>,
-    /// The items of the `with` statement after this one, then its body.
-    rest: &'s [ast::WithItem],
-    body: &'s [Stmt],
+    /// See [`CmBody`].
+    body: CmBody<'s>,
     target: Option<&'s Expr>,
     depth: usize,
     /// An `async with`.
@@ -919,6 +972,13 @@ pub struct Interp<'s> {
     unknown_calls: Vec<String>,
     /// How often each origin outside the analyzed code was called.
     external_calls: HashMap<String, u32>,
+    /// See [`Interp::repeatable`].
+    repeated: Vec<repeats::Repeated>,
+    /// The modules this run was told it cannot import.
+    missing_modules: Vec<String>,
+    /// The names of the values from outside that code outside the analyzed
+    /// one may have put items into.
+    filled: HashSet<String>,
     /// Values from outside the analyzed code that are `pathlib` paths, by
     /// their class: see [`PathInfo`].
     paths: HashMap<String, PathInfo>,
@@ -1643,6 +1703,9 @@ impl<'s> Interp<'s> {
             && let Some(class) = self.declared_class(value::placeholder_label(&o.class))
         {
             return index.find_method(&class, name).map(owned);
+        }
+        if self.snap.uneven_call(id) {
+            return None;
         }
         let [target] = self.snap.call_targets(id)?.as_slice() else {
             return None;
@@ -3973,6 +4036,9 @@ impl<'s> Interp<'s> {
             depth_now: 0,
             unknown_calls: Vec::new(),
             external_calls: HashMap::default(),
+            repeated: Vec::new(),
+            missing_modules: refused::refused_by(stubs),
+            filled: HashSet::default(),
             paths: HashMap::default(),
             external_origins: Vec::new(),
             external_names: HashMap::default(),
@@ -4123,7 +4189,13 @@ impl<'s> Interp<'s> {
                 };
                 match made {
                     Ok(obj) => {
-                        if let Some(o @ Value::Object(_)) = &obj {
+                        if let Some(
+                            o @ (Value::Object(_)
+                            | Value::Dict(_)
+                            | Value::List(_)
+                            | Value::Set(..)),
+                        ) = &obj
+                        {
                             let start = o.snapshot(TRACE_VALUE_ITEMS);
                             built.push((name.clone(), o.clone(), start));
                         }
@@ -4156,6 +4228,10 @@ impl<'s> Interp<'s> {
             }
         }
         self.none_read = None;
+        let state_built = match built.is_empty() || failed.is_some() {
+            true => Vec::new(),
+            false => self.state_now(),
+        };
         let built_cells = self.cells.len();
         // What building the inputs set is no doing of the entry.
         self.outside_sets.clear();
@@ -4184,6 +4260,10 @@ impl<'s> Interp<'s> {
         // An `async def` entry's result is what awaiting it gives.
         let mut result = match result {
             Ok(Some(Value::Coro(c))) => self.await_coroutine(&c, 0),
+            // One a manager decorates.
+            Ok(Some(v @ Value::Object(_))) if asyncprim::calls_managed(&v) => {
+                self.await_value(&v, 0)
+            }
             other => other,
         };
         for inputs in std::mem::take(&mut self.then_calls) {
@@ -4323,6 +4403,7 @@ impl<'s> Interp<'s> {
             stub_calls: self.stub_calls,
             assumed_at: self.assumed_at,
             entered: self.entered,
+            state_built,
             built_entered,
             built_cells,
             notes: self.notes,
@@ -4611,6 +4692,12 @@ impl<'s> Interp<'s> {
         kwargs: &[(String, Val)],
     ) -> Val {
         let shown = format!("{}{suffix}", value::placeholder_label(&o.class));
+        if let (".get", [Some(key)] | [Some(key), _], []) = (suffix, args, kwargs)
+            && self.key_missing(o, key)
+        {
+            return args.get(1).cloned().unwrap_or(Some(Value::None));
+        }
+        self.method_may_fill(o, suffix);
         // `anyio.to_thread.run_sync(func, *args)` through the module.
         if let Some(r) =
             thread_call(&shown, args, kwargs).or_else(|| cached_function(&shown, args, kwargs))
@@ -4700,6 +4787,21 @@ impl<'s> Interp<'s> {
         args: &[Val],
         kwargs: &[(String, Val)],
     ) -> Val {
+        let again = match inherited {
+            None => self.repeatable(shown, args, kwargs),
+            Some(_) => None,
+        };
+        match &again {
+            Some(call) => {
+                if let Some(v) = self.given_before(call, args, kwargs) {
+                    return Some(v);
+                }
+            }
+            None => {
+                self.forget_repeated(shown, args, kwargs);
+                self.may_fill(args, kwargs);
+            }
+        }
         let n = self.external_calls.entry(name.to_owned()).or_insert(0);
         *n += 1;
         let n = *n;
@@ -4750,10 +4852,15 @@ impl<'s> Interp<'s> {
         // not say what it does: such arguments are kept, and two versions'
         // results are the same only when the arguments behave the same.
         let known = || args.iter().chain(kwargs.iter().map(|(_, v)| v)).flatten();
+        let mut opaque = None;
         if inherited.is_some() || known().any(|v| !value::described_by_text(v)) {
             let mut kept: Vec<Value> = inherited.into_iter().collect();
             kept.extend(value::as_given(known().cloned().collect()));
+            opaque = Some(kept.clone());
             value::set_opaque_args(&result, kept);
+        }
+        if let Some(call) = again {
+            self.keep_repeated(call, (&origin, &asked), args, kwargs, opaque);
         }
         self.external_seen(&result);
         let result = Some(result);
@@ -6121,13 +6228,16 @@ impl<'s> Interp<'s> {
         class: &str,
         kwargs: &[(String, Val)],
     ) -> Option<Vec<String>> {
-        const BASES: &[&str] = &["pydantic.BaseModel", "pydantic.main.BaseModel"];
         if kwargs.iter().any(|(k, _)| k == SPREAD) {
             return None;
         }
         let enums = self.snap.enums();
         let outside = self.outside_bases(class);
-        if outside.is_empty() || !outside.iter().all(|b| BASES.contains(&b.as_str())) {
+        if outside.is_empty()
+            || !outside
+                .iter()
+                .all(|b| models::PYDANTIC.contains(&b.as_str()))
+        {
             return None;
         }
         // Methods decorated `@model_validator(mode="after")`, base first,
@@ -7307,6 +7417,12 @@ impl<'s> Interp<'s> {
         if let Value::Object(o) = &obj
             && self.outside_items(o, "__getitem__")
         {
+            if self.key_missing(o, &key) {
+                return Err(Abort::Raise {
+                    exc: "KeyError".into(),
+                    msg: key.to_string(),
+                });
+            }
             return Ok(self.external_subscript(o, &key));
         }
         if self.has_method(&obj, "__getitem__") {
@@ -7875,6 +7991,13 @@ impl<'s> Interp<'s> {
             ("==", None, Some(_)) if plain.is_some() => Some(format!("{b} == *")),
             _ => None,
         };
+        if word == "in"
+            && let (Value::Str(k), Value::Object(o)) = (l, r)
+            && let Some(q) = self.raising.key_error(&value::question_label(o), k)
+        {
+            self.answered_about(&about, q);
+            return Flow::Value(Value::Bool(negate));
+        }
         let plain_value = plain.as_ref().map(|(_, v)| v.clone());
         match self.decide_in(&about, &question, family.as_deref(), plain_value.as_ref()) {
             Some(answer) => {
@@ -10437,6 +10560,18 @@ impl<'s> Interp<'s> {
         match binding {
             Binding::Named(values) => {
                 bound = values;
+                // `def __init__():`: Python calls it with the object, which
+                // it does not take. (`C.go()` of a plain `def go():` works.)
+                if let Some((owner, name)) = symbol.rsplit_once('.')
+                    && positional.is_empty()
+                    && vararg.is_none()
+                    && is_dunder(name)
+                    && def.decorator_list.is_empty()
+                    && self.snap.enums().body_of(owner).is_some()
+                {
+                    let called = self.called_name(symbol);
+                    return Err(messages::too_many(&called, 0, 0, 1, 0));
+                }
                 // A default the scenario did not know: as in any call.
                 for b in bound.iter_mut() {
                     let left_out = b.1.is_none() && b.2 == Provenance::Default;
@@ -11079,7 +11214,14 @@ impl<'s> Interp<'s> {
                 let (symbol, args, kwargs) = (held.symbol, held.args, held.kwargs);
                 self.pending_capture = held.captured;
                 return self.run_contextmanager(
-                    f, target, &symbol, args, kwargs, rest, body, depth, is_async,
+                    f,
+                    target,
+                    &symbol,
+                    args,
+                    kwargs,
+                    (rest, body, None),
+                    depth,
+                    is_async,
                 );
             }
             // A manager from outside the analyzed code: what
@@ -11375,30 +11517,12 @@ impl<'s> Interp<'s> {
         root: AnyNodeRef<'s>,
         module: &'s ParsedModule,
     ) -> R<Val> {
-        let frame = Frame {
-            symbol: format!("{symbol}.<with>"),
-            root,
-            module,
-            module_name: self.snap.module_of(symbol).unwrap_or_default().to_owned(),
-            locals: Default::default(),
-            imports: HashMap::default(),
-            handling: None,
-            supers: Default::default(),
-            env: HashMap::default(),
-            blocked: None,
-            current_stmt: None,
-            globals: Default::default(),
-            cells: HashMap::default(),
-            yields: None,
-            watch: None,
-            cm: None,
-            class_body: None,
-        };
+        let name = self.snap.module_of(symbol).unwrap_or_default().to_owned();
+        let frame = Frame::blank(format!("{symbol}.<with>"), root, module, name);
         let index = self.cm_hooks.len();
         self.cm_hooks.push(Some(CmHook {
             frame,
-            rest: &[],
-            body: &[],
+            body: (&[], &[], None),
             target: None,
             depth: 0,
             is_async: false,
@@ -11540,7 +11664,14 @@ impl<'s> Interp<'s> {
         }
         let target = item.optional_vars.as_deref();
         self.run_contextmanager(
-            f, target, &symbol, args, kwargs, rest, body, depth, is_async,
+            f,
+            target,
+            &symbol,
+            args,
+            kwargs,
+            (rest, body, None),
+            depth,
+            is_async,
         )
         .map(Some)
     }
@@ -11556,36 +11687,16 @@ impl<'s> Interp<'s> {
         symbol: &str,
         args: Vec<Val>,
         kwargs: Vec<(String, Val)>,
-        rest: &'s [ast::WithItem],
-        body: &'s [Stmt],
+        body: CmBody<'s>,
         depth: usize,
         is_async: bool,
     ) -> R<Ctl> {
         // The caller's frame waits in the hook while the generator runs.
-        let placeholder = Frame {
-            symbol: f.symbol.clone(),
-            root: f.root,
-            module: f.module,
-            module_name: f.module_name.clone(),
-            locals: Default::default(),
-            imports: HashMap::default(),
-            handling: None,
-            supers: Default::default(),
-            env: HashMap::default(),
-            blocked: None,
-            current_stmt: None,
-            globals: Default::default(),
-            cells: HashMap::default(),
-            yields: None,
-            watch: None,
-            cm: None,
-            class_body: None,
-        };
+        let placeholder = Frame::blank(f.symbol.clone(), f.root, f.module, f.module_name.clone());
         let caller = std::mem::replace(f, placeholder);
         let index = self.cm_hooks.len();
         self.cm_hooks.push(Some(CmHook {
             frame: caller,
-            rest,
             body,
             target,
             depth,
@@ -12391,6 +12502,12 @@ impl<'s> Interp<'s> {
                     }
                 }
                 Stmt::Import(_) | Stmt::ImportFrom(_) => {
+                    if let Some(missing) = self.import_missing(stmt) {
+                        return Err(Abort::Raise {
+                            exc: "ModuleNotFoundError".into(),
+                            msg: format!("No module named '{missing}'"),
+                        });
+                    }
                     let package = f.module.path.ends_with("__init__.py");
                     for (local, target) in
                         super::enums::import_aliases(&f.module_name, package, stmt)
@@ -13332,7 +13449,8 @@ impl<'s> Interp<'s> {
                     // version check there (`if sys.version_info >= (3, 11):
                     // import tomllib`).
                     None if let Some(full) = imported_in_try(&f.module.ast.body, n.id.as_str())
-                        && (self.outside_code(&full) || is_stdlib_module(&full)) =>
+                        && (self.outside_code(&full) || is_stdlib_module(&full))
+                        && !self.import_refused(f, n.id.as_str()) =>
                     {
                         Ok(self.external_name(&full))
                     }
@@ -14720,16 +14838,20 @@ impl<'s> Interp<'s> {
                     None => Ok(Ctl::Normal),
                 };
                 if matches!(out, Ok(Ctl::Normal)) {
-                    out = if hook.rest.is_empty() {
-                        self.block(&mut hook.frame, hook.body, hook.depth)
-                    } else {
-                        self.with_items(
-                            &mut hook.frame,
-                            hook.rest,
-                            hook.body,
-                            hook.depth,
-                            hook.is_async,
-                        )
+                    let at = hook.depth;
+                    out = match std::mem::take(&mut hook.body) {
+                        (_, _, Some((func, args, kwargs))) => {
+                            let ran = self.call_value(&func, args, kwargs, at + 1);
+                            match ran {
+                                Ok(Some(v)) if hook.is_async => self.await_value(&v, at + 1),
+                                ran => ran,
+                            }
+                            .map(Ctl::Return)
+                        }
+                        ([], body, None) => self.block(&mut hook.frame, body, at),
+                        (rest, body, None) => {
+                            self.with_items(&mut hook.frame, rest, body, at, hook.is_async)
+                        }
                     };
                 }
                 // What the generator sees at its `yield`.
@@ -15420,7 +15542,9 @@ impl<'s> Interp<'s> {
     /// constructor stored hides it, and is not known. Other names read as
     /// attributes the base gives.
     fn outside_init_shadows(&self, o: &value::Object, name: &str) -> Option<String> {
-        let base = value::outside_init_keyword(o, name)?;
+        let Some(base) = value::outside_init_keyword(o, name) else {
+            return self.spread_field(o, name);
+        };
         let enums = self.snap.enums();
         let bases = enums
             .record_def(&o.class)
@@ -17846,6 +17970,12 @@ impl<'s> Interp<'s> {
             {
                 self.call_value(&f.clone(), args, kwargs, depth)
             }
+            Value::Func(func) if func.symbol == value::MANAGED => {
+                self.call_managed(func, args, kwargs, depth)
+            }
+            Value::Object(o) if let Some(made) = self.decorate_with_manager(o, &args, &kwargs) => {
+                made
+            }
             Value::Func(func) if func.symbol.starts_with("<builtin>.logging.Logger.") => {
                 Ok(Some(Value::None))
             }
@@ -19157,6 +19287,9 @@ impl<'s> Interp<'s> {
             return Some(self.resolve_dotted(full));
         }
         let base = self.snap.enums().alias(&f.module_name, parts[0])?;
+        if self.import_refused(f, parts[0]) {
+            return None;
+        }
         let full = std::iter::once(base)
             .chain(parts[1..].iter().copied())
             .collect::<Vec<_>>()
@@ -25485,6 +25618,24 @@ impl<'s> Interp<'s> {
         )
     }
 
+    /// The module an import statement inside a function asks for that this
+    /// run has not: importing it was answered not to work.
+    fn import_missing(&mut self, stmt: &Stmt) -> Option<String> {
+        let names: Vec<&str> = match stmt {
+            Stmt::Import(i) => i.names.iter().map(|a| a.name.id.as_str()).collect(),
+            Stmt::ImportFrom(i) if i.level == 0 => i.module.iter().map(|m| m.id.as_str()).collect(),
+            _ => return None,
+        };
+        let missing = names.into_iter().find(|name| {
+            let key = format!("?import {name} works");
+            let answer = (self.stubs.get(&key)).or_else(|| self.made_answers.get(&key));
+            answer.is_some_and(|a| !a.truthy())
+        })?;
+        let about = format!("import {missing}");
+        self.answered_about(&[about], format!("?import {missing} works"));
+        Some(missing.to_owned())
+    }
+
     /// What the statements of the body of a module-level `try:` import when
     /// they run: `outside` gets the first module from elsewhere.
     fn imports_run(
@@ -26856,6 +27007,9 @@ impl<'s> Interp<'s> {
             if let Value::Class(c) = cv
                 && let Some(base) = self.outside_base(c)
             {
+                if let Some(given) = self.validated_as(c, method, &args, &kwargs) {
+                    return self.construct(c, Vec::new(), given, depth);
+                }
                 self.notes.insert(format!(
                     "a class method inherited from {base}, a base class outside the analyzed code, was called"
                 ));

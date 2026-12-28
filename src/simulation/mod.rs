@@ -782,6 +782,8 @@ struct SideOutcome {
     /// in `args_after` whose state was known, as the run started (`None`:
     /// their state was not known then).
     built_before: Vec<(String, Option<Value>)>,
+    /// See [`eval::RunResult::state_built`].
+    state_built: funcs::State,
     /// See [`eval::RunResult::module_state`]; `None`: what is in one is not
     /// known.
     module_state: funcs::State,
@@ -915,6 +917,7 @@ impl SideOutcome {
             stubbed: Vec::new(),
             args_after: Vec::new(),
             built_before: Vec::new(),
+            state_built: Default::default(),
             module_state: Default::default(),
             module_unknown: BTreeMap::new(),
             changed_given: BTreeSet::new(),
@@ -1055,6 +1058,7 @@ fn run_side_unguarded(
             stubbed: Vec::new(),
             args_after: Vec::new(),
             built_before: Vec::new(),
+            state_built: Default::default(),
             module_state: Default::default(),
             module_unknown: BTreeMap::new(),
             changed_given: BTreeSet::new(),
@@ -1228,7 +1232,10 @@ fn run_side_unguarded(
         .collect();
     let given: Vec<(String, Value)> = params
         .iter()
-        .filter(|(n, ..)| !packed.contains(n))
+        // An object the run builds itself is there as it was built.
+        .filter(|(n, v, ..)| {
+            !packed.contains(n) && !v.as_ref().is_some_and(|v| eval::inputs::holds_new(v, 0))
+        })
         .filter_map(|(n, v, _, _)| match v {
             Some(v @ (Value::Dict(_) | Value::List(_) | Value::Set(..))) => {
                 Some((n.clone(), v.clone()))
@@ -1250,11 +1257,12 @@ fn run_side_unguarded(
     let mut out = interp.run(&spec.entry, params);
     crate::languages::python::value::begin_run();
     // The objects the run built for `{"new": ...}` inputs (`self`).
+    let state_built = std::mem::take(&mut out.state_built).into_iter().collect();
     let (built, mut built_before): (Vec<_>, Vec<_>) = std::mem::take(&mut out.built)
         .into_iter()
         .filter(|(n, v, _)| {
             !packed.contains(n)
-                && matches!(v, Value::Object(o) if !crate::languages::python::value::is_external(&o.class))
+                && !matches!(v, Value::Object(o) if crate::languages::python::value::is_external(&o.class))
         })
         .map(|(n, v, start)| ((n.clone(), v), (n, start)))
         .unzip();
@@ -1520,6 +1528,7 @@ fn run_side_unguarded(
             .collect(),
         args_after,
         built_before,
+        state_built,
         module_state,
         module_unknown,
     })
@@ -2196,6 +2205,7 @@ const IMPORT_LIMITS: eval::Limits = eval::Limits {
 /// different values, with those values.
 fn left_in_modules(
     states: (&funcs::State, &funcs::State),
+    built: (&funcs::State, &funcs::State),
     before: &dyn SimEnv,
     after: &dyn SimEnv,
     open: &mut Vec<(String, Value, Value)>,
@@ -2226,6 +2236,18 @@ fn left_in_modules(
                 (Some(b), Some(a)) => compare(known(&b), known(&a)).0 == Comparison3::Same,
                 _ => false,
             };
+            // Nor is what building the inputs left there differently: a
+            // class counter that the constructor of `self` moves twice.
+            let as_built = |of: &funcs::State, env| match of.get(name) {
+                Some(v) => v.clone(),
+                None => start(env).flatten(),
+            };
+            let given_alike = (built.0.is_empty() && built.1.is_empty())
+                || match (as_built(built.0, before), as_built(built.1, after)) {
+                    (Some(b), Some(a)) => compare(known(&b), known(&a)).0 != Comparison3::Different,
+                    _ => true,
+                };
+            let alike = alike && given_alike;
             if alike && !differs {
                 open.extend(open_parts(name, &vb, &va));
             }
@@ -2587,7 +2609,13 @@ fn paired(
         && !alone
         && matches!(b.result, Some(Ok(Some(_))))
         && matches!(a.result, Some(Ok(Some(_))))
-        && let Some((name, vb, va)) = left_in_modules(states, before, after, &mut left)
+        && let Some((name, vb, va)) = left_in_modules(
+            states,
+            (&b.state_built, &a.state_built),
+            before,
+            after,
+            &mut left,
+        )
     {
         rc = Comparison3::Different;
         let diffs = differing_attrs(&vb, &va);

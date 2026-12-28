@@ -104,6 +104,13 @@ impl<'s> Interp<'s> {
         v: Val,
         depth: usize,
     ) -> R<bool> {
+        if fv.symbol == value::MANAGED {
+            let Some(v) = v else {
+                return Ok(false);
+            };
+            fv.set_attr(name, v);
+            return Ok(true);
+        }
         if fv.bound.is_some() || fv.symbol.starts_with("<builtin>.") {
             return Err(Abort::Raise {
                 exc: "AttributeError".into(),

@@ -785,6 +785,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         || find_callers(&mut before, &of_before),
         || find_callers(&mut after, &of_after),
     )?;
+    // Both versions run a function that is the same alike.
+    python::share_call_targets(&mut before, &mut after);
     for (counts, snap) in [(&mut before_counts, &before), (&mut after_counts, &after)] {
         counts.call_edges = snap.counts.call_edges;
         counts.unresolved_calls = snap.counts.unresolved_calls;

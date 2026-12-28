@@ -969,6 +969,9 @@ fn address(v: &Value) -> Option<usize> {
 
 const MAX_DEPTH: usize = 200;
 
+/// How many items of two sets are compared each with each.
+const MAX_PAIRED: usize = 8;
+
 /// How much of a value's text a cause names.
 const MAX_NAMED: usize = 120;
 
@@ -1201,6 +1204,22 @@ impl Cx<'_> {
                 let lacks = |of: &[Value], v: &Value| !of.iter().any(|x| x.same(v));
                 let only: Vec<&Value> = s.iter().filter(|v| lacks(&t, v)).collect();
                 let added: Vec<&Value> = t.iter().filter(|v| lacks(&s, v)).collect();
+                // Values from outside made the same way.
+                if !only.is_empty()
+                    && only.len() == added.len()
+                    && only.len() <= MAX_PAIRED
+                    && only.iter().chain(&added).all(|v| from_outside(v))
+                {
+                    let mut left = added.clone();
+                    let paired = only.iter().all(|b| {
+                        let at =
+                            (left.iter()).position(|a| self.same(b, a, depth + 1) == Some(true));
+                        at.map(|i| left.swap_remove(i)).is_some()
+                    });
+                    if paired {
+                        return Some(true);
+                    }
+                }
                 if let ([b], [a]) = (only.as_slice(), added.as_slice())
                     && from_outside(b)
                     && from_outside(a)

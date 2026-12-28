@@ -60,6 +60,17 @@ impl Raising {
         }
     }
 
+    /// The stub that makes reading `name['key']` raise `KeyError`.
+    pub(super) fn key_error(&self, name: &str, key: &str) -> Option<String> {
+        if self.given.is_empty() {
+            return None;
+        }
+        let given = (self.given).get(&format!("{name}[{}]", Value::str(key)))?;
+        let missing = |class: &str| matches!(class, "KeyError" | "LookupError");
+        let found = given.iter().find(|(class, _)| missing(class));
+        found.map(|(_, stub)| stub.clone())
+    }
+
     pub(super) fn is_idle(&self) -> bool {
         self.catching.is_empty() && self.given.is_empty()
     }

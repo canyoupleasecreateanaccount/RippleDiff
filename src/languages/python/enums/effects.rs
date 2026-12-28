@@ -183,6 +183,15 @@ impl Code<'_> {
     }
 }
 
+/// Whether a call of the function gives a context manager made of its
+/// generator, and runs none of its body.
+fn makes_manager(def: &ast::StmtFunctionDef) -> bool {
+    def.decorator_list.iter().any(|d| {
+        dotted(&d.expression)
+            .is_some_and(|p| matches!(p.last(), Some(&("contextmanager" | "asynccontextmanager"))))
+    })
+}
+
 /// An object of the program by the path that names it.
 #[derive(Clone, PartialEq)]
 struct Source {
@@ -1826,6 +1835,11 @@ impl Runner<'_, '_> {
         };
         let mut start = |code: usize, on: Option<String>, instance: bool| {
             let target = &self.program.codes[code];
+            // `@timed("a")` of a `@contextmanager`: runs around the calls
+            // of the function, not at import.
+            if c.again && target.def.is_some_and(makes_manager) {
+                return;
+            }
             // `self` is not among the arguments of a method.
             let mut args = args.clone();
             if target.this.is_some() {

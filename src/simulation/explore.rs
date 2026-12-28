@@ -3520,6 +3520,9 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                             | "casefold" | "removeprefix" | "removesuffix" | "zfill" => {
                                 self.str_ += 2
                             }
+                            // `store.get(name, as_obj=False)`: no dict's.
+                            "get" | "items" | "keys" | "values" | "setdefault"
+                                if !c.arguments.keywords.is_empty() => {}
                             "get" | "items" | "keys" | "values" | "setdefault" | "update" => {
                                 self.dict += 2
                             }

@@ -608,7 +608,9 @@ plain assignments, is UNKNOWN.
 Where conditions at import decide what a name is (`try: from fast import
 mask` / `except ImportError: def mask(...)`, `if DEBUG: def log(...)`),
 the run follows the statements of the module as the import does and asks
-about the conditions it cannot compute (`?import fast works`). A name that
+about the conditions it cannot compute (`?import fast works`). Where the
+answer is no, none of the names of that `try:` is bound, and the same
+import inside a function raises `ModuleNotFoundError`. A name that
 only functions bind through `global` raises `NameError` until one of them
 runs.
 
@@ -869,7 +871,9 @@ that ends UNKNOWN on it is still a call Explore may stub in a later
 round. A method of the analyzed code that the call graph gives as the
 only target of a call on another value from outside (`cpu.mb.setitem(a,
 v)` with `cpu` an input without an annotation) runs on that value the
-same way, reading its attributes from outside.
+same way, reading its attributes from outside. In a function that is the
+same in both versions, a call the graph gives a target in one of them has
+it in both, and one with other targets in each is a call outside.
 A case left UNKNOWN although both runs ended (results not comparable, a
 replaced outside dependency, questions that do not fit together, a stub
 of the wrong kind) says which rule applied in `unknown_reason`. Two
@@ -1062,7 +1066,8 @@ each item's manager is entered in order and left in reverse. Calling such
 a function outside a `with` gives the manager (`placement = bind(...)`,
 or a helper that returns `locks.hold(key)`); a later `with` on it runs the
 generator then, and entering it a second time raises CPython's
-`AttributeError`.
+`AttributeError`. As a decorator (`@timed("load")`) it runs a new
+generator around every call of the function, `async def` ones too.
 
 Python compares functions by identity, so a result holding a function (a
 decorator's wrapper, a closure, a bound method, `functools.partial`) is
@@ -1164,8 +1169,10 @@ analyzed code (`str(task_id)` for `task_id: UUID`) is an outside text,
 and `datetime.fromisoformat()` of an outside text an outside value, as
 is `dt.astimezone()`, which depends on the machine's time zone. A class
 method that a class of the analyzed code inherits from a base outside it
-(`Out.model_validate(data)` of a pydantic model) is a call outside, named
-`Out.model_validate`. `Model(name=..., n=...)` of a pydantic `BaseModel`
+(`Out.model_dump_json(row)` of a pydantic model) is a call outside, named
+`Out.model_dump_json`. `Out.model_validate(d)` and `Out.parse_obj(d)` are
+`Out(**d)`, and the fields of a model made of a dict from outside are
+values from outside, not the defaults of the class. `Model(name=..., n=...)` of a pydantic `BaseModel`
 subclass of the analyzed code sets the fields it is given and the
 constant defaults of the others when pydantic would keep each value as
 it is and cannot fail: every given value has exactly its field's type
@@ -1387,6 +1394,9 @@ generated `==`, compared field by field. `min`, `max` and `sorted` with a
 key function that gives them ask about up to 8 items. An item of an
 external value under a key from outside (`data[name]`) is an external
 value named by the key, until the code writes an item into that value.
+Where `"k" in v` was answered no, `v["k"]` raises `KeyError` and
+`v.get("k", d)` gives `d`, unless the item was written or code from outside
+may have put it there since.
 `hasattr(v, "x")` asks `?hasattr(v, 'x')`; so does `hasattr()` of an
 object whose class has a base from outside, for a name the analyzed
 classes do not define; `issubclass()` with a class from outside, `callable(v)` and
@@ -1517,7 +1527,10 @@ What this assumes, and each run's diagnostics say so when it applies:
   standard-library call without a model that receives a list, dict, set
   or object stays UNKNOWN: such calls often do);
 - the same call with the same arguments, made the same number of times,
-  stands for the same value in both versions. A call with other arguments,
+  stands for the same value in both versions. A few functions that only
+  read what they are given (`ast.walk`, `json.loads`) give the same value
+  every time they are called with the same, as long as nothing else was
+  done with it. A call with other arguments,
   or with an argument the run does not know, is another value. An argument
   that is a function, a bound method or an object of the analyzed code
   (`pool.submit(job, n)`, `session.add(User(n))`) is the same only when

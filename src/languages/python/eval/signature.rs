@@ -387,6 +387,12 @@ impl Interp<'_> {
         let mut v = v.clone();
         for _ in 0..MOST_WRAPPED {
             let next = match &v {
+                Value::Func(f)
+                    if f.symbol == value::MANAGED
+                        && let Some(of) = f.attr("__wrapped__") =>
+                {
+                    of
+                }
                 Value::Func(f) if f.symbol.starts_with("<builtin>.") => break,
                 Value::Func(f) if f.bound.is_some() => {
                     let mut own = same_function(f);

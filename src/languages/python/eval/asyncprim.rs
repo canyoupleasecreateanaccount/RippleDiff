@@ -95,6 +95,13 @@ pub(super) fn deferred_call(func: Value, args: Vec<Value>, kwargs: Vec<(String, 
     obj
 }
 
+/// Whether awaiting `v` runs a function that a context manager decorates.
+pub(super) fn calls_managed(v: &Value) -> bool {
+    matches!(v, Value::Object(o)
+        if o.class == AWAITABLE
+            && matches!(o.get(TARGET), Some(Value::Func(f)) if f.symbol == value::MANAGED))
+}
+
 /// A function with its positional and keyword arguments.
 pub(super) type DeferredCall = (Value, Vec<Val>, Vec<(String, Val)>);
 

@@ -389,6 +389,7 @@ pub(super) mod tests {
             }],
             scopes: Vec::new(),
             call_targets: Default::default(),
+            uneven_calls: Default::default(),
             methods: Vec::new(),
             flow: Default::default(),
             enums: Default::default(),

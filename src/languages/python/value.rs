@@ -955,6 +955,10 @@ pub struct FuncVal {
     pub attrs: Tracked<Vec<(String, Value)>>,
 }
 
+/// The symbol of a function a context manager made by decorating another
+/// one (`@timed()`): what it holds is in its variables.
+pub const MANAGED: &str = "<builtin>.contextlib.ContextDecorator.(inner)";
+
 /// Hidden attribute of a function whose attributes are not known: a
 /// decorator that gives back the function it is given could not be
 /// followed, and it may have set any of them.
@@ -2164,6 +2168,7 @@ impl Value {
             Value::Class(_) => "type",
             Value::BigInt(_) => "int",
             Value::Func(f) if f.is_partial() => "functools.partial",
+            Value::Func(f) if f.symbol == MANAGED => "function",
             Value::Func(f) if f.symbol.starts_with("<builtin>.") => {
                 match f.symbol.strip_prefix("<builtin>.object.") {
                     Some(name) if f.bound.is_none() => slot_kind(name),
@@ -2846,6 +2851,13 @@ fn repr_at(v: &Value, depth: usize) -> String {
                 name.rsplit('.').next().unwrap_or(name),
                 obj.type_name()
             )
+        }
+        // It is shown as the function it was made of.
+        Value::Func(f)
+            if f.symbol == MANAGED
+                && let Some(of) = f.attr("__wrapped__") =>
+        {
+            repr_at(&of, depth + 1)
         }
         Value::Func(f) if let Some(name) = f.symbol.strip_prefix("<builtin>.") => {
             match name.split_once('.') {

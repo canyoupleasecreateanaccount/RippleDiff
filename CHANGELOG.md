@@ -21,6 +21,8 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - Attributes of a function that a decorator from outside made something of (`send.delay(n)` of a Celery task, `poll.start()` of a discord.py loop): calls outside, no longer UNKNOWN.
   - `reversed()`, `int(text, 16)` and `getattr(obj, name)` with values from outside, `compile()`, `d.tzinfo`, and `is` between names that hold the same text.
   - `os.path.abspath` and `os.path.join` with a working directory from outside or a value that is no path; the `TypeError` of `super()` outside a method and of `sort(cmp=...)`.
+  - Functions decorated with a `@contextmanager` or `@asynccontextmanager` of the repository (`@timed("load")`): its generator runs around every call.
+  - `Model.model_validate(d)` and `Model.parse_obj(d)` of pydantic models of the repository.
 - An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
 
@@ -53,6 +55,17 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - A function defined only inside a function that fails before the `def` is said to be never defined, with the error that keeps it from being, and is not run with made-up free variables.
 
 - A directory that is a plain library next to the project (`libs/tool/tool.py`, imported from the root by its path) is told from a package of the same name, also through `from .x import *`.
+
+- Nine causes of findings that were none, met in the first hand check of 100 findings on new repositories:
+  - A new class with a method of the same name no longer changes what an unchanged function does with a value from outside.
+  - After `"k" in data` was answered no, `data["k"]` raises `KeyError` in the other version too (a check rewritten as `try: ... except KeyError:`).
+  - A module that cannot be imported gives none of the names of its `try:`.
+  - Asking the same thing twice (`ast.walk(tree)`) instead of keeping the answer is no other use of outside code.
+  - Fields of a pydantic model made of a dict from outside are values from outside, not the defaults of the class.
+  - Counters that building an input moves, and lists its `__post_init__` sorts, are not what the function did.
+  - `store.get(name, as_obj=False)` does not make a dict of `store`.
+  - Sets of values from outside that were made the same way are the same.
+  - A method without `self` raises `TypeError` when it is called on an object.
 
 - A comparison of a value from outside the analyzed code whose result is used as an object (`mask = scores > 0.5`, then `mask.sum()` or `mask[0]`, as arrays, tensors and data frames give) stays such a value. It was taken as a yes/no question, and the function failed on `True.sum()` in both versions.
 

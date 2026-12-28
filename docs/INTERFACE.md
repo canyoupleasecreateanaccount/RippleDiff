@@ -13,7 +13,7 @@ RippleDiff follows [semantic versioning](https://semver.org) from 1.0. This page
 
 Not covered, and free to change at any time: the wording of messages, reasons and notes, the text printed to the terminal, the layout of `summary.md`, `verify-prompt.md` and `report.html`, the order of cases, the form of node ids (`h:call:...`, stable within one report only) and the Rust crate, which is not published as a library.
 
-The same version gives the same result for the same two commits when `--explore-seconds 0` is given; with a time limit, how far Explore comes depends on the machine.
+The same version gives the same result for the same two commits, on any machine and with any number of threads. The exception is a run in which Explore takes more than twice `--explore-seconds`: the functions it did not come to are listed with that reason. `--explore-seconds 0` rules this out.
 
 ## Command line
 
@@ -33,7 +33,7 @@ The same version gives the same result for the same two commits when `--explore-
 | `--explore` | off | Make up inputs for the functions near the change and run both versions on them |
 | `--explore-cases <n>` | 64 | Cases for one function |
 | `--explore-functions <n>` | 100 | Functions explored |
-| `--explore-seconds <n>` | 60 | Time for all of them; 0 for no limit |
+| `--explore-seconds <n>` | 60 | Work for all of them: about that of so many seconds of one core, the same on every machine; it ends after twice the time at the latest; 0 for no limit |
 | `--explore-threads <n>` | cores, at most 4 | Threads |
 | `--graph scope\|full` | `scope` | How much of the call graph the files keep |
 | `--max-nodes <n>` | 100000 | Where a traversal of callers stops |

@@ -1,0 +1,65 @@
+A constructor that turns every value away in one version only
+=== base m.py
+class Queue:
+    def __init__(self, per, period):
+        self.per = per
+        self.period = period
+        self.items = []
+
+
+class Limited:
+    per = 3
+    period = 1
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.queue = Queue(self.per, self.period)
+
+    def size(self, n: int):
+        return n * 2 + len(self.queue.items)
+
+
+class Store:
+    def __init__(self, owner, file_name):
+        self.owner = owner
+        self.file = file_name + ".pickle"
+        self.db = {}
+
+    def get(self, key: str, default: int):
+        return self.db.get(key, default)
+
+    def name(self):
+        return self.file
+=== head m.py
+class Queue:
+    def __init__(self, per, period):
+        self.per = per
+        self.period = period
+        self.items = []
+
+
+class Limited:
+    def __init__(self, *args, per=3, period=1, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.queue = Queue(per, period)
+
+    def size(self, n: int):
+        return n * 3 + len(self.queue.items)
+
+
+class Store:
+    def __init__(self, owner, name, folder):
+        self.owner = owner
+        self.file = folder + "/" + name + ".pickle"
+        self.db = {}
+
+    def get(self, key: str, default: int):
+        return self.db.get(key, default + 1)
+
+    def name(self):
+        return self.file
+=== expect
+m.Limited.__init__: branch_changed error_changed
+m.Limited.size: same output_changed
+m.Store.get: output_changed
+m.Store.name: same

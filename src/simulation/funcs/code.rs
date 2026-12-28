@@ -704,10 +704,11 @@ impl<'c> Cx<'c> {
                     {
                         continue;
                     }
+                    self.sure = false;
                     match self.module_name(full) {
                         Name::Function => todo.push(full.clone()),
                         Name::Ok => {}
-                        Name::Unsafe if *outside => {}
+                        Name::Unsafe if *outside => self.sure = false,
                         Name::Unsafe => return Err(full.clone()),
                     }
                 }
@@ -1204,6 +1205,7 @@ pub fn same_code(
 ) -> SameCode {
     let none = State::default();
     let mut cx = Cx::new(before, after, (&none, &none));
+    cx.quick = true;
     let mut entries = vec![entry.to_owned()];
     // A function inside another one reads what that one computed.
     while let Some(outer) = enclosing_function(after, &entries[entries.len() - 1]) {

@@ -65,6 +65,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 - The schema of `analysis.json` is 1.0, and so is the version of scenario files (`"scenario_version": "1.0"`); files that say `0.1` are read as before.
 
+- A report is the same on every machine and with any number of threads. What Explore may do for one function was a share of the time, so a busy machine ran fewer cases of large functions; now it is a number of steps, more of them for a changed function and its direct callers. `--explore-seconds` still sets how much Explore does in all (about that many seconds on one thread), and Explore ends after twice that time whatever is left.
+
+- Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
+
 ### Fixed
 
 - Functions that give a generator were "same" when only the value it returns at its end changed.
@@ -72,6 +76,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - An outside value compared with an object that has fields (`Node("a") in store.nodes()`) was asked about by the class of the object alone, so a version with other values in the fields could count as the same.
 
 - An attribute that a class sets on itself while its module is imported (`cls.meta = ...` in a method that `__new__` calls) gave an `AttributeError` Python does not raise. So did an attribute of an object whose class shares its name with one that has a base outside the repository: there the case was UNKNOWN.
+
+- A property of an abstract class that only raises (`@property @abstractmethod def page(self): raise NotImplementedError`) is a value from outside on an object that stands for one of the class, as its abstract methods are: before, every case of code that reads it ended in `NotImplementedError`.
+
+- A method of a class whose constructor turns every made-up value away in one version only is run in both, with a note that names the error. A call no dict takes (`queue.get()`, `store.get(name, as_obj=False)`) no longer makes its parameter a dict.
 
 - For new code whose inputs could not be built, the notes counted the errors of the constructor as errors of the function.
 

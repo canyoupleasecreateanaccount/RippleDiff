@@ -30,8 +30,8 @@ type ModuleNames = Vec<(String, String)>;
 #[derive(Default)]
 pub(super) struct Facts {
     functions: Table<String, Rc<Function>>,
-    /// See [`super::unchanged`].
-    pub(super) unchanged: Table<String, Option<Rc<eval::ReadNames>>>,
+    /// See [`super::unchanged`] and [`Cx::code_unchanged_once`].
+    pub(super) code: Table<String, Rc<super::Whole>>,
     /// See [`Cx::later_def`]: by function and variable.
     pub(super) later: Table<(String, String), Option<Rc<BTreeSet<String>>>>,
     /// See [`Cx::later_import`]: by function and variable.
@@ -49,6 +49,9 @@ pub(super) struct Facts {
     pub(super) defined: Table<String, bool>,
     /// The names a lambda reads in each version, by its container and text.
     pub(super) lambdas: Table<(String, String), Option<Rc<ModuleNames>>>,
+    /// Functions whose code, or that of what they call or read, is not the
+    /// same (see [`Cx::quick`]).
+    pub(super) changed: RefCell<BTreeSet<String>>,
 }
 
 pub(super) struct Table<K, V>(RefCell<HashMap<K, V>>);

@@ -109,3 +109,40 @@ real changes of the commit. Nine are errors of the simulation and three
 rest on made-up values that no caller gives; ten of the twelve causes are
 fixed since. `label`, `certainty` and `note` of `part1-findings.tsv` mean
 what they mean in [`findings-check`](../findings-check/README.md).
+
+## Part 2, first numbers
+
+Run with the fixes made from part 1: the first 1,147 pull requests with
+the code of commit df528d1, the other 853 with that of b16a520, which has
+fixes for causes of UNKNOWN found in the first 1,147. 600 s per run, three
+runs at once on four cores.
+
+| Field | Runs | Finished, % | Complete, % | Cases | UNKNOWN, % | Changed statements run, % | With findings, % | Half within, s | 90% within, s |
+|---|---|---|---|---|---|---|---|---|---|
+| web | 180 | 100.0 | 84.4 | 158,083 | 6.3 | 37.6 | 33.9 | 3.6 | 50.5 |
+| ml | 140 | 100.0 | 87.9 | 178,474 | 5.5 | 23.6 | 24.3 | **11.3** | **67.6** |
+| llm | 120 | 100.0 | 80.8 | 159,481 | 6.3 | 22.5 | 37.5 | **11.5** | **85.0** |
+| data-eng | 120 | 99.2 | 88.2 | 97,852 | 6.3 | 42.8 | 25.2 | 2.7 | 57.9 |
+| science | 120 | 99.2 | 84.9 | 164,579 | 9.6 | 29.9 | 33.6 | **19.6** | **75.3** |
+| cloud | 120 | 100.0 | 89.2 | 141,980 | 2.9 | 36.3 | 35.0 | 8.3 | **70.6** |
+| dev-tools | 120 | 99.2 | 92.4 | 139,914 | 8.6 | 30.9 | 30.3 | 8.9 | **63.0** |
+| database | 100 | 100.0 | 88.0 | 127,259 | 4.7 | 35.5 | 34.0 | 7.5 | **66.6** |
+| network | 100 | 100.0 | 86.0 | 120,092 | 5.2 | 24.0 | 29.0 | **10.0** | **66.6** |
+| library | 100 | 100.0 | 95.0 | 74,257 | 9.8 | 32.9 | 35.0 | 3.4 | **61.0** |
+| data-analysis | 90 | **98.9** | 89.9 | 84,121 | 6.6 | 48.6 | 29.2 | 4.9 | **72.2** |
+| security | 90 | 100.0 | 86.7 | 90,697 | 7.1 | 42.9 | 30.0 | 7.9 | **92.8** |
+| iot | 80 | 100.0 | 96.2 | 87,363 | 3.5 | 43.8 | 41.2 | 5.7 | 57.0 |
+| media | 80 | 100.0 | 90.0 | 82,864 | 5.9 | 26.9 | 31.2 | 6.6 | 54.5 |
+| ui-games | 80 | **97.5** | 83.3 | 74,692 | 6.8 | 28.2 | 29.5 | **23.2** | **96.5** |
+| finance | 80 | 100.0 | 90.0 | 89,478 | 5.2 | 16.6 | 28.8 | 7.9 | **69.9** |
+| bots | 70 | 100.0 | 85.7 | 57,115 | 6.5 | 49.0 | 24.3 | 4.0 | **69.4** |
+| scraping | 70 | 100.0 | 92.9 | 53,736 | 2.4 | 39.3 | 25.7 | 3.1 | **61.5** |
+| maps | 70 | 100.0 | 87.1 | 70,889 | 3.7 | 47.1 | 27.1 | 6.8 | **70.2** |
+| documents | 70 | 100.0 | 85.7 | 75,695 | 3.6 | 28.7 | 40.0 | 4.2 | **94.9** |
+| **All** | 2,000 | 99.7 | 88.0 | 2,128,621 | 6.0 | 31.4 | 31.3 | 6.5 | **66.6** |
+
+Six runs did not finish: four were stopped for lack of memory
+(blueking-dbm, CDMW-Full twice, diff-diff) and two took more than 600 s
+(sysmlpy, Drivora; both take under 180 s since). In every field at least
+80% of the reports are complete and at most 10% of the cases are UNKNOWN.
+What misses its goal is the time of the slowest tenth of the runs.

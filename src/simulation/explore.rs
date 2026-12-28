@@ -36,7 +36,7 @@ use crate::model::{
     ExploreDimension, NodeKind, RanCase, RunStatus, TypedValue,
 };
 
-use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec};
+use super::{SCENARIO_VERSION, ScenarioLimits, ScenarioSpec, work};
 
 #[cfg(feature = "cli")]
 mod replay;
@@ -1395,13 +1395,21 @@ fn candidates(
         out.truncate(cap);
         return (!out.is_empty()).then_some(out);
     }
+    // The first `cap` values are kept: with the thousands of numbers of a
+    // generated parser, comparing each with all before it took minutes.
     let ints = |out: &mut Vec<Value>| {
         for &l in &lits.ints {
+            if out.len() >= cap {
+                return;
+            }
             for v in [l, l.saturating_sub(1), l.saturating_add(1)] {
                 push(out, Value::Int(v));
             }
         }
         for f in &lits.floats {
+            if out.len() >= cap {
+                return;
+            }
             if f.abs() < 1e15 {
                 let base = f.floor() as i64;
                 push(out, Value::Int(base));
@@ -1414,9 +1422,15 @@ fn candidates(
     };
     let floats = |out: &mut Vec<Value>| {
         for &f in &lits.floats {
+            if out.len() >= cap {
+                return;
+            }
             push(out, Value::Float(f));
         }
         for &l in &lits.ints {
+            if out.len() >= cap {
+                return;
+            }
             if l.unsigned_abs() < (1 << 53) {
                 push(out, Value::Float(l as f64));
             }
@@ -1439,6 +1453,9 @@ fn candidates(
                 }
             }
             for s in &lits.strs {
+                if out.len() >= cap {
+                    break;
+                }
                 push(&mut out, Value::Bytes(s.as_bytes().into()));
             }
             // Empty, ASCII, valid UTF-8 beyond ASCII and invalid UTF-8.
@@ -1463,6 +1480,9 @@ fn candidates(
                 }
             }
             for &l in &lits.ints {
+                if out.len() >= cap {
+                    break;
+                }
                 push(&mut out, Value::Decimal(std::rc::Rc::new(Dec::from_i64(l))));
             }
             for s in ["0", "0.01", "1", "-1", "100"] {
@@ -1639,6 +1659,9 @@ fn candidates(
             if lits.compared > 0 {
                 let mut s = Vec::new();
                 for x in &lits.strs[..lits.compared] {
+                    if s.len() >= cap {
+                        break;
+                    }
                     push(&mut s, Value::str(x));
                 }
                 push(&mut s, Value::str(""));
@@ -1910,6 +1933,18 @@ fn attribute_reads(def: &StmtFunctionDef, param: &str) -> Option<Vec<String>> {
     };
     r.visit_body(&def.body);
     (!r.attrs.is_empty() && !r.reassigned).then_some(r.attrs)
+}
+
+/// A call of a method dicts have with arguments they do not take:
+/// `queue.get()`, `store.get(name, as_obj=False)`.
+fn no_dict_takes(method: &str, args: &ast::Arguments) -> bool {
+    let starred = args.args.iter().any(Expr::is_starred_expr);
+    let (least, most) = match method {
+        "get" | "setdefault" => (1, 2),
+        "items" | "keys" | "values" => (0, 0),
+        _ => return false,
+    };
+    !args.keywords.is_empty() || !starred && !(least..=most).contains(&args.args.len())
 }
 
 /// Special attributes of functions, classes and objects of classes that no
@@ -2230,10 +2265,15 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                     self.out.called = true;
                 }
                 Expr::Call(c) => {
-                    if let Some(a) = self.attr_of_param(c.func.as_ref())
-                        && !self.out.deep.iter().any(|x| x == a)
-                    {
-                        self.out.deep.push(a.to_owned());
+                    if let Some(a) = self.attr_of_param(c.func.as_ref()) {
+                        if !self.out.deep.iter().any(|x| x == a) {
+                            self.out.deep.push(a.to_owned());
+                        }
+                        if no_dict_takes(a, &c.arguments)
+                            && !self.out.foreign.iter().any(|x| x == a)
+                        {
+                            self.out.foreign.push(a.to_owned());
+                        }
                     }
                 }
                 Expr::Attribute(outer) => {
@@ -3428,9 +3468,7 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                             | "casefold" | "removeprefix" | "removesuffix" | "zfill" => {
                                 self.str_ += 2
                             }
-                            // `store.get(name, as_obj=False)`: no dict's.
-                            "get" | "items" | "keys" | "values" | "setdefault"
-                                if !c.arguments.keywords.is_empty() => {}
+                            name if no_dict_takes(name, &c.arguments) => {}
                             "get" | "items" | "keys" | "values" | "setdefault" | "update" => {
                                 self.dict += 2
                             }
@@ -4102,7 +4140,7 @@ fn explore_rounds(
             || missing.is_empty()
             || !fails_everywhere(&best)
             || past_deadline()
-            || past_round_deadline()
+            || share_used_up()
         {
             break;
         }
@@ -4158,7 +4196,7 @@ fn rounds_with_places(
     let envs = [after, before];
     let mut wanted = places::wanted(&best, &given, &envs);
     for _ in 0..places::ROUNDS {
-        if wanted.is_empty() || past_deadline() || past_round_deadline() {
+        if wanted.is_empty() || past_deadline() || share_used_up() {
             break;
         }
         given.append(&mut wanted);
@@ -4208,7 +4246,7 @@ fn rounds_with(
     // The cases of the best round held up by a name, with the values they
     // ran on: a round that answers the name runs them again first.
     let mut held: Vec<Held> = Vec::new();
-    let began = round_clock();
+    let began = work();
     objects::give_optional(false);
     // While no case is settled, a round is a trial: it ends with its first
     // cases when all of them stop on values a next round can give.
@@ -4243,7 +4281,7 @@ fn rounds_with(
         && !options.untyped_as_objects
         && turned_away(&best) * 2 > best.cases.len()
         && !past_deadline()
-        && !past_round_deadline()
+        && !share_used_up()
     {
         let (mut names, mut next_held) = (Vec::new(), Vec::new());
         let next = explore_round(
@@ -4278,7 +4316,7 @@ fn rounds_with(
         && objects::takes_more()
         && unbuilt(&best) * 2 > best.cases.len()
         && !past_deadline()
-        && !past_round_deadline()
+        && !share_used_up()
     {
         objects::give_optional(true);
         let (mut names, mut next_held) = (Vec::new(), Vec::new());
@@ -4316,7 +4354,7 @@ fn rounds_with(
         && !options.unfinished
         && not_built(&best)
         && !past_deadline()
-        && !past_round_deadline()
+        && !share_used_up()
     {
         let (mut names, mut next_held) = (Vec::new(), Vec::new());
         let next = explore_round(
@@ -4353,7 +4391,7 @@ fn rounds_with(
         if best.skipped.is_some()
             || options.keys.is_none_or(BTreeMap::is_empty)
             || past_deadline()
-            || past_round_deadline()
+            || share_used_up()
         {
             return Ok(false);
         }
@@ -4410,8 +4448,8 @@ fn rounds_with(
     // The last round left behind, with the names that held it up: once the
     // best round has nothing left to try, the rounds go on from it.
     let mut behind: Option<LeftBehind> = None;
-    // The longest round so far, when rounds have a time limit.
-    let mut longest = since(began);
+    // The work of the longest round so far.
+    let mut longest = work() - began;
     let (mut rounds, mut trials) = (0, 0);
     while rounds < MAX_STUB_ROUNDS && trials < MAX_TRIAL_ROUNDS {
         let spent = SPENT.with(|s| s.get());
@@ -4421,14 +4459,14 @@ fn rounds_with(
             || (failed > 0 && spent > MAX_EXPLORE_STEPS / 4)
             || failed >= 2
             || past_deadline()
-            || past_round_deadline()
+            || share_used_up()
             // The round that answers the open questions settles more than
             // another round of stubs: it keeps its time.
-            || (best.open_questions && !time_for_rounds(2, longest))
+            || (best.open_questions && !share_for_rounds(2, longest))
         {
             break;
         }
-        let round_began = round_clock();
+        let round_began = work();
         let dims: BTreeSet<String> = best.dimensions.iter().map(|d| d.name.clone()).collect();
         let only_questions = failed == 0 && rounds + trials < QUESTION_ROUNDS;
         let pick = |candidates: &mut Vec<(String, usize)>, tried: &BTreeSet<String>| {
@@ -4481,7 +4519,7 @@ fn rounds_with(
                 &mut next_held,
             )?;
             rounds += 1;
-            longest = longest.max(since(round_began));
+            longest = longest.max(work() - round_began);
             best_ran = (extra.clone(), std::mem::replace(&mut held, next_held));
             best = next;
             candidates = std::mem::take(&mut found);
@@ -4540,7 +4578,7 @@ fn rounds_with(
         // answered true skips a call, so the next `execute()` has another
         // number. A round held up by questions it raised gets one more
         // round with those answered too before it is left behind.
-        if !better(&next, &surfaced) && !past_deadline() && !past_round_deadline() {
+        if !better(&next, &surfaced) && !past_deadline() && !share_used_up() {
             let follow: Vec<String> = surfaced
                 .iter()
                 .map(|(n, _)| n)
@@ -4599,7 +4637,7 @@ fn rounds_with(
         } else {
             rounds += 1;
         }
-        longest = longest.max(since(round_began));
+        longest = longest.max(work() - round_began);
     }
     if let Some((t, t_ran)) = top {
         let settled = |e: &Exploration| e.cases.len() - e.counts.unknown as usize;
@@ -4616,7 +4654,7 @@ fn rounds_with(
     }
     // The questions still open: the cases they hold up answer them
     // themselves, each its own way, and run on to the end. When the time of
-    // the function is up, only its first cases do (`MIN_ANSWERED_CASES`).
+    // the function is up, only its first cases do (`MIN_CASES`).
     let options = &ExploreOptions {
         trial: false,
         ..*options
@@ -4655,9 +4693,9 @@ fn rounds_with(
     }
     // The rounds ended with a trial (their number is limited).
     if best.cut_short {
-        if past_deadline() || past_round_deadline() {
+        if past_deadline() || share_used_up() {
             best.notes.push(format!(
-                "only the first {} cases were run: all of them stopped on values that are not known, and the time for this function was up",
+                "only the first {} cases were run: all of them stopped on values that are not known, and this function's share of the exploration was used up",
                 best.cases.len()
             ));
         } else {
@@ -4721,7 +4759,7 @@ fn rounds_with(
         && !options.unfinished
         && not_built(&best)
         && !past_deadline()
-        && !past_round_deadline()
+        && !share_used_up()
     {
         let spent = SPENT.with(|s| s.replace(0));
         let went_on = ExploreOptions {
@@ -4732,21 +4770,18 @@ fn rounds_with(
         let mut next = rounds_with(before, after, entry, &went_on)?;
         SPENT.with(|s| s.set(s.get() + spent));
         if next.skipped.is_none() && !nothing_settled(&next) && !not_built(&next) {
-            next.notes.push(went_on_note(&best));
+            next.notes.push(not_built_note(&best, LEFT_APART, WENT_ON));
             return Ok(next);
         }
     }
     if let Some(mut first) = never_ran {
         if nothing_settled(&best) {
             let then = "the function itself was not run";
-            first.notes.push(match built_apart(&first) {
-                Some(why) => built_apart_note(&why, then),
-                None => never_built_note(first_failure(&first).as_deref(), then),
-            });
+            first.notes.push(not_built_note(&first, then, then));
             first.ran.clear();
             return Ok(first);
         }
-        best.notes.push(went_on_note(&first));
+        best.notes.push(not_built_note(&first, LEFT_APART, WENT_ON));
     }
     // Nothing is settled with objects either: that the code does not take
     // the other values is at least what both versions do.
@@ -4928,14 +4963,6 @@ fn built_apart_note(why: &str, then: &str) -> String {
 /// What the object is when both constructors ran without those.
 const LEFT_APART: &str = "both make the object without them, and the attributes that come from them are values from outside, the same in both";
 
-/// The note on a constructor that fails on all values, for the reason `why`.
-fn never_built_note(why: Option<&str>, then: &str) -> String {
-    format!(
-        "the constructor fails on every value made up for it ({}): {then}",
-        why.unwrap_or("an error")
-    )
-}
-
 /// Why no case could build its object in one of the versions when that is
 /// for the arguments: the constructors of the two versions need different
 /// ones.
@@ -4957,30 +4984,30 @@ fn built_apart(e: &Exploration) -> Option<String> {
 /// Whether no case ran the function in both versions, as an input of it
 /// could not be built.
 fn not_built(e: &Exploration) -> bool {
-    never_built(e) || built_apart(e).is_some()
-}
-
-fn first_failure(e: &Exploration) -> Option<String> {
-    e.cases.iter().find_map(|c| build_failure(&c.before))
-}
-
-/// The note on a function whose object its constructor made as far as it
-/// got, after the cases `first` in which it could not be made at all.
-fn went_on_note(first: &Exploration) -> String {
-    match built_apart(first) {
-        Some(why) => built_apart_note(&why, LEFT_APART),
-        None => never_built_note(first_failure(first).as_deref(), WENT_ON),
-    }
-}
-
-/// Whether neither version could build an input of any case.
-fn never_built(e: &Exploration) -> bool {
-    let failed = |c: &ExploreCase| {
-        [&c.before, &c.after]
-            .iter()
-            .all(|r| build_failure(r).is_some())
-    };
+    let failed =
+        |c: &ExploreCase| build_failure(&c.before).is_some() || build_failure(&c.after).is_some();
     !e.cases.is_empty() && e.cases.iter().all(failed)
+}
+
+/// Why no value made up for an input could build it, of cases that all
+/// failed there (see [`not_built`]), and what follows from it: `apart` for
+/// constructors that need different arguments, `fails` for others.
+fn not_built_note(e: &Exploration, apart: &str, fails: &str) -> String {
+    if let Some(why) = built_apart(e) {
+        return built_apart_note(&why, apart);
+    }
+    let why =
+        |of: fn(&ExploreCase) -> &CaseResult| e.cases.iter().find_map(|c| build_failure(of(c)));
+    let (old, new) = (why(|c| &c.before), why(|c| &c.after));
+    let whose = match (&old, &new) {
+        (Some(_), None) => "the constructor of the old version",
+        (None, Some(_)) => "the constructor of the new version",
+        _ => "the constructor",
+    };
+    format!(
+        "{whose} fails on every value made up for it ({}): {fails}",
+        old.or(new).as_deref().unwrap_or("an error")
+    )
 }
 
 /// The cases with an input no version could build, whatever the error.
@@ -5181,6 +5208,25 @@ pub fn returns_function(def: &StmtFunctionDef, name: &str) -> bool {
     returns.1
 }
 
+/// Whether Explore will likely run `entry`, before it is known which values
+/// it is given: not when both versions run the same code.
+#[cfg(feature = "cli")]
+pub(crate) fn may_run(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    changed: &super::funcs::ChangedMembers,
+) -> bool {
+    if after.function(entry).is_none() || is_test_or_example(entry) {
+        return false;
+    }
+    before.function(entry).is_none()
+        || matches!(
+            super::funcs::same_code(before, after, entry, &BTreeSet::new(), changed),
+            super::funcs::SameCode::No
+        )
+}
+
 /// Functions in tests, examples, docs or benchmarks (by module and name).
 pub fn is_test_or_example(symbol: &str) -> bool {
     let parts: Vec<&str> = symbol.split('.').collect();
@@ -5244,48 +5290,43 @@ pub fn past_deadline() -> bool {
 }
 
 thread_local! {
-    /// When the function being explored starts no more stub rounds: its
-    /// share of the time left (`set_round_deadline`).
-    static ROUND_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// The work (see [`work`]) after which the function being explored
+    /// starts no more stub rounds (`set_share`).
+    static SHARE_ENDS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-/// Sets (or clears) the time after which the function about to be explored
-/// starts no further stub round, so that one function's rounds leave time
-/// for the others.
-pub fn set_round_deadline(deadline: Option<std::time::Instant>) {
-    ROUND_DEADLINE.with(|d| d.set(deadline));
+/// Sets (or clears) how much work the function about to be explored may
+/// take before it starts no further stub round, so that one function's
+/// rounds leave time for the others. Work and not time: how far a function
+/// comes is the same on every machine.
+pub fn set_share(share: Option<u64>) {
+    SHARE_ENDS.with(|d| d.set(share.map(|s| work() + s)));
 }
 
-/// The time now, when rounds have a time limit (there is no clock in the
-/// browser, and no limit).
-fn round_clock() -> Option<std::time::Instant> {
-    ROUND_DEADLINE
+/// Leaves the function at least `more` work from now on.
+fn extend_share(more: u64) {
+    SHARE_ENDS.with(|d| d.set(d.get().map(|end| end.max(work() + more))));
+}
+
+/// Whether the function's share allows `n` more rounds that take `one`.
+fn share_for_rounds(n: u64, one: u64) -> bool {
+    SHARE_ENDS
         .with(|d| d.get())
-        .map(|_| std::time::Instant::now())
+        .is_none_or(|d| work() + one * n <= d)
 }
 
-/// The time since `began` (see `round_clock`).
-fn since(began: Option<std::time::Instant>) -> std::time::Duration {
-    began.map_or(std::time::Duration::ZERO, |b| b.elapsed())
+fn share_used_up() -> bool {
+    SHARE_ENDS.with(|d| d.get()).is_some_and(|d| work() >= d)
 }
 
-/// Whether `n` more rounds as long as `one` end before the round deadline.
-fn time_for_rounds(n: u32, one: std::time::Duration) -> bool {
-    ROUND_DEADLINE
-        .with(|d| d.get())
-        .is_none_or(|d| std::time::Instant::now() + one * n <= d)
-}
-
-fn past_round_deadline() -> bool {
-    #[cfg(target_arch = "wasm32")]
-    {
-        false
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        ROUND_DEADLINE
-            .with(|d| d.get())
-            .is_some_and(|d| std::time::Instant::now() >= d)
+/// Whether a round that ran `cases` leaves the others out: the share of the
+/// function is used up.
+fn cases_over(cases: usize) -> bool {
+    let over = SHARE_ENDS.with(|d| d.get()).map(|d| work().checked_sub(d));
+    match over.flatten() {
+        Some(TOO_MUCH..) => cases >= FEW_CASES,
+        Some(_) => cases >= MIN_CASES,
+        None => false,
     }
 }
 
@@ -5393,9 +5434,14 @@ fn answer_questions(
 /// How many ways of answering the open questions a case tries (see
 /// `ExploreOptions::answer_rest`).
 const ANSWER_TURNS: u64 = 2;
-/// Cases of the round that answers the open questions run even when the time
-/// of the function is up.
-const MIN_ANSWERED_CASES: usize = 16;
+/// Cases of a round that run even when the share of the function is used up,
+const MIN_CASES: usize = 8;
+/// and those that do when they took this much more than the share.
+const FEW_CASES: usize = 4;
+const TOO_MUCH: u64 = 300_000;
+/// Cases of the round that answers the open questions that all ran out of
+/// steps before it leaves the others out.
+const FEW_ENDLESS: usize = 2;
 /// Rounds of stubbing calls whose result was unknown.
 const MAX_STUB_ROUNDS: usize = 6;
 /// The first rounds, which leave the functions of the analyzed code to run
@@ -5910,7 +5956,7 @@ struct ExploreOptions<'a> {
     /// for any value (see `reach`).
     any_inputs: bool,
     /// Whether the constructor of `self` goes on after what fails in it (see
-    /// `never_built`).
+    /// `not_built`).
     unfinished: bool,
     /// The class of `self`, when not the method's own (see
     /// `ChangedMembers::subclass_running`).
@@ -7388,8 +7434,11 @@ fn explore_round(
     );
     let mut decided_alone: HashMap<String, Decided> = HashMap::default();
     // The values, and pairs of values of two dimensions, the cases so far
-    // were run with, and how many there are.
+    // were run with, and how many there are. Only counted when the cases
+    // are all UNKNOWN for one reason: a function that asks hundreds of
+    // questions has hundreds of thousands of pairs in every case.
     let mut tried: HashSet<(usize, usize, usize, usize)> = HashSet::default();
+    let mut to_count: Vec<Vec<usize>> = Vec::new();
     let pairs: usize = (0..sizes.len())
         .flat_map(|a| (a..sizes.len()).map(move |b| (a, b)))
         .map(|(a, b)| {
@@ -7412,7 +7461,13 @@ fn explore_round(
     let (mut open_questions, mut cut_short) = (false, false);
     let mut ran: Vec<RanCase> = Vec::new();
     // The cases this round answered itself, and those it had no time for.
-    let (mut answered, mut left_out) = (0, 0);
+    let (mut answered, mut left_out) = (Vec::new(), 0);
+    // Whether the cases it answered all run out of steps: so would the rest
+    // (a loop that nothing outside ends).
+    let endless = |answered: &[usize], cases: &[ExploreCase]| {
+        let out = |i: &usize| cases.get(*i).is_some_and(ran_out);
+        answered.len() >= FEW_ENDLESS && answered.iter().all(out)
+    };
     let mut looked_up = lookups::LookedUp::default();
     for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
         if let Some(last) = answer_rest {
@@ -7437,18 +7492,20 @@ fn explore_round(
                 counts.same += u32::from(how.same);
                 cases.push(case);
                 ran.push(how);
-                for a in 0..idx.len() {
-                    for b in a..idx.len() {
-                        tried.insert((a, idx[a], b, idx[b]));
-                    }
-                }
+                to_count.push(idx);
                 continue;
             }
-            if answered >= MIN_ANSWERED_CASES && past_round_deadline() {
+            if cases_over(answered.len()) || endless(&answered, &cases) {
                 left_out += u32::from(known.is_some() || last.cut_short);
                 continue;
             }
-            answered += 1;
+            answered.push(cases.len());
+        } else if cases_over(cases.len()) {
+            notes.push(format!(
+                "Explore stopped after {} cases: this function's share of the exploration was used up",
+                cases.len()
+            ));
+            break;
         }
         let mut inputs = BTreeMap::new();
         let mut stub_values = BTreeMap::new();
@@ -8305,11 +8362,8 @@ fn explore_round(
             open,
             same,
         });
-        for a in 0..idx.len() {
-            for b in a..idx.len() {
-                tried.insert((a, idx[a], b, idx[b]));
-            }
-        }
+        let in_each = idx.len() * (idx.len() + 1) / 2;
+        to_count.push(idx);
         let more = k + 1 < max_cases.max(1) && ((k + 1) as u64) < total;
         if trial
             && more
@@ -8335,8 +8389,18 @@ fn explore_round(
             break;
         }
         if more
-            && tried.len() >= pairs
+            && cases.len().saturating_mul(in_each) >= pairs
             && let Some(reason) = same_unknown_reason(&cases)
+            && {
+                for idx in to_count.drain(..) {
+                    for a in 0..idx.len() {
+                        for b in a..idx.len() {
+                            tried.insert((a, idx[a], b, idx[b]));
+                        }
+                    }
+                }
+                tried.len() >= pairs
+            }
         {
             let how = if cases.iter().all(|c| c.outside_changed) {
                 "in all of them the versions use outside code differently".to_owned()
@@ -8352,9 +8416,12 @@ fn explore_round(
     }
     looked_up.keep(&dims, &params);
     if left_out > 0 {
-        notes.push(format!(
-            "{left_out} case(s) left out: the time for this function was up before the questions they ask about outside values were answered"
-        ));
+        let why = if endless(&answered, &cases) {
+            "with their questions about outside values answered, the others all ran out of steps"
+        } else {
+            "this function's share of the exploration was used up before the questions they ask about outside values were answered"
+        };
+        notes.push(format!("{left_out} case(s) left out: {why}"));
     }
     Ok(Exploration {
         entry: entry.to_owned(),
@@ -9200,6 +9267,23 @@ fn questions_differ(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_is_counted_in_work() {
+        set_share(Some(10));
+        assert!(!share_used_up());
+        assert!(share_for_rounds(2, 5));
+        assert!(!share_for_rounds(2, 6));
+        extend_share(5);
+        assert!(share_for_rounds(1, 10), "what is left stays");
+        set_share(Some(0));
+        assert!(share_used_up());
+        extend_share(5);
+        assert!(!share_used_up());
+        set_share(None);
+        extend_share(5);
+        assert!(share_for_rounds(1, 1_000_000), "no limit");
+    }
 
     #[test]
     fn inputs_iterated_or_unpacked_are_containers() {

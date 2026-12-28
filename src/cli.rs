@@ -137,9 +137,10 @@ pub struct AnalyzeArgs {
     /// unsupported parameter or class do not count.
     #[arg(long, default_value_t = DEFAULT_EXPLORED_FUNCTIONS)]
     pub explore_functions: usize,
-    /// Most seconds spent exploring with --explore; functions left when
-    /// the time is up are listed as skipped (0: no time limit, and the
-    /// same results on every run).
+    /// The work done exploring with --explore: about that of so many
+    /// seconds of one core, and the same on every machine. Exploration
+    /// stops after twice the time at the latest; functions left then are
+    /// listed as skipped (0: no limit).
     #[arg(long, default_value_t = DEFAULT_EXPLORE_SECONDS)]
     pub explore_seconds: u64,
     /// Threads Explore runs on (default: the cores, at most 4). Functions
@@ -188,7 +189,7 @@ const LARGE_PYTHON_BYTES: u64 = 20_000_000;
 const PARALLEL_STATIC_BYTES: u64 = 40_000_000;
 const LARGE_PYCG_CAP: u32 = 100;
 
-/// Most seconds spent exploring with --explore.
+/// See [`AnalyzeArgs::explore_seconds`].
 const DEFAULT_EXPLORE_SECONDS: u64 = 60;
 
 /// How a function Explore may run is tied to the change.
@@ -230,6 +231,23 @@ const NEAR: u32 = 3;
 
 /// Most functions explored with --explore.
 const DEFAULT_EXPLORED_FUNCTIONS: usize = 100;
+/// The work (see [`simulation::work`]) handed out to the functions for each
+/// second of --explore-seconds.
+const WORK_PER_SECOND: u64 = 250_000;
+/// Functions take more than their share (its first cases run however long
+/// they take): at this many times the work handed out, those not explored
+/// yet are left out.
+const MOST_WORK: u64 = 2;
+/// The least work the rounds of a function get, by how far from the change
+/// it is (see [`Tie::rank`]): what a changed one does is what the report is
+/// for.
+fn least_share(far: u32) -> u64 {
+    match far {
+        0 => 300_000,
+        1 => 150_000,
+        _ => 50_000,
+    }
+}
 /// Evaluation steps all explorations of one run may spend together.
 const MAX_RUN_EXPLORE_STEPS: u64 = 150_000_000;
 
@@ -424,7 +442,7 @@ fn reached_at_import(
     levels: &Levels,
     c: &model::ChangedSymbol,
     impact: &model::Impact,
-    snaps: [&python::PythonSnapshot; 2],
+    snaps: [(&python::PythonSnapshot, &analysis::Calls); 2],
     max_nodes: usize,
 ) -> level::Reached {
     if c.same_code || simulation::explore::is_test_or_example(&c.symbol) {
@@ -433,12 +451,12 @@ fn reached_at_import(
     let mut found = levels.reached(c, impact);
     let callers = |of: &BTreeMap<String, u32>| {
         let mut callers: BTreeMap<String, u32> = BTreeMap::new();
-        for snap in snaps {
+        for (snap, calls) in snaps {
             let ids: Vec<&str> = of
                 .keys()
                 .filter_map(|f| Some(snap.callables.get(f)?.id.as_str()))
                 .collect();
-            for (f, distance) in analysis::callers_of(&snap.graph, &ids, max_nodes) {
+            for (f, distance) in analysis::callers_of(calls, &ids, max_nodes) {
                 if !simulation::explore::is_test_or_example(&f) {
                     let at = callers.entry(f).or_insert(distance + 1);
                     *at = (distance + 1).min(*at);
@@ -801,12 +819,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     for spec in &specs {
         scenario_runs.push(simulation::run(spec, &before, &after)?);
     }
+    let calls = [&before, &after].map(|s| analysis::Calls::of(&s.graph));
     let mut impacts = Vec::new();
     for c in &changed {
-        let b = c.before_id.as_deref().map(|id| (&before.graph, id));
-        let a = c.after_id.as_deref().map(|id| (&after.graph, id));
+        let b = c.before_id.as_deref().map(|id| (&calls[0], id));
+        let a = c.after_id.as_deref().map(|id| (&calls[1], id));
         impacts.push(analysis::impact(&c.symbol, b, a, args.max_nodes));
     }
+    drop(calls);
 
     // Value and control impact (v0.2).
     let mut value_impacts = Vec::new();
@@ -1240,11 +1260,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     diagnostics.dedup();
 
     let levels = Levels::new(&before, &after);
+    let calls = [&before, &after].map(|s| (s, analysis::Calls::of(&s.graph)));
+    let snaps = [0, 1].map(|i| (calls[i].0, &calls[i].1));
     let at_import: Vec<level::Reached> = changed
         .iter()
         .zip(&impacts)
-        .map(|(c, i)| reached_at_import(&levels, c, i, [&before, &after], args.max_nodes))
+        .map(|(c, i)| reached_at_import(&levels, c, i, snaps, args.max_nodes))
         .collect();
+    drop(calls);
     let change_sets = analysis::change_sets::group(
         &changed,
         &impacts,
@@ -1381,6 +1404,9 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
         entries.sort_by(|(left, p), (right, q)| p.cmp(q).then_with(|| left.cmp(right)));
         let late = entries.partition_point(|(_, (far, _))| *far <= NEAR);
+        let least: HashMap<String, u64> = (entries.iter())
+            .map(|(entry, (far, _))| (entry.clone(), least_share(*far)))
+            .collect();
         let entries: Vec<_> = entries.into_iter().map(|(entry, _)| entry).collect();
         let replay = simulation::explore::Replay::new(&before, &after, &entries);
         let members = simulation::changed_members(&changed, &impacts, &before, &after);
@@ -1408,6 +1434,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             &after,
             replay,
             order,
+            &least,
             &fixed,
             &specs,
             &explore_samples,
@@ -1711,6 +1738,7 @@ fn explore_entries(
     after: &python::PythonSnapshot,
     replay: simulation::explore::Replay,
     order: Vec<String>,
+    least: &HashMap<String, u64>,
     fixed: &std::collections::BTreeMap<String, python::value::Value>,
     specs: &[simulation::ScenarioSpec],
     samples: &simulation::explore::samples::Samples,
@@ -1719,11 +1747,10 @@ fn explore_entries(
     threads: usize,
 ) -> Result<Explored> {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     /// What happened to one entry.
     enum Done {
-        /// Explored, with the steps it took.
-        Ran(Box<model::Exploration>, u64),
+        /// Explored, with the steps and the work it took.
+        Ran(Box<model::Exploration>, u64, u64),
         /// Left out; `true` when the time was up.
         Left(bool),
     }
@@ -1733,58 +1760,83 @@ fn explore_entries(
         .enumerate()
         .map(|(i, e)| (e.as_str(), i))
         .collect();
-    let deadline = (args.explore_seconds > 0)
-        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(args.explore_seconds));
-    let started = std::time::Instant::now();
-    let budget = std::time::Duration::from_secs(args.explore_seconds);
+    let most_time = (args.explore_seconds > 0)
+        .then(|| std::time::Duration::from_secs(args.explore_seconds.saturating_mul(2)));
     let max_functions = args.explore_functions.max(1);
+    let planned = args.explore_seconds.saturating_mul(WORK_PER_SECOND);
+    let most_work = match most_time {
+        Some(_) => planned.saturating_mul(MOST_WORK),
+        None => u64::MAX,
+    };
+    let within = |functions: usize, steps: u64, work: u64| {
+        functions < max_functions && steps < MAX_RUN_EXPLORE_STEPS && work < most_work
+    };
     let cases = args.explore_cases.min(simulation::explore::HARD_MAX_CASES);
-    let started_count = AtomicUsize::new(0);
     let done: Mutex<Vec<Option<Done>>> = Mutex::new((0..total).map(|_| None).collect());
     // Whether the entries before `i` that are done used up the budgets.
     let used_up = |i: usize| -> bool {
         let done = done.lock().unwrap_or_else(|p| p.into_inner());
-        let (mut functions, mut steps) = (0usize, 0u64);
+        let (mut functions, mut steps, mut work) = (0usize, 0u64, 0u64);
         for d in done[..i].iter().flatten() {
-            if let Done::Ran(e, s) = d {
+            if let Done::Ran(e, s, w) = d {
                 functions += usize::from(e.skipped.is_none());
                 steps += s;
+                work += w;
             }
         }
-        functions >= max_functions || steps >= MAX_RUN_EXPLORE_STEPS
+        !within(functions, steps, work)
     };
-    let groups = if threads > 1 {
-        replay.groups(&order)
-    } else {
-        Vec::new()
-    };
+    let groups = replay.groups(&order);
     let threads = threads.min(groups.len());
+    // Each function's stub rounds get twice its share of the work a group
+    // has left, so that one leaves some for the others; what quick ones
+    // leave goes to those after them in the group. Groups do not share: which
+    // of them ends first depends on the threads. Functions that will only
+    // be listed (their code is the same) have no share, nor do those after
+    // the most that will be run.
+    let mut to_run = 0usize;
+    let runs: Vec<bool> = order
+        .iter()
+        .map(|e| {
+            let runs =
+                to_run < max_functions && simulation::explore::may_run(before, after, e, changed);
+            to_run += usize::from(runs);
+            runs
+        })
+        .collect();
+    let each = planned / u64::try_from(to_run.max(1)).unwrap_or(u64::MAX);
+    let group_of: HashMap<&str, usize> = groups
+        .iter()
+        .enumerate()
+        .flat_map(|(g, names)| names.iter().map(move |n| (n.as_str(), g)))
+        .collect();
+    let mut sizes = vec![0u64; groups.len()];
+    for (e, runs) in order.iter().zip(&runs) {
+        if let Some(size) = group_of.get(e.as_str()).and_then(|g| sizes.get_mut(*g)) {
+            *size += u64::from(*runs);
+        }
+    }
     // Explore one group's entries in order, with its own replay.
     let work = |group: &[String],
                 replay: &mut simulation::explore::Replay,
                 fixed: &std::collections::BTreeMap<String, python::value::Value>,
                 samples: &simulation::explore::samples::Samples|
      -> Result<()> {
+        // The functions of each group done so far, and the work they took.
+        let mut taken: HashMap<usize, (u64, u64)> = HashMap::default();
         for entry in group {
             let Some(&i) = index.get(entry.as_str()) else {
                 continue;
             };
-            let n = started_count.fetch_add(1, SeqCst);
             let out_of_time = simulation::explore::past_deadline();
-            // Each function's stub rounds get twice its share of the time
-            // left (at least a second), so that one leaves time for the
-            // others; what quick ones leave goes to those after them.
-            // Threads explore that many functions at once.
-            simulation::explore::set_round_deadline(deadline.map(|_| {
-                let left = budget.saturating_sub(started.elapsed());
-                let remaining = u32::try_from(total.saturating_sub(n).max(1)).unwrap_or(u32::MAX);
-                let share = if threads > 1 {
-                    (left * 2 * u32::try_from(threads).unwrap_or(1) / remaining).min(left)
-                } else {
-                    left * 2 / remaining
-                };
-                std::time::Instant::now() + share.max(std::time::Duration::from_secs(1))
-            }));
+            let of_group = group_of.get(entry.as_str()).copied().unwrap_or_default();
+            let (done_before, spent_before) = taken.entry(of_group).or_default();
+            let size = sizes.get(of_group).copied().unwrap_or(1);
+            let left = each.saturating_mul(size).saturating_sub(*spent_before);
+            let share = left * 2 / size.saturating_sub(*done_before).max(1);
+            let share = share.max(least.get(entry).copied().unwrap_or_default());
+            simulation::explore::set_share(most_time.map(|_| share));
+            let began = simulation::work();
             let outcome = if out_of_time || used_up(i) {
                 Done::Left(out_of_time)
             } else {
@@ -1800,33 +1852,29 @@ fn explore_entries(
                 )?;
                 let spent = simulation::explore::spent_steps();
                 replay.observe(&exploration);
-                Done::Ran(Box::new(exploration), spent)
+                Done::Ran(Box::new(exploration), spent, simulation::work() - began)
             };
+            *done_before += u64::from(runs[i]);
+            *spent_before += simulation::work() - began;
             done.lock().unwrap_or_else(|p| p.into_inner())[i] = Some(outcome);
         }
         Ok(())
     };
+    let deadline = most_time.and_then(|most| std::time::Instant::now().checked_add(most));
     if threads <= 1 {
         let mut replay = replay;
         simulation::explore::set_deadline(deadline);
         let outcome = work(&order, &mut replay, fixed, samples);
         simulation::explore::set_deadline(None);
-        simulation::explore::set_round_deadline(None);
+        simulation::explore::set_share(None);
         outcome?;
     } else {
         // Values are not shared between threads: each one makes its own
         // fixed stubs and samples (from their source), and replays the
         // calls of its groups.
         let samples_source = simulation::explore::samples::to_source(samples);
-        let queue: Mutex<std::collections::VecDeque<_>> = Mutex::new(
-            groups
-                .into_iter()
-                .map(|g| {
-                    let calls = replay.calls_among(&g);
-                    (g, calls)
-                })
-                .collect(),
-        );
+        let queue: Mutex<std::collections::VecDeque<_>> =
+            Mutex::new(groups.iter().map(|g| (g, replay.calls_among(g))).collect());
         std::thread::scope(|scope| -> Result<()> {
             let mut handles = Vec::new();
             for _ in 0..threads {
@@ -1841,13 +1889,13 @@ fn explore_entries(
                             let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front();
                             let Some((group, calls)) = next else { break };
                             let mut replay = simulation::explore::Replay::from_calls(calls);
-                            outcome = work(&group, &mut replay, &fixed, &samples);
+                            outcome = work(group, &mut replay, &fixed, &samples);
                             if outcome.is_err() {
                                 break;
                             }
                         }
                         simulation::explore::set_deadline(None);
-                        simulation::explore::set_round_deadline(None);
+                        simulation::explore::set_share(None);
                         outcome
                     })?;
                 handles.push(handle);
@@ -1860,16 +1908,17 @@ fn explore_entries(
     }
     // Give the budgets to the entries in order: what was explored past
     // them (by another thread, before it knew) is left out.
-    let (mut explored, mut steps, mut omitted) = (0usize, 0u64, 0usize);
+    let (mut explored, mut steps, mut work, mut omitted) = (0usize, 0u64, 0u64, 0usize);
     let mut explorations = Vec::new();
     for (entry, d) in order
         .iter()
         .zip(done.into_inner().unwrap_or_else(|p| p.into_inner()))
     {
         let out_of_time = match d {
-            Some(Done::Ran(e, s)) if explored < max_functions && steps < MAX_RUN_EXPLORE_STEPS => {
+            Some(Done::Ran(e, s, w)) if within(explored, steps, work) => {
                 explored += usize::from(e.skipped.is_none());
                 steps += s;
+                work += w;
                 explorations.push(*e);
                 continue;
             }
@@ -1883,8 +1932,8 @@ fn explore_entries(
             )
         } else if out_of_time {
             format!(
-                "the {}-second exploration time budget was exhausted (--explore-seconds)",
-                args.explore_seconds
+                "the {} seconds exploration may take were over (--explore-seconds)",
+                args.explore_seconds.saturating_mul(2)
             )
         } else {
             "the run's exploration step budget was exhausted".into()

@@ -319,9 +319,19 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
 /// A simulation value as scenario JSON (the inverse of [`value_of`]).
 /// The value has a finite JSON form: no cycles and nesting of at most 32.
 pub fn representable(v: &Value) -> bool {
-    fn walk(v: &Value, depth: usize, path: &mut Vec<usize>) -> bool {
+    /// Values a form has at most.
+    const MOST: usize = 1_000_000;
+    /// The number of values in the form. `fine`: the depth at which a
+    /// container was met, with that number: one that many others hold would
+    /// be walked again on every way to it.
+    fn walk(
+        v: &Value,
+        depth: usize,
+        path: &mut Vec<usize>,
+        fine: &mut HashMap<usize, (usize, usize)>,
+    ) -> Option<usize> {
         if depth > 32 {
-            return false;
+            return None;
         }
         let (key, children): (Option<usize>, Vec<Value>) = match v {
             Value::List(l) => (
@@ -337,7 +347,7 @@ pub fn representable(v: &Value) -> bool {
                     .collect(),
             ),
             // An attribute the run does not know has no JSON form.
-            Value::Object(o) if o.has_unknown() => return false,
+            Value::Object(o) if o.has_unknown() => return None,
             Value::Object(o) => (
                 Some(Rc::as_ptr(o) as *const u8 as usize),
                 o.attrs.borrow().iter().map(|(_, x)| x.clone()).collect(),
@@ -348,21 +358,37 @@ pub fn representable(v: &Value) -> bool {
                 Some(Rc::as_ptr(items) as *const u8 as usize),
                 items.borrow().clone(),
             ),
-            _ => return true,
+            _ => return Some(1),
         };
         if let Some(k) = key {
             if path.contains(&k) {
-                return false;
+                return None;
+            }
+            if let Some((at, size)) = fine.get(&k)
+                && depth <= *at
+            {
+                return Some(*size);
             }
             path.push(k);
         }
-        let ok = children.iter().all(|c| walk(c, depth + 1, path));
-        if key.is_some() {
-            path.pop();
+        let mut size = Some(1);
+        for c in &children {
+            size = walk(c, depth + 1, path, fine)
+                .and_then(|n| Some(size? + n))
+                .filter(|n| *n <= MOST);
+            if size.is_none() {
+                break;
+            }
         }
-        ok
+        if let Some(k) = key {
+            path.pop();
+            if let Some(size) = size {
+                fine.insert(k, (depth, size));
+            }
+        }
+        size
     }
-    walk(v, 0, &mut Vec::new())
+    walk(v, 0, &mut Vec::new(), &mut HashMap::default()).is_some()
 }
 
 /// The classes a value of the report names: its own, and those of what is
@@ -966,6 +992,20 @@ type Same<'a> = &'a dyn Fn(&str) -> Option<std::rc::Rc<eval::ReadNames>>;
 /// given.
 type SameKept<'a> = (Same<'a>, std::rc::Rc<BTreeSet<eval::CallNumber>>);
 
+thread_local! {
+    static WORK: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What starting a run of one version and comparing it takes, in steps.
+const WORK_OF_RUN: u64 = 100;
+
+/// The work of the runs made so far on this thread, in evaluation steps.
+/// Unlike their time, it is the same on every machine: a step takes about
+/// 2 to 8 microseconds.
+pub fn work() -> u64 {
+    WORK.with(|w| w.get())
+}
+
 fn run_side_once(
     spec: &ScenarioSpec,
     snap: &dyn SimEnv,
@@ -980,7 +1020,9 @@ fn run_side_once(
     // with the run).
     let guarded = guard::guarded(|| {
         let outcome = run_side_unguarded(spec, snap, unchanged, side_inputs, side_stubs, detail);
-        let (_, stop) = crate::languages::python::value::end_run();
+        let (walked, stop) = crate::languages::python::value::end_run();
+        let steps = outcome.as_ref().map_or(0, |o| o.run.steps);
+        WORK.with(|w| w.set(w.get() + WORK_OF_RUN + steps + walked));
         (outcome, stop)
     });
     match guarded {
@@ -1575,20 +1617,18 @@ pub(crate) fn holds_function(v: &Value) -> bool {
 /// of the analyzed code (or from what it wrote into them) counts only when
 /// `opaque` is set.
 fn holds_code(v: &Value, opaque: bool) -> bool {
-    fn walk(v: &Value, opaque: bool, depth: usize, seen: &mut Vec<usize>) -> bool {
+    fn walk(
+        v: &Value,
+        opaque: bool,
+        depth: usize,
+        seen: &mut crate::languages::python::value::Seen,
+    ) -> bool {
         if depth > crate::languages::python::value::MAX_DEPTH
             || !crate::languages::python::value::visit(1)
         {
             return true;
         }
-        let mut key = |p: usize| {
-            if seen.contains(&p) {
-                false
-            } else {
-                seen.push(p);
-                true
-            }
-        };
+        let mut key = |p: usize| seen.first(p);
         match v {
             Value::Func(_) | Value::Coro(_) | Value::Module(_) => true,
             Value::Gen(g) => {
@@ -1631,7 +1671,7 @@ fn holds_code(v: &Value, opaque: bool) -> bool {
             _ => false,
         }
     }
-    walk(v, opaque, 0, &mut Vec::new())
+    walk(v, opaque, 0, &mut Default::default())
 }
 
 /// The attributes two objects of one class from the analyzed code differ
@@ -2283,6 +2323,38 @@ const IMPORT_LIMITS: eval::Limits = eval::Limits {
     max_depth: 60,
 };
 
+/// [`eval::value_at_import`] with [`IMPORT_LIMITS`], kept for the next
+/// cases: a class body may take a hundred milliseconds. What it gives is
+/// only compared, never written to.
+fn kept_at_import(env: &dyn SimEnv, name: &str) -> Option<Option<Value>> {
+    /// Names kept at a time.
+    const MAX_KEPT: usize = 4096;
+    type Kept = HashMap<u64, HashMap<String, Option<Option<Value>>>>;
+    thread_local! {
+        static KEPT: std::cell::RefCell<Kept> = std::cell::RefCell::default();
+    }
+    let version = env.flow().serial();
+    if let Some(v) = KEPT.with(|k| k.borrow().get(&version)?.get(name).cloned()) {
+        // As after computing it.
+        crate::languages::python::watch::reset();
+        crate::languages::python::value::begin_run();
+        return v;
+    }
+    let v = eval::value_at_import(env, name, IMPORT_LIMITS);
+    KEPT.with(|k| {
+        let mut k = k.borrow_mut();
+        // The two versions compared now.
+        let new = !k.contains_key(&version);
+        if new && k.len() >= 2 || k.values().any(|m| m.len() >= MAX_KEPT) {
+            k.clear();
+        }
+        k.entry(version)
+            .or_default()
+            .insert(name.to_owned(), v.clone());
+    });
+    v
+}
+
 /// The first module-level name or class attribute that both versions have
 /// alike once their modules are imported and that the runs left with
 /// different values, with those values.
@@ -2300,7 +2372,7 @@ fn left_in_modules(
         .into_iter()
         .filter(|n| !n.contains('@') && !n.starts_with(eval::CELL_KEY))
         .find_map(|name| {
-            let start = |env| eval::value_at_import(env, name, IMPORT_LIMITS);
+            let start = |env| kept_at_import(env, name);
             let (vb, va) = match (states.0.get(name), states.1.get(name)) {
                 (Some(Some(b)), Some(Some(a))) => (b.clone(), a.clone()),
                 (Some(Some(b)), None) => (b.clone(), start(after)??),
@@ -2731,7 +2803,7 @@ fn paired(
                     // Not known already once the module is imported: whether the
                     // run changed it is not either.
                     .find(|(n, _)| {
-                        eval::value_at_import(env, n, IMPORT_LIMITS)
+                        kept_at_import(env, n)
                             .is_some_and(|v| v.is_none_or(|v| Left::of(v).unknown.is_empty()))
                     })
                     .map(|(n, why)| (n.clone(), why.clone()))
@@ -3167,6 +3239,26 @@ mod tests {
     use crate::languages::python::ParsedModule;
     use crate::languages::python::enums::EnumIndex;
     use ruff_python_ast::{AnyNodeRef, StmtFunctionDef};
+
+    #[test]
+    fn a_json_form_has_no_cycle_and_a_bounded_size() {
+        let twice = |v: Value| Value::list(vec![v.clone(), v]);
+        let nested = |n: usize| (0..n).fold(Value::Int(1), |v, _| twice(v));
+        assert!(representable(&nested(10)));
+        assert!(!representable(&nested(30)), "a billion values");
+        let deep = (0..40).fold(Value::Int(1), |v, _| Value::list(vec![v]));
+        assert!(!representable(&deep));
+        // Met near the top first, and too deep on the other way.
+        let part = (0..20).fold(Value::Int(1), |v, _| Value::list(vec![v]));
+        let below = (0..20).fold(part.clone(), |v, _| Value::list(vec![v]));
+        assert!(!representable(&Value::list(vec![part.clone(), below])));
+        assert!(representable(&Value::list(vec![part.clone(), part])));
+        let own = Value::list(vec![Value::Int(1)]);
+        if let Value::List(l) = &own {
+            l.borrow_mut().push(own.clone());
+        }
+        assert!(!representable(&twice(own)));
+    }
 
     /// A snapshot whose every lookup panics, as a bug in the evaluator
     /// would.

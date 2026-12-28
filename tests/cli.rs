@@ -13894,6 +13894,68 @@ fn threads_and_the_call_graph_cache_do_not_change_the_report() {
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
 }
 
+/// What Explore may do in all is a number of steps, not a time: functions
+/// that use it up leave the same ones out with any number of threads.
+#[test]
+fn a_used_up_budget_leaves_the_same_functions_out() {
+    // A debug build is too slow for the steps of two seconds.
+    if cfg!(debug_assertions) {
+        return;
+    }
+    let module = |start: u32| -> String {
+        (0..12)
+            .map(|i| {
+                format!(
+                    "def f{i}(n: int, m: int):\n    total = {start}\n    for i in range(1500):\n        total = total + i * n % 7 - m\n    return total\n\n\n"
+                )
+            })
+            .collect()
+    };
+    let repo = scenario_repo(&module(0), &module(1));
+    let out = tempfile::tempdir().unwrap();
+    let run = |threads: &str| -> Value {
+        let dir = out.path().join(threads);
+        let flags = [
+            "--base",
+            "HEAD~1",
+            "--comparison",
+            "direct",
+            "--explore",
+            "--explore-seconds",
+            "2",
+            "--explore-threads",
+            threads,
+            "--no-html",
+        ];
+        let result = analyze(&repo, &dir, &flags);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        report(&dir)["explorations"].clone()
+    };
+    let one = run("1");
+    assert_eq!(run("4"), one);
+    let all = one.as_array().unwrap();
+    let left_out = "the run's exploration step budget was exhausted";
+    let skipped = all.iter().filter(|e| e["skipped"] == left_out).count();
+    assert!((1..12).contains(&skipped), "{skipped} of {}", all.len());
+    for e in all.iter().filter(|e| e["skipped"].is_null()) {
+        let cases = e["cases"].as_array().unwrap();
+        assert!(
+            cases.iter().any(|c| c["output_changed"] == true),
+            "{}",
+            e["entry"]
+        );
+        assert!(
+            e["notes"].to_string().contains("this function's share"),
+            "{}",
+            e["notes"]
+        );
+    }
+}
+
 const DICT_AS_OBJECT: &str = r#"def measure(style):
     return style["font_size"] * 2
 

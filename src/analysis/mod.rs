@@ -26,28 +26,42 @@ struct Traversal {
     truncated: bool,
 }
 
-fn callers_in(graph: &SnapshotGraph, targets: &[&str], max_nodes: usize) -> Traversal {
-    let symbols: HashMap<&str, (&str, NodeKind)> = graph
-        .nodes
-        .iter()
-        .map(|n| (n.id.as_str(), (n.symbol.as_str(), n.kind)))
-        .collect();
-    let mut incoming: HashMap<&str, Vec<(&str, Resolution)>> = HashMap::default();
-    for e in graph
-        .edges
-        .iter()
-        .filter(|e| e.kind == crate::model::EdgeKind::Calls)
-    {
-        incoming
-            .entry(e.to.as_str())
-            .or_default()
-            .push((e.from.as_str(), e.resolution));
+/// The call edges of a graph by what they call: found once, and asked for
+/// every changed symbol.
+pub struct Calls<'g> {
+    symbols: HashMap<&'g str, (&'g str, NodeKind)>,
+    incoming: HashMap<&'g str, Vec<(&'g str, Resolution)>>,
+}
+
+impl<'g> Calls<'g> {
+    pub fn of(graph: &'g SnapshotGraph) -> Self {
+        let symbols = graph
+            .nodes
+            .iter()
+            .map(|n| (n.id.as_str(), (n.symbol.as_str(), n.kind)))
+            .collect();
+        let mut incoming: HashMap<&str, Vec<(&str, Resolution)>> = HashMap::default();
+        for e in graph
+            .edges
+            .iter()
+            .filter(|e| e.kind == crate::model::EdgeKind::Calls)
+        {
+            incoming
+                .entry(e.to.as_str())
+                .or_default()
+                .push((e.from.as_str(), e.resolution));
+        }
+        for list in incoming.values_mut() {
+            // Sorted by (caller, resolution): the first entry per caller is its strongest edge.
+            list.sort();
+            list.dedup_by(|later, first| later.0 == first.0);
+        }
+        Calls { symbols, incoming }
     }
-    for list in incoming.values_mut() {
-        // Sorted by (caller, resolution): the first entry per caller is its strongest edge.
-        list.sort();
-        list.dedup_by(|later, first| later.0 == first.0);
-    }
+}
+
+fn callers_in(calls: &Calls, targets: &[&str], max_nodes: usize) -> Traversal {
+    let Calls { symbols, incoming } = calls;
     let mut reached: HashMap<String, Reached> = HashMap::default();
     let mut queue = VecDeque::new();
     for target in targets {
@@ -112,13 +126,9 @@ fn callers_in(graph: &SnapshotGraph, targets: &[&str], max_nodes: usize) -> Trav
 
 /// The functions that call one of the nodes `targets`, directly or not,
 /// with the distance to the nearest.
-pub fn callers_of(
-    graph: &SnapshotGraph,
-    targets: &[&str],
-    max_nodes: usize,
-) -> BTreeMap<String, u32> {
+pub fn callers_of(calls: &Calls, targets: &[&str], max_nodes: usize) -> BTreeMap<String, u32> {
     let mut out: BTreeMap<String, u32> = BTreeMap::new();
-    for (symbol, distance, _, _) in callers_in(graph, targets, max_nodes).callers.into_values() {
+    for (symbol, distance, _, _) in callers_in(calls, targets, max_nodes).callers.into_values() {
         let at = out.entry(symbol).or_insert(distance);
         *at = distance.min(*at);
     }
@@ -127,18 +137,18 @@ pub fn callers_of(
 
 pub fn impact(
     changed_symbol: &str,
-    before: Option<(&SnapshotGraph, &str)>,
-    after: Option<(&SnapshotGraph, &str)>,
+    before: Option<(&Calls, &str)>,
+    after: Option<(&Calls, &str)>,
     max_nodes: usize,
 ) -> Impact {
     let mut merged: BTreeMap<String, Caller> = BTreeMap::new();
     let mut truncated = false;
     // After first, so its path is kept when a caller exists in both.
     for (name, side) in [("after", after), ("before", before)] {
-        let Some((graph, target)) = side else {
+        let Some((calls, target)) = side else {
             continue;
         };
-        let t = callers_in(graph, &[target], max_nodes);
+        let t = callers_in(calls, &[target], max_nodes);
         truncated |= t.truncated;
         for (_, (symbol, distance, resolution, path)) in t.callers {
             let entry = merged.entry(symbol.clone()).or_insert_with(|| Caller {

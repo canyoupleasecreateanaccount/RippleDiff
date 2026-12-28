@@ -1,0 +1,44 @@
+Loops that only something outside ends
+=== base m.py
+import time
+
+
+def wait(client, limit: int, step: int, name: str):
+    seen = 0
+    while True:
+        seen = seen + step
+        if client.state(name) == "done":
+            return seen
+        time.sleep(1)
+
+
+def drain(queue, size: int, mode: str):
+    out = 0
+    while True:
+        item = queue.get()
+        out = (out + 1) % 1000
+        if mode == "none" and size > 3:
+            return out
+=== head m.py
+import time
+
+
+def wait(client, limit: int, step: int, name: str):
+    seen = 0
+    while True:
+        seen = seen + step
+        if client.state(name) == "done":
+            return seen + 1
+        time.sleep(2)
+
+
+def drain(queue, size: int, mode: str):
+    out = 0
+    while True:
+        item = queue.get()
+        out = (out + 1) % 1000
+        if mode == "none" and size > 4:
+            return out + 1
+=== expect
+m.drain: output_changed unknown
+m.wait: output_changed

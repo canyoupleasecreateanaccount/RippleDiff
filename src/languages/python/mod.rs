@@ -180,6 +180,19 @@ pub struct ParsedModule {
     /// Imports read by another module name than the text has.
     pub(crate) rewritten: Vec<Rewrite>,
     compared: std::sync::OnceLock<crate::fast::HashSet<usize>>,
+    pub(crate) names: NameFacts,
+}
+
+/// What runs ask again and again about the names of a module, each found
+/// once.
+#[derive(Default)]
+pub(crate) struct NameFacts {
+    /// The names its functions declare `global`.
+    pub(crate) globals: std::sync::OnceLock<crate::fast::HashSet<String>>,
+    /// The names its statements bind, and whether it has an `import *`.
+    pub(crate) bound: std::sync::OnceLock<(crate::fast::HashSet<String>, bool)>,
+    /// Whether it may bind names its statements do not show.
+    pub(crate) dynamic: std::sync::OnceLock<bool>,
 }
 
 /// An import that names a module of the analyzed code by the path of its
@@ -247,6 +260,7 @@ impl ParsedModule {
     pub(crate) fn rewrite(&mut self, rewritten: Vec<Rewrite>) {
         rewrite(&mut self.ast, &rewritten);
         self.rewritten = rewritten;
+        self.names = NameFacts::default();
     }
 
     pub(crate) fn new(path: String, text: String, parsed: Parsed<ModModule>) -> ParsedModule {
@@ -257,6 +271,7 @@ impl ParsedModule {
             getattr_known: false,
             rewritten: Vec::new(),
             compared: std::sync::OnceLock::new(),
+            names: NameFacts::default(),
             text,
             ast: parsed.into_syntax(),
         }

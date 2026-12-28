@@ -12,8 +12,8 @@ use anyhow::Result;
 
 use super::ran::{Statements, is_known};
 use super::{
-    Exploration, ExploreOptions, SPENT, SimEnv, counts_of, explore_rounds, past_deadline,
-    past_round_deadline,
+    Exploration, ExploreOptions, SPENT, SimEnv, counts_of, explore_rounds, extend_share,
+    past_deadline, share_used_up,
 };
 use crate::languages::python::eval::environ;
 use crate::languages::python::eval::raising::raised_by;
@@ -34,6 +34,14 @@ pub(super) fn finite(ty: Option<&str>) -> bool {
                 .any(|p| t.starts_with(p))
     })
 }
+
+/// The work left for the cases of this module when the function used up its
+/// share before (see [`super::set_share`]).
+const FOR_THE_CHANGE: u64 = 100_000;
+
+/// Cases of a round that is there for the few of them that come to a line
+/// no other did.
+const LOOKING: usize = 16;
 
 /// Exceptions of outside calls tried for the changed `except` clauses, and
 /// cases added for one of them and one statement.
@@ -86,7 +94,7 @@ pub(super) fn the_change(
     best: &mut Exploration,
     options: &ExploreOptions<'_>,
 ) -> Result<()> {
-    if best.skipped.is_some() || best.cases.is_empty() || past_deadline() || past_round_deadline() {
+    if best.skipped.is_some() || best.cases.is_empty() || past_deadline() {
         return Ok(());
     }
     let entry = best.entry.clone();
@@ -97,6 +105,8 @@ pub(super) fn the_change(
     if left.iter().all(BTreeSet::is_empty) {
         return Ok(());
     }
+    // What the changed lines do is what the report is for.
+    extend_share(FOR_THE_CHANGE);
     // What could bring a case to a changed `except` clause, with how the
     // cases that say so were made.
     let mut raises: Vec<(String, bool, bool)> = Vec::new();
@@ -115,7 +125,7 @@ pub(super) fn the_change(
     // With a constructor that goes on after what fails in it, for a method.
     let method = before.is_method(&entry) || after.is_method(&entry);
     for unfinished in [false, true] {
-        if unfinished && (!method || past_deadline() || past_round_deadline()) {
+        if unfinished && (!method || past_deadline() || share_used_up()) {
             break;
         }
         SPENT.with(|s| s.set(0));
@@ -167,7 +177,7 @@ pub(super) fn the_change(
     in_turn.sort_by_key(|(turn, ..)| *turn);
     let mut added = 0;
     for (_, question, any, unfinished) in in_turn.into_iter().take(RAISED) {
-        if past_deadline() || past_round_deadline() {
+        if past_deadline() || share_used_up() {
             break;
         }
         SPENT.with(|s| s.set(0));
@@ -175,6 +185,7 @@ pub(super) fn the_change(
         stubs.insert(question, Value::Bool(true));
         let raising = ExploreOptions {
             fixed_stubs: &stubs,
+            max_cases: options.max_cases.min(LOOKING),
             any_inputs: any,
             untyped_as_objects: any || options.untyped_as_objects,
             unfinished,
@@ -221,7 +232,7 @@ fn with_variables(
         if questions.is_empty()
             || left.iter().all(BTreeSet::is_empty)
             || past_deadline()
-            || past_round_deadline()
+            || share_used_up()
         {
             break;
         }
@@ -231,6 +242,7 @@ fn with_variables(
         stubs.extend(questions.iter().map(|q| (q.clone(), Value::Bool(true))));
         let with_them = ExploreOptions {
             fixed_stubs: &stubs,
+            max_cases: options.max_cases.min(LOOKING),
             preferred: &[],
             ..*options
         };

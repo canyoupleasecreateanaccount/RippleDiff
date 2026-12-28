@@ -158,7 +158,7 @@ fn module_exports(env: &dyn SimEnv, name: &str) -> Option<std::sync::Arc<ModuleE
     }
     let m = env.parsed_module(name)?;
     let found = std::sync::Arc::new(ModuleExports {
-        names: (!binds_dynamically(m)).then(|| module_names(m).0),
+        names: (!binds_dynamically(m)).then(|| module_names(m).0.clone()),
         stars: star_bases(m, name),
     });
     if let Some(mut kept) = kept.and_then(|k| k.write().ok()) {
@@ -305,7 +305,7 @@ fn bound_or_passed(
         let (names, stars) = module_names(parsed);
         let dynamic = dynamic::dynamic(parsed);
         (!dynamic.any).then(|| {
-            let names = names.into_iter().chain(dynamic.names);
+            let names = names.iter().cloned().chain(dynamic.names);
             // A name no identifier can be marks the `*`.
             let star = stars.then(|| "*".to_owned());
             std::sync::Arc::new(names.chain(star).collect::<HashSet<String>>())
@@ -1768,6 +1768,12 @@ impl<'s> Interp<'s> {
         };
         let cached = kind == "cached_property";
         if !cached && kind != "property" {
+            return Ok(None);
+        }
+        // `raise NotImplementedError` in both versions: the object is one of
+        // a class derived from it that gives the value.
+        let same = |s: &str| self.unchanged.as_ref().is_some_and(|u| u(s).is_some());
+        if self.placeholder_function(&symbol) && same(&symbol) {
             return Ok(None);
         }
         if let Some(v) = self.stubs.get(&symbol) {
@@ -25834,7 +25840,7 @@ impl<'s> Interp<'s> {
                 match stmt {
                     Stmt::FunctionDef(d) => {
                         let around = self.binds;
-                        self.binds = global_in(&d.body, self.name);
+                        self.binds = declared_global(&d.body).contains(self.name);
                         walk_stmt(self, stmt);
                         self.binds = around;
                     }
@@ -29805,9 +29811,9 @@ fn module_bindings(module: &ParsedModule) -> Option<HashSet<String>> {
     if dynamic.any {
         return None;
     }
-    let (mut names, star) = module_names(module);
-    names.extend(dynamic.names);
-    (!star).then_some(names)
+    let (names, star) = module_names(module);
+    let all = || names.iter().cloned().chain(dynamic.names).collect();
+    (!star).then(all)
 }
 
 /// `x` of the statement `globals().update(x)`.
@@ -29837,32 +29843,34 @@ fn spread_in_globals(s: &Stmt) -> Option<&Expr> {
 /// Whether the module may bind names in ways its statements do not show
 /// (`globals()`, `exec`, builtins edits).
 fn binds_dynamically(module: &ParsedModule) -> bool {
-    let d = dynamic::dynamic(module);
-    d.any || !d.names.is_empty()
+    *module.names.dynamic.get_or_init(|| {
+        let d = dynamic::dynamic(module);
+        d.any || !d.names.is_empty()
+    })
 }
 
 /// Whether a function of the module sets the module's `name`
 /// (`global name`).
 fn set_by_functions(module: &ParsedModule, name: &str) -> bool {
-    global_in(&module.ast.body, name)
+    let declared = || declared_global(&module.ast.body);
+    module.names.globals.get_or_init(declared).contains(name)
 }
 
-/// Whether one of the statements, or one inside them, is `global name`.
-fn global_in(body: &[Stmt], name: &str) -> bool {
+/// The names of the `global` statements among these and inside them.
+fn declared_global(body: &[Stmt]) -> HashSet<String> {
     use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
-    struct Declared<'n>(&'n str, bool);
-    impl<'a> StatementVisitor<'a> for Declared<'_> {
+    struct Declared(HashSet<String>);
+    impl<'a> StatementVisitor<'a> for Declared {
         fn visit_stmt(&mut self, stmt: &'a Stmt) {
             match stmt {
-                Stmt::Global(g) => self.1 |= g.names.iter().any(|n| n.id.as_str() == self.0),
-                _ if self.1 => {}
+                Stmt::Global(g) => self.0.extend(g.names.iter().map(|n| n.id.to_string())),
                 _ => walk_stmt(self, stmt),
             }
         }
     }
-    let mut d = Declared(name, false);
+    let mut d = Declared(HashSet::default());
     d.visit_body(body);
-    d.1
+    d.0
 }
 
 /// Whether the module may bind `name` (see `module_names`).
@@ -29872,7 +29880,11 @@ fn module_binds(module: &ParsedModule, name: &str) -> bool {
 
 /// Names a module binds by its statements, and whether it also has an
 /// `import *`.
-fn module_names(module: &ParsedModule) -> (HashSet<String>, bool) {
+fn module_names(module: &ParsedModule) -> &(HashSet<String>, bool) {
+    module.names.bound.get_or_init(|| names_bound(module))
+}
+
+fn names_bound(module: &ParsedModule) -> (HashSet<String>, bool) {
     use ruff_python_ast::visitor::{Visitor, walk_except_handler, walk_expr, walk_stmt};
     struct V {
         names: HashSet<String>,

@@ -299,10 +299,6 @@ Left:
   `TypeError` once when the made-up `os.path.isdir` was true, and is a
   branch change only in the 0.9.0 build's cases (the error is told by
   the type, and both versions raise `ValueError` in them).
-- Explore stops rounds at a time limit (`--explore-seconds`), so a
-  loaded machine can end a function's rounds earlier: codex-autoresearch's
-  `status` had 39 changed cases in one run and 10 in another of the same
-  build. `--explore-seconds 0` gives the same results on every run.
 - Arguments of a stubbed call of the analyzed code are not compared (those
   of a call of outside code are): a stub gives both versions the same value
   whatever they pass. Princess-connection-farm's `Jiaohuan.goto_menu` now

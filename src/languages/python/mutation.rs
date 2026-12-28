@@ -715,6 +715,9 @@ struct Analysis<'a, 'c> {
     /// What the function stored where, see [`MutationDetail::kept`]; also
     /// by [`VARIABLE`].
     kept: BTreeMap<String, Kept>,
+    /// The changes followed so far, by whose code makes them: following one
+    /// again finds nothing new until more is kept.
+    followed: BTreeMap<By, HashSet<(String, bool, bool)>>,
     /// See [`MutationDetail::deep`].
     deep: BTreeSet<String>,
     /// Names declared `global`.
@@ -864,6 +867,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
             others: BTreeSet::new(),
             gives: (false, false),
             kept: BTreeMap::new(),
+            followed: BTreeMap::new(),
             deep: BTreeSet::new(),
             globals: BTreeSet::new(),
             stable,
@@ -1278,10 +1282,11 @@ impl<'a, 'c> Analysis<'a, 'c> {
             if !seen.insert(place.clone()) {
                 continue;
             }
-            let kept = self.kept.entry(place.clone()).or_default();
-            kept.inside
-                .extend(refs.iter().filter(|r| **r != place).cloned());
-            todo.extend(kept.direct.iter().cloned());
+            let others = refs.iter().filter(|r| **r != place).cloned();
+            self.keep(place.clone(), |kept| {
+                kept.inside.extend(others);
+                todo.extend(kept.direct.iter().cloned());
+            });
         }
     }
 
@@ -1310,12 +1315,13 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 && (self.given_to(c, symbol, offset, param))
                     .is_none_or(|g| g.iter().all(|e| self.stable_name(e).is_some()));
             for place in self.refs_of_callee(c, symbol, offset, &of) {
-                let kept = self.kept.entry(place).or_default();
-                match exact {
-                    true => kept.direct.extend(direct.iter().cloned()),
-                    false => inside.extend(direct.iter().cloned()),
-                }
-                kept.inside.extend(inside.iter().cloned());
+                self.keep(place, |kept| {
+                    match exact {
+                        true => kept.direct.extend(direct.iter().cloned()),
+                        false => inside.extend(direct.iter().cloned()),
+                    }
+                    kept.inside.extend(inside.iter().cloned());
+                });
             }
         }
     }
@@ -1429,7 +1435,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
         }
         let mut todo: Vec<(String, bool, bool)> =
             places.into_iter().map(|(p, all)| (p, all, now)).collect();
-        let mut seen = BTreeSet::new();
+        let mut seen = std::mem::take(self.followed.entry(self.by).or_default());
         while let Some(at) = todo.pop() {
             if !seen.insert(at.clone()) {
                 continue;
@@ -1471,6 +1477,17 @@ impl<'a, 'c> Analysis<'a, 'c> {
             if !itself {
                 self.deep.insert(place);
             }
+        }
+        self.followed.insert(self.by, seen);
+    }
+
+    /// Keeps in `place` more of what `add` puts there.
+    fn keep(&mut self, place: String, add: impl FnOnce(&mut Kept)) {
+        let kept = self.kept.entry(place).or_default();
+        let had = kept.direct.len() + kept.inside.len();
+        add(kept);
+        if kept.direct.len() + kept.inside.len() > had {
+            self.followed.clear();
         }
     }
 
@@ -1682,7 +1699,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
                 .filter(|r| **r != place)
                 .cloned()
                 .collect::<Vec<_>>();
-            self.kept.entry(place).or_default().direct.extend(others);
+            self.keep(place, |kept| kept.direct.extend(others));
         }
     }
 

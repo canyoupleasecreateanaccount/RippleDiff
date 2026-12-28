@@ -1007,20 +1007,29 @@ from an object Explore made up for an input (`dep.page`) is no
 difference, and an object that keeps the one it belongs to
 (`AddHashes(self)`) differs only in what else it holds.
 
-Explore spends at most `--explore-seconds` (default 60) in all: when the
-time is up, no new function or stub round starts and the functions left
-are listed as skipped with that reason. Each function's stub rounds also
-stop once it has used twice its share of the time left, so that one slow
-function leaves time for the others. The round that answers the open
-questions (see "Values from outside the analyzed code") keeps a part of
-that time: no stub round starts that would leave none for it, and once the
-time is up it leaves out the cases it has not answered, at least 16 later,
-with a note that says how many. These two time limits are the only
-part of Explore that depends on the machine: with `--explore-seconds 0`
-only the step limits apply, and two runs on the same commit give the same
-results, however many threads Explore runs on. A CI job that compares
-reports between runs should use it (and expect a slower run on large
-changes).
+Explore hands out the work of about `--explore-seconds` (default 60) of
+one core, counted in evaluation steps and not in time, so that two runs
+on the same commits give the same results on a fast and on a busy
+machine, however many threads Explore runs on. Each function that will
+be run gets twice its share of what is left for its group (the functions
+that pass inputs to each other; what quick ones leave goes to the next
+of the group), a changed function and its direct callers a larger least
+share than those farther away, and starts no new stub round once it is
+used up, so that one slow function leaves work for the others. The first
+cases of a round run however long they take; when all functions together
+took twice what was handed out, the rest are listed as skipped. The
+round that answers the open questions (see "Values from outside the
+analyzed code") keeps a part of the share: no stub round starts that
+would leave none for it, and once the share is used up it leaves out the
+cases it has not answered, at least 8 later (4 when they take much more
+than the share), with a note that says how many. It also ends when the
+first cases it answers all run out of steps, as in a loop that only
+something outside would end. When no case came to a changed line, the
+search for inputs that do has a share of its own.
+One limit depends on the machine: after twice `--explore-seconds` no new
+function or stub round starts, and the functions left are listed as
+skipped with that reason. `--explore-seconds 0` lifts both limits; only
+those on steps and cases are left (expect a slower run on large changes).
 
 A round of cases stops early when at least 8 cases ran, every value of
 every dimension and every pair of values of two dimensions was in one of

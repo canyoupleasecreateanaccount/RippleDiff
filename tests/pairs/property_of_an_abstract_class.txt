@@ -1,0 +1,90 @@
+An object of an abstract class is one of a class that derives from it
+=== base m.py
+from abc import ABC, abstractmethod
+
+
+class Portal(ABC):
+    def __init__(self, driver):
+        self.driver = driver
+
+    @property
+    @abstractmethod
+    def page(self):
+        raise NotImplementedError
+
+    @abstractmethod
+    def title(self, n):
+        raise NotImplementedError
+
+
+class Lever(Portal):
+    def __init__(self, driver, limit: int):
+        super().__init__(driver)
+        self.limit = limit
+
+    @property
+    def page(self):
+        return self.limit + 1
+
+    def title(self, n):
+        return f"lever {n}"
+
+
+class Applier:
+    def __init__(self, portal: Portal, folder: str):
+        self.portal = portal
+        self.folder = folder
+
+    def apply(self, n: int):
+        return self.folder, self.portal.title(n)
+
+
+def first(portal: Portal, n: int):
+    return portal.title(n)
+=== head m.py
+from abc import ABC, abstractmethod
+
+
+class Portal(ABC):
+    def __init__(self, driver):
+        self.driver = driver
+
+    @property
+    @abstractmethod
+    def page(self):
+        raise NotImplementedError
+
+    @abstractmethod
+    def title(self, n):
+        raise NotImplementedError
+
+
+class Lever(Portal):
+    def __init__(self, driver, limit: int):
+        super().__init__(driver)
+        self.limit = limit
+
+    @property
+    def page(self):
+        return self.limit + 1
+
+    def title(self, n):
+        return f"lever {n}"
+
+
+class Applier:
+    def __init__(self, portal: Portal, folder: str):
+        self.page = portal.page
+        self.portal = portal
+        self.folder = folder
+
+    def apply(self, n: int):
+        return self.folder, self.page, self.portal.title(n)
+
+
+def first(portal: Portal, n: int):
+    return portal.title(n + 1)
+=== expect
+m.Applier.__init__: same
+m.Applier.apply: output_changed
+m.first: output_changed

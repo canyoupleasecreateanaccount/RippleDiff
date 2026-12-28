@@ -2325,6 +2325,17 @@ impl Value {
     /// already being compared counts as equal (the rest of the comparison
     /// decides), so cyclic values compare structurally and in linear time.
     pub fn same(&self, other: &Value) -> bool {
+        // Values that hold no others need no record of the pairs met.
+        let plain = match (self, other) {
+            (Value::None, Value::None) => Some(true),
+            (Value::Int(a), Value::Int(b)) => Some(a == b),
+            (Value::Bool(a), Value::Bool(b)) => Some(a == b),
+            (Value::Str(a), Value::Str(b)) => Some(a == b),
+            _ => None,
+        };
+        if let Some(same) = plain {
+            return visit(1) && same;
+        }
         self.same_at(other, 0, &mut HashSet::default())
     }
 
@@ -3255,6 +3266,32 @@ pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
     Flow::Value(int_value(r))
 }
 
+/// The objects a walk through values has met: a list while they are few, as
+/// in most walks, then a set.
+#[derive(Default)]
+pub struct Seen {
+    few: Vec<usize>,
+    many: Option<HashSet<usize>>,
+}
+
+impl Seen {
+    /// Whether the object at the address `p` is met for the first time.
+    pub fn first(&mut self, p: usize) -> bool {
+        const FEW: usize = 32;
+        if let Some(many) = &mut self.many {
+            return many.insert(p);
+        }
+        if self.few.contains(&p) {
+            return false;
+        }
+        self.few.push(p);
+        if self.few.len() > FEW {
+            self.many = Some(self.few.drain(..).collect());
+        }
+        true
+    }
+}
+
 /// Whether a value holds an object with an attribute the run does not know.
 pub fn holds_unknown_attr(v: &Value) -> bool {
     first_unknown_attr(v).is_some()
@@ -3265,11 +3302,11 @@ pub fn first_unknown_attr(v: &Value) -> Option<String> {
     fn any<'a>(
         items: impl IntoIterator<Item = &'a Value>,
         depth: usize,
-        seen: &mut Vec<usize>,
+        seen: &mut Seen,
     ) -> Option<String> {
         items.into_iter().find_map(|x| walk(x, depth + 1, seen))
     }
-    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> Option<String> {
+    fn walk(v: &Value, depth: usize, seen: &mut Seen) -> Option<String> {
         if depth > MAX_DEPTH {
             too_deep();
             return Some("the value is nested too deeply".into());
@@ -3283,11 +3320,8 @@ pub fn first_unknown_attr(v: &Value) -> Option<String> {
             Value::Dict(d) => Some(Rc::as_ptr(d) as *const u8 as usize),
             _ => None,
         };
-        if let Some(p) = place {
-            if seen.contains(&p) {
-                return None;
-            }
-            seen.push(p);
+        if place.is_some_and(|p| !seen.first(p)) {
+            return None;
         }
         match v {
             Value::Object(o) => match o.first_unknown() {
@@ -3306,7 +3340,7 @@ pub fn first_unknown_attr(v: &Value) -> Option<String> {
             _ => None,
         }
     }
-    walk(v, 0, &mut Vec::new())
+    walk(v, 0, &mut Seen::default())
 }
 
 /// Why some of what `v`, held by `root`, holds is not known: the state of a
@@ -4172,18 +4206,11 @@ pub fn is_outside_dict(o: &Object) -> bool {
 /// The values from outside the analyzed code that `v` holds (itself, or
 /// in its items and attributes), each once; not those read from them.
 pub fn held_externals(v: &Value) -> Vec<Value> {
-    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>, out: &mut Vec<Value>) {
+    fn walk(v: &Value, depth: usize, seen: &mut Seen, out: &mut Vec<Value>) {
         if depth > 32 {
             return;
         }
-        let mut first = |p: usize| {
-            if seen.contains(&p) {
-                false
-            } else {
-                seen.push(p);
-                true
-            }
-        };
+        let mut first = |p: usize| seen.first(p);
         match v {
             Value::Object(o) => {
                 if !first(Rc::as_ptr(o) as *const u8 as usize) {
@@ -4232,7 +4259,7 @@ pub fn held_externals(v: &Value) -> Vec<Value> {
         }
     }
     let mut out = Vec::new();
-    walk(v, 0, &mut Vec::new(), &mut out);
+    walk(v, 0, &mut Seen::default(), &mut out);
     out
 }
 
@@ -4253,18 +4280,11 @@ pub fn holds_text_of(v: &Value, text: &str) -> bool {
 
 /// Whether a value is or holds an external value.
 pub fn holds_external(v: &Value) -> bool {
-    fn walk(v: &Value, depth: usize, seen: &mut Vec<usize>) -> bool {
+    fn walk(v: &Value, depth: usize, seen: &mut Seen) -> bool {
         if depth > 32 {
             return true;
         }
-        let mut first = |p: usize| {
-            if seen.contains(&p) {
-                false
-            } else {
-                seen.push(p);
-                true
-            }
-        };
+        let mut first = |p: usize| seen.first(p);
         match v {
             Value::Object(o) => {
                 is_external(&o.class)
@@ -4291,7 +4311,7 @@ pub fn holds_external(v: &Value) -> bool {
             _ => false,
         }
     }
-    walk(v, 0, &mut Vec::new())
+    walk(v, 0, &mut Seen::default())
 }
 
 /// How two results that may hold external values compare: `Some(true)`
@@ -9323,6 +9343,15 @@ pub fn is_str_method(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn objects_met_are_remembered_whether_few_or_many() {
+        let mut seen = Seen::default();
+        for p in 0..100 {
+            assert!(seen.first(p));
+            assert!(!seen.first(p) && !seen.first(p / 2));
+        }
+    }
 
     #[test]
     fn generators_end_alike_whatever_the_message() {

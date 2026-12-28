@@ -121,7 +121,7 @@ Exit codes: `0` report written (the analysis may be partial, see `completeness`)
 
 - Python only; other languages are planned through adapters.
 - Dynamic dispatch, `getattr` with computed names, dynamic imports and calls outside the snapshot are unresolved or external, never guessed.
-- Explore tries a limited number of generated inputs. "Unchanged" means that no tried input showed a difference, not that there is none; the report says how many of the changed statements the inputs ran, and which lines none of them came to. By default it runs at most 100 functions for 60 seconds, the nearest to the change first, and lists the others as not run (`--explore-functions`, `--explore-seconds`). On 1,158 of 3,767 pilot commits more functions than that were in reach.
+- Explore tries a limited number of generated inputs. "Unchanged" means that no tried input showed a difference, not that there is none; the report says how many of the changed statements the inputs ran, and which lines none of them came to. By default it runs at most 100 functions, the nearest to the change first, with the work of about 60 seconds of one core, and lists the others as not run (`--explore-functions`, `--explore-seconds`). On 1,158 of 3,767 pilot commits more functions than that were in reach.
 - When Explore cannot build the object a method needs (its constructor fails on every made-up value), the method is not compared.
 - A file nested deeper than 200 levels (brackets, blocks or one chain of operators) is skipped with diagnostic `RD103`; Python itself stops at 200 brackets.
 - In a partial clone the files of both commits must be in the local store: RippleDiff never fetches and names the fetch to run.

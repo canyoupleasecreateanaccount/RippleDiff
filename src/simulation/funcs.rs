@@ -816,6 +816,9 @@ impl<'a> Cx<'a> {
             dynamic: false,
             members: BTreeSet::new(),
             facts: Facts::of(before, after),
+            quick: false,
+            sure: false,
+            asked: BTreeSet::new(),
             cells: BTreeMap::new(),
             around: BTreeSet::new(),
         }
@@ -830,12 +833,44 @@ pub fn unchanged(
     after: &dyn SimEnv,
     symbol: &str,
 ) -> Option<Rc<eval::ReadNames>> {
+    whole(before, after, symbol).unchanged.clone()
+}
+
+/// What is known of a function and all it calls and reads, before any run.
+struct Whole {
+    /// See [`unchanged`].
+    unchanged: Option<Rc<eval::ReadNames>>,
+    /// The changed function or class among them, whatever a run leaves in
+    /// the names of the modules.
+    changed: Option<Cause>,
+    /// All of it is the same, when the runs left the same in what `asked`
+    /// holds.
+    same: Option<Same>,
+}
+
+/// What finding code the same came to.
+struct Same {
+    /// The names of modules whose value counted.
+    asked: BTreeSet<String>,
+    checked: BTreeSet<String>,
+    members: BTreeSet<code::Member>,
+    described: bool,
+    introspects: bool,
+    dynamic: bool,
+}
+
+fn whole(before: &dyn SimEnv, after: &dyn SimEnv, symbol: &str) -> Rc<Whole> {
     let none = State::default();
     let facts = Facts::of(before, after);
-    facts.unchanged.get(symbol.to_owned(), |f| {
+    facts.code.get(symbol.to_owned(), |f| {
         let mut cx = Cx::new(before, after, (&none, &none));
-        if !cx.code_unchanged(f) || cx.dynamic {
-            return None;
+        if !cx.code_unchanged(f) {
+            let changed = cx.cause.filter(|_| cx.sure);
+            return Rc::new(Whole {
+                unchanged: None,
+                changed,
+                same: None,
+            });
         }
         let mut out = eval::ReadNames::default();
         for f in &cx.checked {
@@ -844,7 +879,18 @@ pub fn unchanged(
                 out.open |= side.open;
             }
         }
-        Some(Rc::new(out))
+        Rc::new(Whole {
+            unchanged: (!cx.dynamic).then(|| Rc::new(out)),
+            changed: None,
+            same: Some(Same {
+                asked: cx.asked,
+                checked: cx.checked,
+                members: cx.members,
+                described: cx.described,
+                introspects: cx.introspects,
+                dynamic: cx.dynamic,
+            }),
+        })
     })
 }
 
@@ -858,6 +904,14 @@ struct Cx<'a> {
     classes: BTreeSet<String>,
     /// Classes found changed (without a receiver).
     classes_failed: BTreeMap<String, Option<Cause>>,
+    /// Whether only a yes or no is asked for and not why: what was found
+    /// changed is kept for the next question, about another function.
+    quick: bool,
+    /// Whether the last failure is the text of a function or a class, which
+    /// no value a run leaves can make up for.
+    sure: bool,
+    /// The names of modules whose value counted for the code.
+    asked: BTreeSet<String>,
     /// Functions found changed (without a receiver): a class's methods and
     /// the functions they call are asked about again and again.
     failed: BTreeMap<String, Option<Cause>>,
@@ -1758,7 +1812,7 @@ impl Cx<'_> {
                     (Some(Value::Object(o)), Some(Value::Object(p))) => {
                         self.code_unchanged_on(&f.symbol, Some((o, p)))
                     }
-                    _ => self.code_unchanged(&f.symbol),
+                    _ => self.code_unchanged_once(&f.symbol),
                 },
                 (Some((c1, s1, e1)), Some((c2, s2, e2))) => {
                     let text = lambda_text(self.before, c1, *s1, *e1);
@@ -2043,6 +2097,35 @@ impl Cx<'_> {
         same
     }
 
+    /// `code_unchanged`, found once for all cases when what the runs left
+    /// does not count.
+    fn code_unchanged_once(&mut self, symbol: &str) -> bool {
+        let whole = whole(self.before, self.after, symbol);
+        if whole.changed.is_some() {
+            self.cause.clone_from(&whole.changed);
+            return false;
+        }
+        if let Some(same) = &whole.same
+            && !((self.described || same.described) && (self.introspects || same.introspects))
+        {
+            // What the runs left in the others is the same.
+            let cause = self.cause.clone();
+            let states = self.states;
+            let left =
+                |name: &&String| states.0.contains_key(*name) || states.1.contains_key(*name);
+            if same.asked.iter().filter(left).all(|n| self.same_state(n)) {
+                self.checked.extend(same.checked.iter().cloned());
+                self.members.extend(same.members.iter().cloned());
+                self.described |= same.described;
+                self.introspects |= same.introspects;
+                self.dynamic |= same.dynamic;
+                return true;
+            }
+            self.cause = cause;
+        }
+        self.code_unchanged(symbol)
+    }
+
     /// `code_unchanged` for a method bound to `receivers` (the before and
     /// the after object): a call of a method of an attribute of its
     /// receiver that holds a value from outside the analyzed code
@@ -2053,12 +2136,51 @@ impl Cx<'_> {
         symbol: &str,
         receivers: Option<(&value::Object, &value::Object)>,
     ) -> bool {
+        // Through which function the walk came to each one.
+        let mut from: HashMap<String, String> = HashMap::default();
+        let mut now = symbol.to_owned();
+        let same = self.walk_code(symbol, receivers, &mut now, &mut from);
+        // All on the way to the changed one lead to it.
+        if !same && self.quick && !(self.described && self.introspects) {
+            let mut changed = self.facts.changed.borrow_mut();
+            let mut next = Some(now);
+            while let Some(s) = next {
+                next = from.remove(&s);
+                changed.insert(s);
+            }
+        }
+        same
+    }
+
+    /// See [`Cx::code_unchanged_on`]: `now` is the function being looked at
+    /// and `from`, for a quick question, the one that led to each.
+    fn walk_code(
+        &mut self,
+        symbol: &str,
+        receivers: Option<(&value::Object, &value::Object)>,
+        now: &mut String,
+        from: &mut HashMap<String, String>,
+    ) -> bool {
         let mut todo = vec![symbol.to_owned()];
         let mut seen = BTreeSet::new();
         let mut by_receiver = false;
-        while let Some(s) = todo.pop() {
+        let mut known = 0;
+        loop {
+            if self.quick {
+                for s in todo.iter().skip(known) {
+                    if s != now && s != symbol && !from.contains_key(s) {
+                        from.insert(s.clone(), now.clone());
+                    }
+                }
+            }
+            let Some(s) = todo.pop() else { break };
+            known = todo.len();
             if self.checked.contains(&s) || !seen.insert(s.clone()) {
                 continue;
+            }
+            now.clone_from(&s);
+            if self.quick && self.facts.changed.borrow().contains(&s) {
+                return false;
             }
             // Found changed before (the receiver only matters for `symbol`).
             if (receivers.is_none() || s != symbol)
@@ -2073,6 +2195,7 @@ impl Cx<'_> {
                 Code::Described => self.described = true,
                 Code::Changed => {
                     self.cause = Some(Cause::Changed(s.clone()));
+                    self.sure = true;
                     return false;
                 }
             }
@@ -2140,7 +2263,7 @@ impl Cx<'_> {
                     .check_names(&side.reads, &mut todo)
                     .and_then(|()| self.check_names(&side.decorators, &mut todo));
                 if let Err(full) = checked {
-                    if self.cause.is_none() {
+                    if self.cause.is_none() && !self.quick {
                         self.cause = Some(self.read_cause(&s, &full));
                     }
                     return false;
@@ -2216,6 +2339,8 @@ impl Cx<'_> {
                 !self.classes_failed.contains_key(&key)
             };
             if !same {
+                self.sure = false;
+                self.asked.insert(full.to_owned());
                 let left = |s: &State| matches!(s.get(full), Some(Some(_)));
                 let both = left(self.states.0) && left(self.states.1);
                 return if both && self.same_state(full) {
@@ -2299,6 +2424,7 @@ impl Cx<'_> {
         {
             return Name::Ok;
         }
+        self.sure = false;
         // An immutable value computed at import time from the same source
         // (`_re_type = type(re.compile(""))`, `WORD = re.compile(...)`).
         if let (Some(tb), Some(ta)) = (
@@ -2372,8 +2498,11 @@ impl Cx<'_> {
             || a.module_changed.contains(full)
         {
             // Neither run used it: what the import gave it.
+            self.asked.insert(full.to_owned());
             let untouched = !self.states.0.contains_key(full) && !self.states.1.contains_key(full);
-            return match untouched && self.bound_alike(full) {
+            let same = untouched && self.bound_alike(full);
+            self.sure = false;
+            return match same {
                 true => Name::Ok,
                 false => Name::Unsafe,
             };
@@ -2381,6 +2510,7 @@ impl Cx<'_> {
         if self.bound_alike(full) {
             return Name::Ok;
         }
+        self.sure = false;
         match (b.constant(full), a.constant(full)) {
             (Some(x), Some(y)) if x.same(&y) && !holds_code(&x) => Name::Ok,
             (None, None) => {
@@ -2425,6 +2555,7 @@ impl Cx<'_> {
         let Some((module, name)) = full.rsplit_once('.') else {
             return false;
         };
+        self.asked.insert(full.to_owned());
         let by = format!("{module}.__getattr__");
         [self.before, self.after].into_iter().all(|env| {
             eval::bound_as(env, module, name).is_none()
@@ -2445,6 +2576,7 @@ impl Cx<'_> {
             return false;
         };
         // What a run did with a value that can change.
+        self.asked.insert(full.to_owned());
         let (b, a) = self.states;
         let plain = |v: &Option<Value>| match v {
             None | Some(Value::List(_) | Value::Dict(_) | Value::Set(..) | Value::Gen(_)) => false,
@@ -2532,6 +2664,7 @@ impl Cx<'_> {
     /// they left equal values in it, or neither used it and the same code
     /// gives it its value at import.
     fn same_state(&mut self, full: &str) -> bool {
+        self.asked.insert(full.to_owned());
         let (b, a) = self.states;
         match (b.get(full), a.get(full)) {
             (Some(Some(x)), Some(Some(y))) => {
@@ -2698,6 +2831,7 @@ impl Cx<'_> {
         self.described |= code == Code::Described;
         let same = if code == Code::Changed {
             self.cause = Some(Cause::Changed(format!("the class {full}")));
+            self.sure = true;
             Some(false)
         } else if !self.same_import_changes(full) {
             self.cause = Some(self.import_change(full));
@@ -2877,6 +3011,7 @@ impl Cx<'_> {
         };
         if !self.same_definition(class) {
             self.cause = Some(Cause::Changed(format!("the class {class}")));
+            self.sure = true;
             return false;
         }
         let differs = std::iter::once(class)

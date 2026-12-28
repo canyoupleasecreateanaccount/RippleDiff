@@ -602,7 +602,7 @@ fn counts_at_the_end_of_the_int_range() {
         ("2 ** M", "UNKNOWN this power is outside the subset"),
         (
             "timedelta(days=M)",
-            "ERROR OverflowError: days=1000000000; must have magnitude <= 999999999",
+            "ERROR OverflowError: Python int too large to convert to C int",
         ),
         (
             "Counter(a=M) + Counter(a=1)",

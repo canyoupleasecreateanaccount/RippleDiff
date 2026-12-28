@@ -37,6 +37,7 @@ mod decimals;
 mod dispatching;
 mod dynamic;
 mod func_attrs;
+mod global_names;
 mod held;
 mod inputs;
 mod iobuf;
@@ -51,8 +52,10 @@ mod places;
 pub mod raising;
 mod re_calls;
 mod rebinding;
+mod shell;
 mod signature;
 mod stdlib;
+mod timedelta;
 pub mod unfinished;
 pub use re_calls::RE_CALLS;
 pub use stdlib::{COLLECTION_CALLS, PURE_STDLIB_CALLS};
@@ -606,6 +609,15 @@ pub struct RunResult {
     pub given_unknown: BTreeMap<String, String>,
     /// Outside code was called and the log does not show it.
     pub unlogged_calls: bool,
+    /// The calls of a constructor of a base class outside the analyzed code
+    /// (`super().__init__(...)`), which `external_log` leaves out, each with
+    /// how many entries that log had then.
+    pub outside_inits: Vec<(usize, Value)>,
+    /// Outside code was called and neither of the two logs shows it.
+    pub unplaced_calls: bool,
+    /// The run ended with an exception a `raise` of the analyzed code
+    /// made, outside any `except` block.
+    pub own_raise: bool,
     /// With the answers of this run a module of the analyzed code cannot be
     /// imported: there is no such run.
     pub impossible: bool,
@@ -924,6 +936,14 @@ pub struct Interp<'s> {
     stop_around: Vec<Val>,
     /// See [`RunResult::unlogged_calls`].
     unlogged_calls: bool,
+    /// See [`RunResult::outside_inits`].
+    outside_inits: Vec<(usize, Value)>,
+    /// See [`RunResult::unplaced_calls`].
+    unplaced_calls: bool,
+    /// How many `except` blocks are running.
+    handlers: usize,
+    /// The last exception a `raise` made outside any of them.
+    own_raise: Option<(String, String)>,
     /// What objects of the analyzed code inherit from a base class outside
     /// it, by object and attribute: every read gives the same value. The
     /// object is kept so that its address stays its own.
@@ -3913,6 +3933,10 @@ impl<'s> Interp<'s> {
             body_ran: false,
             stop_around: Vec::new(),
             unlogged_calls: false,
+            outside_inits: Vec::new(),
+            unplaced_calls: false,
+            handlers: 0,
+            own_raise: None,
             inherited: HashMap::default(),
             decorated_objects: HashMap::default(),
             decorating: Vec::new(),
@@ -4233,6 +4257,10 @@ impl<'s> Interp<'s> {
         {
             self.external_log_full = true;
         }
+        let own_raise = match (&result, &self.own_raise) {
+            (Err(Abort::Raise { exc, msg }), Some((e, m))) => e == exc && m == msg,
+            _ => false,
+        };
         RunResult {
             result,
             result_repr,
@@ -4261,6 +4289,9 @@ impl<'s> Interp<'s> {
             stopped: self.stopped,
             given_unknown: self.given_unknown,
             unlogged_calls: self.unlogged_calls,
+            outside_inits: self.outside_inits,
+            unplaced_calls: self.unplaced_calls,
+            own_raise,
             changed_given: self.changed_given,
             impossible: self.impossible,
             steps: self.steps + walked / 32,
@@ -5990,14 +6021,27 @@ impl<'s> Interp<'s> {
         kwargs: Vec<(String, Val)>,
     ) -> Val {
         let mut known = Vec::new();
-        for a in args {
-            known.push(a?);
+        for a in &args {
+            known.push(a.clone()?);
         }
-        for (k, v) in kwargs {
-            known.push(Value::tuple(vec![Value::str(&k), v?]));
+        for (k, v) in &kwargs {
+            known.push(Value::tuple(vec![Value::str(k), v.clone()?]));
+        }
+        // Kept beside the log of outside values: it gives none.
+        const KEPT: usize = 256;
+        if self.outside_inits.len() < KEPT {
+            let call = format!("{base}.__init__({})", arguments_text(&args, &kwargs));
+            let entry = value::external_named(&call, &format!("{base}.__init__()"));
+            if known.iter().any(|v| !value::described_by_text(v)) {
+                value::set_opaque_args(&entry, value::as_given(known.clone()));
+            }
+            self.outside_inits.push((self.external_log.len(), entry));
+        } else {
+            self.unplaced_calls = true;
         }
         value::note_outside_init(o, base, known);
-        self.external_note();
+        self.unlogged_calls = true;
+        self.external_called();
         self.notes.insert(
             "calls outside the analyzed code are assumed not to change the objects passed to them"
                 .into(),
@@ -6666,9 +6710,23 @@ impl<'s> Interp<'s> {
             let cwd = match self.stubs.get("os.getcwd") {
                 Some(Value::Str(c)) => c.to_string(),
                 _ => {
-                    return Ok(self.unknown(
-                        "os.path.abspath of a relative path reads the working directory; stub os.getcwd to supply a value",
-                    ));
+                    // The working directory is a value from outside, the
+                    // same in both versions.
+                    let Value::Str(rest) =
+                        stdlib::posix_path("normpath", &[Value::Str(p.clone())])?
+                    else {
+                        return Ok(None);
+                    };
+                    let Some(cwd) = self.external_call("os.getcwd", &[], &[]) else {
+                        return Ok(None);
+                    };
+                    return Ok(match &*rest {
+                        "." => Some(cwd),
+                        above if above.split('/').next() == Some("..") => {
+                            self.external_text(name, args.to_vec())
+                        }
+                        below => self.text_of(vec![cwd, Value::str(&format!("/{below}"))]),
+                    });
                 }
             };
             self.stub_read(place, "os.getcwd");
@@ -7052,7 +7110,7 @@ impl<'s> Interp<'s> {
 
     /// Whether `note_lookup` takes a lookup of `k`.
     fn wants_lookup(&self, k: &Value) -> bool {
-        const MOST: usize = 8;
+        const MOST: usize = 12;
         self.importing == 0
             && self.lookups.len() < MOST
             && matches!(
@@ -7086,6 +7144,31 @@ impl<'s> Interp<'s> {
                 keys,
             });
         }
+    }
+
+    /// [`Interp::note_lookup`] of an attribute read by a name the code has
+    /// as a value (`getattr(self, f"do_{action}")`).
+    fn note_name(&mut self, of: &Value, name: &str, found: bool) {
+        let key = Value::str(name);
+        if is_dunder(name) || !self.wants_lookup(&key) {
+            return;
+        }
+        let names = match of {
+            _ if found => None,
+            Value::Module(m) => {
+                let module = self.snap.parsed_module(m);
+                let names = module.and_then(|m| self.bindings_of(m));
+                names.map(|n| {
+                    let mut names: Vec<String> = n.iter().cloned().collect();
+                    names.sort();
+                    names
+                })
+            }
+            _ => self.names_of(of),
+        };
+        let names = names.into_iter().flatten().filter(|n| !is_dunder(n));
+        let keys: Vec<Value> = names.map(|n| Value::str(&n)).collect();
+        self.note_lookup(&key, found, keys.iter());
     }
 
     fn find_key(&mut self, d: &value::DictObj, k: &Value) -> Result<Option<usize>, Flow> {
@@ -7793,6 +7876,7 @@ impl<'s> Interp<'s> {
     /// outside values does not have this one.
     fn external_note(&mut self) {
         self.unlogged_calls = true;
+        self.unplaced_calls = true;
         self.external_called();
     }
 
@@ -11659,6 +11743,16 @@ impl<'s> Interp<'s> {
                     // that may be stale, unless the call was to a function
                     // that cannot change such state.
                     self.contained_unknown = false;
+                    // `super()` alone, meant as a call of the constructor
+                    // above: it makes an object nothing uses.
+                    if let Expr::Call(c) = s.value.as_ref()
+                        && c.arguments.is_empty()
+                        && matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "super")
+                        && !shadowed(f, "super")
+                        && self.super_order(f, "__init__").is_some()
+                    {
+                        return Ok(Ctl::Normal);
+                    }
                     let v = self.eval(f, &s.value, depth)?;
                     // `await f(x)` ends where `f(x)` does.
                     let call = match s.value.as_ref() {
@@ -12050,6 +12144,9 @@ impl<'s> Interp<'s> {
                             let obj = args.map(|a| value::exception_with_args("AssertionError", a));
                             let msg = msg.unwrap_or_default();
                             self.user_raise = Some(("AssertionError".into(), msg.clone(), obj));
+                            if self.handlers == 0 {
+                                self.own_raise = Some(("AssertionError".into(), msg.clone()));
+                            }
                             return Err(Abort::Raise {
                                 exc: "AssertionError".into(),
                                 msg,
@@ -12363,7 +12460,9 @@ impl<'s> Interp<'s> {
                                         self.bind_local(f, name.id.as_str(), bound.clone());
                                     }
                                     let saved = f.handling.replace((exc, msg, bound));
+                                    self.handlers += 1;
                                     let r = self.block(f, &h.body, depth);
+                                    self.handlers -= 1;
                                     f.handling = saved;
                                     // Python deletes the `as` name when the
                                     // handler ends.
@@ -12639,6 +12738,9 @@ impl<'s> Interp<'s> {
                         ),
                     };
                     self.user_raise = msg_known.then(|| (exc.clone(), msg.clone(), obj));
+                    if self.handlers == 0 {
+                        self.own_raise = Some((exc.clone(), msg.clone()));
+                    }
                     return Err(Abort::Raise { exc, msg });
                 }
                 Stmt::Match(m) => match self.match_stmt(f, m, depth)? {
@@ -13359,6 +13461,12 @@ impl<'s> Interp<'s> {
                     && let Some(b) = super::version_truth(expr, &f.module.ast.body, 0) =>
             {
                 Ok(Some(Value::Bool(b)))
+            }
+            // `globals()["name"]`, `name in globals()`.
+            Expr::Subscript(_) | Expr::Compare(_) | Expr::Call(_)
+                if let Some(v) = self.global_read(f, expr, depth)? =>
+            {
+                Ok(v)
             }
             // `name in obj.__dict__`: whether the object has its own
             // attribute of that name.
@@ -17258,14 +17366,64 @@ impl<'s> Interp<'s> {
         Ok(self.unknown(format!("super().{attr} is outside the simulation subset")))
     }
 
+    /// Whether `method` of `class` is a plain method without parameters.
+    ///
+    /// With `none_given`, one whose other parameters all have a default is
+    /// as good.
+    fn takes_only_self(&self, class: &str, method: &str, none_given: bool) -> bool {
+        let plain = (self.snap.enums().record_def(class))
+            .is_some_and(|r| r.methods.get(method).is_some_and(String::is_empty));
+        plain
+            && (self.snap.function(&format!("{class}.{method}"))).is_some_and(|(def, _, _)| {
+                let p = &def.parameters;
+                let own = p.posonlyargs.len() + p.args.len();
+                let mut others = p.iter_non_variadic_params().skip(1);
+                own >= 1
+                    && match none_given {
+                        true => others.all(|o| o.default.is_some()),
+                        false => others.next().is_none() && p.vararg.is_none() && p.kwarg.is_none(),
+                    }
+            })
+    }
+
+    /// The keyword arguments a Qt class hands on to the `__init__` of
+    /// `next`: PyQt gives what it does not use itself to the next class
+    /// ("cooperative multi-inheritance"). `None` for another library, and
+    /// where `next` may not take them.
+    fn handed_on_by_qt(
+        &self,
+        base: &str,
+        next: &str,
+        kwargs: &[(String, Val)],
+    ) -> Option<Vec<(String, Val)>> {
+        if !(base.starts_with("PyQt5.") || base.starts_with("PyQt6.")) {
+            return None;
+        }
+        (self.snap.enums().record_def(next))
+            .filter(|r| r.methods.get("__init__").is_some_and(String::is_empty))?;
+        let (def, _, _) = self.snap.function(&format!("{next}.__init__"))?;
+        let p = &def.parameters;
+        let takes = |name: &str| {
+            let mut named = p.iter_non_variadic_params().skip(1);
+            named.any(|o| o.parameter.name.id.as_str() == name)
+        };
+        let given: Vec<(String, Val)> =
+            (kwargs.iter()).filter(|(k, _)| takes(k)).cloned().collect();
+        let missing = |o: &ast::ParameterWithDefault| {
+            o.default.is_none() && !given.iter().any(|(k, _)| k == o.parameter.name.id.as_str())
+        };
+        let complete = p.kwarg.is_none() && !p.iter_non_variadic_params().skip(1).any(missing);
+        complete.then_some(given)
+    }
+
     /// `super().method(*args)` inside a method of a class of the analyzed
     /// code: the method of the nearest base class that defines it.
     fn call_super(
         &mut self,
         f: &Frame<'s>,
         method: &str,
-        args: Vec<Val>,
-        kwargs: Vec<(String, Val)>,
+        mut args: Vec<Val>,
+        mut kwargs: Vec<(String, Val)>,
         depth: usize,
     ) -> R<Val> {
         let Some((me, after)) = self.super_order(f, method) else {
@@ -17297,16 +17455,62 @@ impl<'s> Interp<'s> {
                 // relative to the analyzed classes after it depends on its
                 // own bases, which are not known.
                 // It does not matter when none of those has the method.
-                if after[i + 1..].iter().any(|b| {
+                if let Some(next) = after[i + 1..].iter().find(|b| {
                     self.snap.enums().record_def(b).is_some_and(|r| {
                         r.opaque.is_some()
                             || r.kind != super::enums::RecordKind::Plain
                             || r.body_names.contains(method)
                     })
                 }) {
-                    return Ok(self.unknown(format!(
-                        "super().{method} in {owner} reaches {base}, a base class outside the analyzed code, before other base classes"
-                    )));
+                    if method == "__init__"
+                        && let Some(Value::Object(o)) = &me
+                        && let Some(on) = self.handed_on_by_qt(base, next, &kwargs)
+                    {
+                        kwargs.retain(|(k, _)| !on.iter().any(|(name, _)| name == k));
+                        let taken = std::mem::take(&mut args);
+                        if self.outside_init(o, base, taken, kwargs).is_none() {
+                            return Ok(self.unknown(format!(
+                                "super().__init__ reaches {base}, a base class outside the analyzed code, with an argument that is not known"
+                            )));
+                        }
+                        kwargs = on;
+                        continue;
+                    }
+                    // Whether its method calls the next one in its turn.
+                    let question = format!("super().{method} of {base} goes on to {next}");
+                    match self.decide(&[], &question) {
+                        Some(false) => {}
+                        Some(true)
+                            if method == "__init__"
+                                && self.takes_only_self(
+                                    next,
+                                    method,
+                                    args.is_empty() && kwargs.is_empty(),
+                                ) =>
+                        {
+                            if let Some(Value::Object(o)) = &me
+                                && self
+                                    .outside_init(
+                                        o,
+                                        base,
+                                        std::mem::take(&mut args),
+                                        std::mem::take(&mut kwargs),
+                                    )
+                                    .is_none()
+                            {
+                                return Ok(self.unknown(format!(
+                                    "super().__init__ reaches {base}, a base class outside the analyzed code, with an argument that is not known"
+                                )));
+                            }
+                            continue;
+                        }
+                        Some(true) => {
+                            return Ok(self.unknown(format!(
+                                "super().{method} in {owner} reaches {base}, a base class outside the analyzed code; what it hands on to {next} is not known"
+                            )));
+                        }
+                        None => return Ok(self.unknown(unanswered(&question))),
+                    }
                 }
                 // What makes and stores: as `object` does.
                 if let Some(r) = self.object_method(base, method, &me, &args, &kwargs, depth)? {
@@ -17447,9 +17651,27 @@ impl<'s> Interp<'s> {
                 msg: "object.__init__() takes exactly one argument (the instance to initialize)"
                     .into(),
             }),
-            _ => Ok(self.unknown(format!(
-                "super().{method} reaches object, which is outside the simulation subset"
-            ))),
+            // A class that is mixed into others: what comes after it is a
+            // class of those, which the analyzed code does not show.
+            _ => {
+                let mixed = match &me {
+                    Some(Value::Object(o)) if !exception && !method.starts_with("__") => self
+                        .external_of_object(
+                            o,
+                            method,
+                            format!(
+                                "super().{method} in {owner}, which no base class has, was taken as the method of a class {owner} is mixed into"
+                            ),
+                        ),
+                    _ => None,
+                };
+                Ok(match mixed {
+                    Some(Value::Object(m)) => self.external_on(&m, "", &args, &kwargs),
+                    _ => self.unknown(format!(
+                        "super().{method} reaches object, which is outside the simulation subset"
+                    )),
+                })
+            }
         }
     }
 
@@ -17522,12 +17744,15 @@ impl<'s> Interp<'s> {
             };
         }
         if handler_full.is_some() {
-            // A builtin exception is never caught by a class of the code.
-            return if is_known_exception(raised.rsplit('.').next().unwrap_or(raised)) {
-                Some(false)
-            } else {
-                None
-            };
+            // A builtin exception is never caught by a class of the code,
+            // and no more is one of code outside it (`HTTPException` by
+            // `except ClientError`): that does not derive from it.
+            let short = raised.rsplit('.').next().unwrap_or(raised);
+            let own = |class: &String| class.rsplit('.').next() == Some(short);
+            return (is_known_exception(short)
+                || !self.snap.enums().records.keys().any(own)
+                    && !self.snap.enums().classes.keys().any(own))
+            .then_some(false);
         }
         exception_matches(raised, handler)
     }
@@ -17695,6 +17920,9 @@ impl<'s> Interp<'s> {
                     return Ok(self.str_of(&known[0], true)?.map(|s| Value::str(&s)));
                 }
                 if let ("isinstance", [v, types]) = (name, known.as_slice()) {
+                    if no_type(types) {
+                        return Err(not_a_type());
+                    }
                     return match self.type_names(types.clone()) {
                         Ok((names, outside)) => {
                             Ok(self.is_instance(v.clone(), names, outside)?.flatten())
@@ -20053,6 +20281,9 @@ impl<'s> Interp<'s> {
                 return Ok(Some(None));
             };
             // Nested tuples count as their members.
+            if no_type(&tv) {
+                return Err(not_a_type());
+            }
             match self.type_names(tv) {
                 Ok((n, o)) => (names, outside) = (n, o),
                 Err(why) => return Ok(Some(self.unknown(why))),
@@ -21448,6 +21679,18 @@ impl<'s> Interp<'s> {
                 }
                 return Ok(Some(Some(Value::None)));
             }
+            // `rows.sort(cmp=by_name)` of Python 2.
+            if let ("sort", Value::List(_)) = (method, obj)
+                && let Some((name, _)) = kwargs
+                    .iter()
+                    .find(|(k, _)| !matches!(k.as_str(), "key" | "reverse"))
+                && args.is_empty()
+            {
+                return Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: format!("sort() got an unexpected keyword argument '{name}'"),
+                });
+            }
             // list.sort(key=..., reverse=...).
             if method == "sort"
                 && let Value::List(l) = obj
@@ -22272,6 +22515,7 @@ impl<'s> Interp<'s> {
                         }
                         r => r?,
                     };
+                    self.note_name(obj, name, found.is_some());
                     // Not in the analyzed code: the base class outside it
                     // may have the attribute.
                     if found.is_none()
@@ -22534,22 +22778,23 @@ impl<'s> Interp<'s> {
                 ("str", [Value::Bytes(b), rest @ ..]) => self.flow(super::bytes::decode(b, rest, &[])),
                 ("bytes", _) => self.flow(super::bytes::construct(&known, &[])),
                 ("pow", [a, b]) => self.binop(Operator::Pow, Some(a.clone()), Some(b.clone())),
-                ("pow", [Value::Int(a), Value::Int(b), Value::Int(m)]) => {
-                    if *m == 0 {
-                        return Err(Abort::Raise { exc: "ValueError".into(), msg: "pow() 3rd argument cannot be 0".into() });
-                    }
-                    if *b < 0 {
-                        return Ok(self.unknown("pow() with a negative exponent and a modulus is outside the subset"));
-                    }
-                    let r = num_bigint::BigInt::from(*a).modpow(&num_bigint::BigInt::from(*b), &num_bigint::BigInt::from(*m));
-                    // Python's result has the sign of the modulus.
-                    let r = if r != num_bigint::BigInt::from(0) && (r < num_bigint::BigInt::from(0)) != (*m < 0) {
-                        r + num_bigint::BigInt::from(*m)
-                    } else {
-                        r
-                    };
-                    Ok(Some(value::int_value(r)))
+                ("pow", given @ [_, _, _]) if given.iter().any(|v| self.is_outside(v)) => {
+                    Ok(self.external_text("pow", known.clone()))
                 }
+                ("pow", [a, b, m]) if [a, b, m].iter().all(|v| value::as_bigint(v).is_some()) => {
+                    let int = |v: &Value| value::as_bigint(v).unwrap_or_default();
+                    match numbers::modular_power(int(a), int(b), int(m)) {
+                        Some(Ok(r)) => Ok(Some(value::int_value(r))),
+                        Some(Err(msg)) => Err(Abort::Raise { exc: "ValueError".into(), msg: msg.into() }),
+                        None => Ok(self.unknown("pow() of so long numbers is outside the simulation subset")),
+                    }
+                }
+                ("pow", [_, _, _]) if known.iter().all(|v| {
+                    matches!(v, Value::Float(_)) || value::as_bigint(v).is_some()
+                }) => Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: "pow() 3rd argument not allowed unless all arguments are integers".into(),
+                }),
                 // As a value (`setattr(cls, name, property(get))`).
                 ("property", given) if given.len() <= 4 => self.construct(
                     super::library::PROPERTY,
@@ -26585,6 +26830,18 @@ impl<'s> Interp<'s> {
             {
                 return Ok(self.external_text(&name, args));
             }
+            // `os.path.join(directory, None)`: a part that is no path fails
+            // whatever text the directory from outside is.
+            if matches!(name.as_str(), "os.path.join" | "posixpath.join")
+                && kwargs.is_empty()
+                && let [first, rest @ ..] = args.as_slice()
+                && outside(first)
+                && let Some(part) = rest.iter().find(|p| as_str(p).is_none())
+                && !matches!(part, Value::Object(_) | Value::Bytes(_))
+            {
+                let parts = [Value::str(""), part.clone()];
+                return stdlib::posix_path("join", &parts).map(Some);
+            }
             // `os.path.abspath(p)`: a relative path joins the working
             // directory, a stub Explore varies (`os.getcwd`).
             if matches!(name.as_str(), "os.path.abspath" | "posixpath.abspath") {
@@ -28881,9 +29138,6 @@ fn kw_ints(
         match v {
             Value::Int(i) => Ok(*i),
             Value::Bool(b) => Ok(*b as i64),
-            Value::Float(_) => Err(value::unknown(
-                "float arguments here are outside the simulation subset",
-            )),
             other => Err(value::raise(
                 "TypeError",
                 &format!(
@@ -28920,7 +29174,7 @@ fn kw_ints(
 }
 
 pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
-    use super::dates::{Date, DateTime, TimeDelta};
+    use super::dates::{Date, DateTime};
     use super::decimal::Dec;
     let bad = |msg: String| value::raise("ValueError", &msg);
     if let Some(func) = name.strip_prefix("math.") {
@@ -28988,19 +29242,7 @@ pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) 
             },
             Err(e) => e,
         },
-        "datetime.timedelta" => match kw_ints(args, kwargs, &super::enums::TIMEDELTA_ARGS) {
-            Ok(v) => {
-                let vals: [i64; 7] = std::array::from_fn(|i| v[i].unwrap_or(0));
-                match TimeDelta::from_us(super::enums::timedelta_us(&vals)) {
-                    Some(td) => Flow::Value(Value::TimeDelta(td)),
-                    None => value::raise(
-                        "OverflowError",
-                        "days=1000000000; must have magnitude <= 999999999",
-                    ),
-                }
-            }
-            Err(e) => e,
-        },
+        "datetime.timedelta" => timedelta::timedelta(args, kwargs),
         "datetime.date.fromisoformat" | "datetime.datetime.fromisoformat" => match args {
             [Value::Str(s)] if kwargs.is_empty() => {
                 if name.ends_with("date.fromisoformat") {
@@ -31904,6 +32146,30 @@ fn index_text(key: &Value) -> Option<(String, String)> {
 /// attribute.
 fn has_question(base: &str, name: &str) -> String {
     format!("hasattr({base}(), {})", Value::str(name))
+}
+
+/// Whether `isinstance()` refuses a value as its second argument: plain
+/// data is no type.
+fn no_type(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Int(_)
+            | Value::Bool(_)
+            | Value::BigInt(_)
+            | Value::Float(_)
+            | Value::Str(_)
+            | Value::Bytes(_)
+            | Value::List(_)
+            | Value::Dict(_)
+            | Value::Set(..)
+    )
+}
+
+fn not_a_type() -> Abort {
+    Abort::Raise {
+        exc: "TypeError".into(),
+        msg: "isinstance() arg 2 must be a type, a tuple of types, or a union".into(),
+    }
 }
 
 /// The text of a value in a question about a comparison with a value from

@@ -9,8 +9,10 @@
 //! they use. The report keeps the paths of the files.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use pycg_analysis::results::{AnalysisPart, SiteEdge};
 use ruff_python_ast::visitor::{Visitor, walk_stmt};
@@ -40,6 +42,10 @@ pub struct Moves {
     dotted: BTreeMap<String, String>,
     /// Files that stay: another `__init__.py` has their place.
     stays: BTreeSet<String>,
+    /// Directories at the source root that have the name of a library the
+    /// code imports (`numpy/` with scripts, `import numpy`), and the name
+    /// their files are analyzed under instead.
+    beside: BTreeMap<String, String>,
 }
 
 /// Collects the imports of one file that name modules by other names than
@@ -183,7 +189,7 @@ impl Moves {
 
     /// The path a file (relative to the source root) is analyzed at.
     pub fn staged<'p>(&self, inside: &'p str) -> Cow<'p, str> {
-        if self.moved.is_empty() || self.stays.contains(inside) {
+        if self.moved.is_empty() && self.beside.is_empty() || self.stays.contains(inside) {
             return Cow::Borrowed(inside);
         }
         let stem = inside.strip_suffix(".py").unwrap_or(inside);
@@ -193,6 +199,11 @@ impl Moves {
             if let Some(name) = self.moved.get(&stem[..end]) {
                 return Cow::Owned(format!("{name}{}", &inside[end..]));
             }
+        }
+        if let Some((top, rest)) = inside.split_once('/')
+            && let Some(name) = self.beside.get(top)
+        {
+            return Cow::Owned(format!("{name}/{rest}"));
         }
         Cow::Borrowed(inside)
     }
@@ -295,7 +306,7 @@ impl Moves {
     /// The module of a file (relative to the repository) that got another
     /// name than its path; its imports are read as the analysis names them.
     pub fn read(&self, path: &str, source_root: &str, ast: &mut ModModule) -> Option<String> {
-        if self.is_empty() {
+        if self.is_empty() && self.beside.is_empty() {
             return None;
         }
         let inside = path.strip_prefix(super::root_prefix(source_root).as_str())?;
@@ -358,6 +369,8 @@ struct Side<'a> {
     /// Names at the source root.
     tops: HashSet<&'a str>,
     imports: Vec<Import>,
+    /// The files [`Side::text_of`] read.
+    texts: RefCell<HashMap<String, Option<Rc<str>>>>,
 }
 
 /// A relative import.
@@ -404,6 +417,7 @@ impl<'a> Side<'a> {
             packages: HashSet::default(),
             tops: HashSet::default(),
             imports: Vec::new(),
+            texts: RefCell::default(),
         };
         for path in files {
             let Some(inside) = path.strip_prefix(prefix) else {
@@ -445,26 +459,74 @@ impl<'a> Side<'a> {
         }
     }
 
-    fn text_of(&self, path: &str) -> Option<String> {
-        std::fs::read_to_string(self.dir.join(format!("{}{path}", self.prefix))).ok()
+    fn text_of(&self, path: &str) -> Option<Rc<str>> {
+        if let Some(known) = self.texts.borrow().get(path) {
+            return known.clone();
+        }
+        let read = std::fs::read_to_string(self.dir.join(format!("{}{path}", self.prefix)));
+        let text: Option<Rc<str>> = read.ok().map(Rc::from);
+        (self.texts.borrow_mut()).insert(path.to_owned(), text.clone());
+        text
     }
 
     /// Whether the module or package at `path` gives one of `names`; a
     /// library of the same name gives others.
     fn gives(&self, path: &str, names: &[String]) -> bool {
-        let file = match self.packages.contains(path) {
+        self.gives_through(path, names, &mut BTreeSet::new())
+    }
+
+    /// [`Side::gives`], through `from .part import *` too; `seen` holds the
+    /// modules looked at.
+    fn gives_through(&self, path: &str, names: &[String], seen: &mut BTreeSet<String>) -> bool {
+        if !seen.insert(path.to_owned()) {
+            return false;
+        }
+        let package = self.packages.contains(path);
+        let file = match package {
             true => format!("{path}/__init__.py"),
             false => format!("{path}.py"),
         };
-        self.text_of(&file).is_some_and(|text| {
-            let words: HashSet<&str> = text
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .collect();
-            names.iter().any(|n| words.contains(n.as_str()))
-                || words.contains("__getattr__")
-                || words.contains("globals")
-                || text.contains("import *")
-        })
+        let Some(text) = self.text_of(&file) else {
+            return false;
+        };
+        let part = |c: char| c.is_alphanumeric() || c == '_';
+        let mut at = 0;
+        // `library.Client` does not bind `Client`.
+        let bound = text.split(|c| !part(c)).any(|word| {
+            let start = at;
+            at += word.len();
+            at += text[at..].chars().next().map_or(0, char::len_utf8);
+            !text[..start].ends_with('.')
+                && (names.iter().any(|n| n == word) || matches!(word, "__getattr__" | "globals"))
+        });
+        let around = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let here = if package { path } else { around };
+        bound
+            || text.lines().any(|line| {
+                let Some((from, "import")) = line
+                    .trim()
+                    .strip_prefix("from ")
+                    .and_then(|l| l.split('#').next()?.trim_end().strip_suffix('*'))
+                    .and_then(|l| l.trim_end().rsplit_once(char::is_whitespace))
+                else {
+                    return false;
+                };
+                let from = from.trim();
+                let name = from.trim_start_matches('.');
+                let level = from.len() - name.len();
+                let mut dir = here;
+                for _ in 1..level {
+                    dir = dir.rsplit_once('/').map_or("", |(dir, _)| dir);
+                }
+                let of = match level {
+                    0 => name.replace('.', "/"),
+                    _ => joined(dir, &name.replace('.', "/")),
+                };
+                let of = of.trim_end_matches('/');
+                // What a library gives is not known.
+                !(self.stems.contains(of) || self.packages.contains(of))
+                    || self.gives_through(of, names, seen)
+            })
     }
 
     /// Whether `name` is a module or package at the source root. A mere
@@ -492,6 +554,14 @@ impl<'a> Side<'a> {
         } else {
             Found::No
         }
+    }
+
+    /// Whether `import` names a module in a directory at the source root.
+    fn leads_to(&self, import: &Import) -> bool {
+        let path = import.module.replace('.', "/");
+        let has = |p: &str| self.stems.contains(p) || self.dirs.contains(p);
+        path.contains('/') && has(&path)
+            || (import.names.iter()).any(|n| n == "*" || has(&format!("{path}/{n}")))
     }
 
     /// Whether the file `import` is in would see the modules of `dir`: it
@@ -693,12 +763,29 @@ impl Layout {
         if all.len() > SHOWN {
             shown.push(format!("{} more", all.len() - SHOWN));
         }
-        (!all.is_empty()).then(|| {
+        let below = (!all.is_empty()).then(|| {
             format!(
                 "packages and modules below other directories are named as the code imports them: {}",
                 shown.join(", ")
             )
-        })
+        });
+        let all: BTreeMap<&String, &String> =
+            (self.before.beside.iter().chain(&self.after.beside)).collect();
+        let named: Vec<String> = all
+            .iter()
+            .take(SHOWN)
+            .map(|(dir, name)| format!("{dir} is `{name}`"))
+            .collect();
+        let beside = (!all.is_empty()).then(|| {
+            format!(
+                "directories with the name of a library the code imports have another name here: {}",
+                named.join(", ")
+            )
+        });
+        match (below, beside) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        }
     }
 
     /// How to name the files below `source_root` of two snapshots, each its
@@ -727,7 +814,17 @@ impl Layout {
             }
         }
         below.retain(|name, _| !sides.iter().all(|s| s.holds(name)));
-        if below.is_empty() {
+        // Mere directories at the root: whether an import finds something
+        // there.
+        let mut plain: BTreeMap<&str, Option<bool>> = BTreeMap::new();
+        for side in &sides {
+            for top in side.tops.iter().filter(|t| side.dirs.contains(*t)) {
+                if !sides.iter().any(|s| s.holds(top)) && !STDLIB_MODULES.contains(top) {
+                    plain.insert(top, None);
+                }
+            }
+        }
+        if below.is_empty() && plain.is_empty() {
             return Layout::default();
         }
         for side in &mut sides {
@@ -737,12 +834,46 @@ impl Layout {
             dirs: BTreeMap<String, usize>,
             /// The imports that count for one of them, or for several alike.
             count: usize,
+            /// Those of them that take something a library of the same name
+            /// would not have, or stand next to the module.
+            sure: usize,
             misses: usize,
             first: Option<(String, String)>,
         }
         let mut support: BTreeMap<&str, Support> = BTreeMap::new();
+        // Packages imported by their path (`from apps.site import views`).
+        let mut by_path: BTreeSet<&str> = BTreeSet::new();
+        for side in &sides {
+            for import in side.imports.iter().filter(|i| i.level == 0) {
+                let top = import.module.split('.').next().unwrap_or("");
+                if let Some(found) = plain.get_mut(top) {
+                    *found = Some(*found == Some(true) || side.leads_to(import));
+                }
+                let mut dir = String::new();
+                for part in import.module.split('.') {
+                    if let Some((name, dirs)) = below.get_key_value(part)
+                        && dirs.contains(&dir)
+                    {
+                        by_path.insert(name);
+                    }
+                    dir = joined(&dir, part);
+                }
+            }
+        }
         for side in &sides {
             let mut seen: HashMap<(usize, &str, &str), bool> = HashMap::default();
+            // Files that import what is at the root: the root is on their
+            // path, so the directory they stand in need not be.
+            let rooted: BTreeSet<usize> = (side.imports.iter())
+                .filter(|i| {
+                    let top = i.module.split('.').next().unwrap_or("");
+                    i.level == 0
+                        && side.tops.contains(top)
+                        && !below.contains_key(top)
+                        && side.leads_to(i)
+                })
+                .map(|i| i.file)
+                .collect();
             for import in side.imports.iter().filter(|i| i.level == 0) {
                 let top = import.module.split('.').next().unwrap_or("");
                 let Some((top, dirs)) = below.get_key_value(top) else {
@@ -772,12 +903,20 @@ impl Layout {
                 let s = support.entry(top).or_insert_with(|| Support {
                     dirs: BTreeMap::new(),
                     count: 0,
+                    sure: 0,
                     misses: 0,
                     first: None,
                 });
                 match most {
                     Some(most) => {
                         s.count += 1;
+                        let own = file.rsplit_once('/').map_or("", |(dir, _)| dir);
+                        s.sure += usize::from(
+                            !import.names.is_empty()
+                                || import.module.len() > top.len()
+                                || !rooted.contains(&import.file)
+                                    && have.iter().any(|(_, dir)| *dir == own),
+                        );
                         for (_, dir) in have.iter().filter(|(n, _)| *n == most) {
                             *s.dirs.entry((*dir).clone()).or_default() += 1;
                         }
@@ -799,6 +938,11 @@ impl Layout {
         for (name, s) in support {
             let total = s.count;
             if total == 0 || total < SUPPORT * s.misses {
+                continue;
+            }
+            // `import genshin` alone does not tell the library of that name
+            // from the package `apps/genshin`.
+            if s.sure == 0 && (s.misses > 0 || by_path.contains(name)) {
                 continue;
             }
             let mut dirs: Vec<(String, usize)> = s.dirs.into_iter().collect();
@@ -917,6 +1061,21 @@ impl Layout {
                     }
                 }
                 moves.stays.extend(stays);
+            }
+        }
+        // A directory none of the imports of its name finds something in is
+        // not what they mean, unless it is a package of another directory.
+        for (top, found) in &plain {
+            let named = |m: &Moves| m.moved.values().any(|n| n == top);
+            if *found != Some(false) || named(&out.before) || named(&out.after) {
+                continue;
+            }
+            let mut name = format!("{top}_dir");
+            while sides.iter().any(|s| s.tops.contains(name.as_str())) {
+                name.push('_');
+            }
+            for moves in [&mut out.before, &mut out.after] {
+                moves.beside.insert((*top).to_owned(), name.clone());
             }
         }
         out
@@ -1173,6 +1332,75 @@ mod tests {
         assert_eq!(staged(&l, "lib/app/x.py"), "app/x.py");
         assert_eq!(l.missed.len(), 1);
         assert!(l.missed[0].leaves && l.missed[0].concerns("app.x.f"));
+    }
+
+    #[test]
+    fn a_library_is_told_from_a_package_imported_by_its_path() {
+        // `apps/shop` and the library `shop`: `import shop` alone, while
+        // the package is taken by its path.
+        let files = [
+            ("apps/shop/__init__.py", "from .tools import price\n"),
+            (
+                "apps/shop/tools.py",
+                "import shop\nfrom shop.errors import Gone\n",
+            ),
+            (
+                "apps/draw/card.py",
+                "import shop\nfrom apps.shop.tools import price\n",
+            ),
+            ("apps/draw/list.py", "import shop\n"),
+            ("main.py", "import shop\nimport apps.shop\n"),
+        ];
+        let l = layout(&files);
+        assert!(l.after.is_empty(), "{l:?}");
+        // Taken by its own name, it is the package.
+        let l = layout(&[
+            ("apps/shop/__init__.py", "from .tools import price\n"),
+            ("apps/shop/tools.py", "def price(): pass\n"),
+            ("main.py", "import shop\nfrom shop.tools import price\n"),
+        ]);
+        assert_eq!(staged(&l, "apps/shop/tools.py"), "shop/tools.py");
+        // A module of that name next to a file that is run from the root.
+        let mut with = files.to_vec();
+        with.push(("parts/shop.py", "def part(): pass\n"));
+        with.push(("parts/news.py", "import shop\nfrom apps.draw import card\n"));
+        let l = layout(&with);
+        assert!(l.after.is_empty(), "{l:?}");
+        // A package that takes all names of its modules has theirs alone.
+        let mut all = files.to_vec();
+        all[0].1 = "from .tools import *\n";
+        all.push(("apps/draw/new.py", "from shop import Client\n"));
+        all.push(("apps/draw/more.py", "from shop.models import Item\n"));
+        all.push(("apps/shop/models.py", "import shop\nx: shop.Item\n"));
+        let l = layout(&all);
+        assert!(l.after.is_empty(), "{l:?}");
+        // Next to one that is not, it is the module.
+        let l = layout(&[
+            ("parts/shop.py", "def part(): pass\n"),
+            ("parts/news.py", "import shop\n"),
+        ]);
+        assert_eq!(staged(&l, "parts/shop.py"), "shop.py");
+    }
+
+    #[test]
+    fn a_directory_with_the_name_of_a_library_is_not_the_library() {
+        let l = layout(&[
+            ("numpy/4/car.py", "import numpy as np\nimport mdp\n"),
+            ("numpy/4/mdp.py", "import numpy as np\n"),
+            ("numpy/first.py", "from numpy import array\n"),
+            ("tools/x.py", "from tools import y\n"),
+            ("tools/y.py", ""),
+        ]);
+        assert_eq!(staged(&l, "numpy/first.py"), "numpy_dir/first.py");
+        assert_eq!(staged(&l, "numpy/4/mdp.py"), "mdp.py");
+        assert_eq!(staged(&l, "tools/x.py"), "tools/x.py");
+        assert!(l.message().unwrap().contains("numpy is `numpy_dir`"));
+        // A directory whose modules the code imports is a package.
+        let l = layout(&[
+            ("data/load.py", "import data\n"),
+            ("run.py", "from data.load import f\n"),
+        ]);
+        assert_eq!(staged(&l, "data/load.py"), "data/load.py");
     }
 
     #[test]

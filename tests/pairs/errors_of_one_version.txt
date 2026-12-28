@@ -1,0 +1,115 @@
+An error that one version's own code raises for the inputs alone, where the other goes on to calls outside the analyzed code that might raise too: another error than that one.
+=== base m.py
+import limits
+from service import client
+
+
+class ClientError(Exception):
+    pass
+
+
+def window(seconds: int, key: str):
+    store = client.open(key)
+    return store.count(seconds)
+
+
+def steps(start: int, stop: int, step: int):
+    out = []
+    for i in range(start, stop, step):
+        out.append(client.fetch(i))
+    return len(out)
+
+
+def first(rows: list):
+    row = rows[0] if rows else None
+    client.send(row)
+    return row
+
+
+def send(text: str):
+    try:
+        if not text:
+            raise limits.HTTPException("empty")
+        return text
+    except ClientError:
+        return "own"
+    except Exception:
+        return "other"
+
+
+def depends(key: str):
+    if client.closed(key):
+        return None
+    return client.open(key).size
+
+
+def outer(kind: str):
+    if kind not in ("a", "b"):
+        client.note(kind)
+
+    def inner(n: int):
+        return n + 1
+
+    client.register(inner)
+=== head m.py
+import limits
+from service import client
+
+
+class ClientError(Exception):
+    pass
+
+
+def window(seconds: int, key: str):
+    if seconds <= 0:
+        raise ValueError("the window must be positive")
+    store = client.open(key)
+    return store.count(seconds)
+
+
+def steps(start: int, stop: int, step: int):
+    out = []
+    for i in range(start, stop, step or 1):
+        out.append(client.fetch(i))
+    return len(out)
+
+
+def first(rows: list):
+    row = rows[0]
+    client.send(row)
+    return row
+
+
+def send(text: str):
+    try:
+        if not text:
+            raise limits.HTTPException("empty")
+        return text + "."
+    except ClientError:
+        return "own"
+    except Exception:
+        return "another"
+
+
+def depends(key: str):
+    if client.closed(key):
+        raise RuntimeError("closed")
+    return client.open(key).size
+
+
+def outer(kind: str):
+    if kind not in ("a", "b"):
+        raise KeyError(kind)
+
+    def inner(n: int):
+        return n + 2
+
+    client.register(inner)
+=== expect
+m.window: same branch_changed error_changed
+m.steps: same branch_changed error_changed
+m.first: same branch_changed error_changed
+m.send: output_changed
+m.depends: same error_changed
+m.outer: outside_changed branch_changed error_changed
+m.outer.inner: output_changed

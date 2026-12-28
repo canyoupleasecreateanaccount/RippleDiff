@@ -35,6 +35,8 @@ pub mod level;
 pub mod library;
 mod loggers;
 pub mod mutation;
+#[cfg(feature = "cli")]
+mod named_calls;
 pub mod names;
 mod on_classes;
 pub mod paths;
@@ -3028,6 +3030,10 @@ pub fn stage(
     enums.logger_methods = loggers::methods(&modules, &enums);
     enums.unread = unread;
     resolve_self_calls(&mut graph, &modules, &scopes, &callables, &enums);
+    let named = named_calls::named_calls(&graph, &modules, &scopes, &callables, &enums);
+    if !named.is_empty() {
+        add_calls(&mut graph, named);
+    }
     dispatched_calls(&mut graph, &callables, &enums.dispatch);
     counts.call_edges = graph.edges.len() as u64;
     counts.unresolved_calls = graph.unresolved_calls.len() as u64;

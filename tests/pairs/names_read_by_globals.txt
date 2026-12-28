@@ -1,0 +1,66 @@
+Names of the module read through `globals()`.
+=== base m.py
+LIMIT = 10
+RATE = 4
+
+
+class FirstType:
+    size = 1
+
+
+class SecondType:
+    size = 2
+
+
+def pick(kind: str):
+    found = globals().get(f"{kind}Type", FirstType)
+    return found.size
+
+
+def limit():
+    return globals()["LIMIT"] + 1
+
+
+def known(name: str):
+    if name in globals():
+        return "here"
+    return "nowhere"
+
+
+def rate():
+    return globals()["RATE"] * 2
+=== head m.py
+LIMIT = 10
+RATE = 5
+
+
+class FirstType:
+    size = 1
+
+
+class SecondType:
+    size = 3
+
+
+def pick(kind: str):
+    found = globals().get(f"{kind}Type", SecondType)
+    return found.size
+
+
+def limit():
+    return globals()["LIMIT"] + 2
+
+
+def known(name: str):
+    if name not in globals():
+        return "gone"
+    return "here"
+
+
+def rate():
+    return globals()["RATE"] * 2
+=== expect
+m.pick: same output_changed
+m.limit: output_changed
+m.known: output_changed branch_changed
+m.rate: output_changed

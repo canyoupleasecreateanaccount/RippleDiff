@@ -70,6 +70,10 @@ const TEXTS: &[(&str, &[&str])] = &[
     (
         "ValueError",
         &[
+            "No closing quotation",
+            "No escaped character",
+            "base is not invertible for the given modulus",
+            "pow() 3rd argument cannot be 0",
             "invalid literal for int() with base *",
             "could not convert string to float: *",
             "cannot convert float NaN to integer",
@@ -119,6 +123,8 @@ const TEXTS: &[(&str, &[&str])] = &[
     (
         "TypeError",
         &[
+            "pow() 3rd argument not allowed unless all arguments are integers",
+            "isinstance() arg 2 must be a type, a tuple of types, or a union",
             "Can't instantiate abstract class * without an implementation for abstract method*",
             "not expecting type '<class '*",
             "conversion from * to Decimal is not supported",

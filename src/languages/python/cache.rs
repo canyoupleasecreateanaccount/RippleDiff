@@ -186,7 +186,7 @@ pub(super) fn load(dir: &Path, key: &str, side: Side) -> Option<Cached> {
 
 /// The codes of diagnostics the call graph analysis gives.
 fn code(c: &str) -> Option<&'static str> {
-    ["RD301", "RD302", "RD303", "RD304", "RD305"]
+    ["RD301", "RD302", "RD303", "RD304"]
         .into_iter()
         .find(|k| *k == c)
 }

@@ -1,0 +1,83 @@
+`super().m()` where the method belongs to a class outside: a mixin without a base that has it, and an outside base before other bases.
+=== base m.py
+from ui import Widget
+
+
+class LogMixin:
+    def log(self, text: str):
+        super().log(text + "!")
+        return text.lower()
+
+    def close(self):
+        return super().close()
+
+
+class Task:
+    def __init__(self):
+        self.jobs = 1
+
+
+class Named:
+    def __init__(self, name):
+        self.jobs = 2
+
+
+class View(Widget, Task):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.size = 3
+
+    def label(self, n: int):
+        return self.size + n
+
+
+class Panel(Widget, Named):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.size = 3
+
+    def label(self, n: int):
+        return self.size + n
+=== head m.py
+from ui import Widget
+
+
+class LogMixin:
+    def log(self, text: str):
+        super().log(text + "!")
+        return text.upper()
+
+    def close(self):
+        return super().close()
+
+
+class Task:
+    def __init__(self):
+        self.jobs = 1
+
+
+class Named:
+    def __init__(self, name):
+        self.jobs = 2
+
+
+class View(Widget, Task):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.size = 4
+
+    def label(self, n: int):
+        return self.size + n
+
+
+class Panel(Widget, Named):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.size = 4
+
+    def label(self, n: int):
+        return self.size + n
+=== expect
+m.LogMixin.log: same output_changed
+m.View.label: output_changed
+m.Panel.label: output_changed unknown

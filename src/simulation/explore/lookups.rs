@@ -51,6 +51,7 @@ impl LookedUp {
                 });
                 let given: Vec<usize> = given.map(|(d, _)| d).collect();
                 if given.is_empty() {
+                    self.note_part(dims, idx, side, l);
                     continue;
                 }
                 let seen = self.0.entry((given, side)).or_default();
@@ -61,6 +62,35 @@ impl LookedUp {
                 add(&mut seen.keys, &l.keys);
             }
         }
+    }
+
+    /// Takes a lookup of a text made from an input and what the code writes
+    /// around it (`getattr(self, f"do_{action}")`, `TABLE["on_" + kind]`):
+    /// the keys that have the same around them give inputs.
+    fn note_part(&mut self, dims: &[Dimension], idx: &[usize], side: usize, l: &Lookup) {
+        let Value::Str(key) = &l.key else { return };
+        let given = dims.iter().zip(idx).enumerate();
+        let given = given.filter_map(|(d, ((_, kind, values), i))| match &values[*i] {
+            Value::Str(v) if matches!(*kind, "input" | "field") => Some((d, around(key, v)?)),
+            _ => None,
+        });
+        // The input that is most of it.
+        let least = |(_, (start, end)): &(usize, (&str, &str))| start.len() + end.len();
+        let Some((d, (start, end))) = given.min_by_key(least) else {
+            return;
+        };
+        let part = |k: &Value| match k {
+            Value::Str(k) => (k.strip_prefix(start))
+                .and_then(|k| k.strip_suffix(end))
+                .filter(|k| !k.is_empty())
+                .map(Value::str),
+            _ => None,
+        };
+        let keys: Vec<Value> = l.keys.iter().filter_map(part).collect();
+        let seen = self.0.entry((vec![d], side)).or_default();
+        seen.times += 1;
+        seen.found |= l.found;
+        add(&mut seen.keys, &keys);
     }
 
     /// Keeps what to try next for `last`.
@@ -131,6 +161,16 @@ fn add(to: &mut Vec<Value>, keys: &[Value]) {
             to.push(k.clone());
         }
     }
+}
+
+/// What `key` has before and after `part`, or after that in lower case.
+fn around<'k>(key: &'k str, part: &str) -> Option<(&'k str, &'k str)> {
+    let part = part.trim();
+    if part.is_empty() || part.len() >= key.len() {
+        return None;
+    }
+    let at = (key.find(part)).or_else(|| key.find(part.to_lowercase().as_str()))?;
+    Some((&key[..at], key.get(at + part.len()..)?))
 }
 
 /// Whether the value looked up is the input, or a text made of it

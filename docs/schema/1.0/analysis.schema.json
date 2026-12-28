@@ -1,0 +1,2241 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/analysis.schema.json",
+  "title": "RippleDiff analysis.json",
+  "description": "Schema version 0.8 (unstable before 1.0). Node ids follow ADR 0003; spans use repository-relative paths, 1-based lines, 1-based UTF-8 byte columns, end exclusive.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "tool",
+    "comparison",
+    "snapshots",
+    "matches",
+    "changed_symbols",
+    "impacts",
+    "diagnostics",
+    "completeness",
+    "value_impacts",
+    "node_matches",
+    "call_changes",
+    "scenario_runs",
+    "change_sets",
+    "explorations",
+    "secrets",
+    "config_changes"
+  ],
+  "properties": {
+    "schema_version": {
+      "description": "Version of this format. The number after the dot goes up when fields are added; see docs/INTERFACE.md.",
+      "const": "1.0"
+    },
+    "tool": {
+      "description": "The program that wrote the file.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "version",
+        "analyzers"
+      ],
+      "properties": {
+        "name": {
+          "description": "Always `ripplediff`.",
+          "const": "ripplediff"
+        },
+        "version": {
+          "description": "Version of the program.",
+          "type": "string"
+        },
+        "analyzers": {
+          "description": "The libraries that parse the code and compute the call graph.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "version"
+            ],
+            "properties": {
+              "name": {
+                "description": "Name of the library.",
+                "type": "string"
+              },
+              "version": {
+                "description": "Its version.",
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "comparison": {
+      "description": "The two versions compared.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "mode",
+        "requested_base",
+        "requested_head",
+        "base_sha",
+        "head_sha",
+        "requested_base_sha"
+      ],
+      "properties": {
+        "mode": {
+          "description": "`merge-base`: head is compared with the merge base of base and head; `direct`: with base itself.",
+          "enum": [
+            "merge-base",
+            "direct"
+          ]
+        },
+        "requested_base": {
+          "description": "The ref given as --base.",
+          "type": "string"
+        },
+        "requested_head": {
+          "description": "The ref given as --head.",
+          "type": "string"
+        },
+        "base_sha": {
+          "description": "The commit that is the old version.",
+          "$ref": "#/$defs/sha"
+        },
+        "head_sha": {
+          "description": "The commit that is the new version.",
+          "$ref": "#/$defs/sha"
+        },
+        "requested_base_sha": {
+          "description": "The commit --base names; differs from `base_sha` when the merge base is another commit.",
+          "$ref": "#/$defs/sha"
+        },
+        "patch": {
+          "type": "string",
+          "description": "With --patch: the patch file applied to base_sha; head_sha is then a digest of the base commit and the patch, not a commit."
+        }
+      }
+    },
+    "snapshots": {
+      "description": "The part of each version's code graph the report is about.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "before",
+        "after"
+      ],
+      "properties": {
+        "before": {
+          "description": "The old version.",
+          "$ref": "#/$defs/snapshot"
+        },
+        "after": {
+          "description": "The new version.",
+          "$ref": "#/$defs/snapshot"
+        }
+      }
+    },
+    "matches": {
+      "description": "How the modules, classes and functions of the two versions correspond.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "symbol",
+          "before_id",
+          "after_id",
+          "status",
+          "method",
+          "formatting_only"
+        ],
+        "properties": {
+          "symbol": {
+            "description": "Full dotted name.",
+            "type": "string"
+          },
+          "before_id": {
+            "description": "Node of the old version, or null.",
+            "$ref": "#/$defs/optional_id"
+          },
+          "after_id": {
+            "description": "Node of the new version, or null.",
+            "$ref": "#/$defs/optional_id"
+          },
+          "status": {
+            "description": "How the symbol changed.",
+            "$ref": "#/$defs/change_status"
+          },
+          "method": {
+            "description": "How the two were matched.",
+            "enum": [
+              "qualified_name"
+            ]
+          },
+          "formatting_only": {
+            "description": "Only comments, whitespace or formatting differ.",
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "changed_symbols": {
+      "description": "Modules, classes and functions that differ.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "symbol",
+          "kind",
+          "status",
+          "before_id",
+          "after_id"
+        ],
+        "properties": {
+          "symbol": {
+            "description": "Full dotted name.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Module, class or function.",
+            "$ref": "#/$defs/node_kind"
+          },
+          "status": {
+            "description": "How the symbol changed.",
+            "enum": [
+              "ADDED",
+              "REMOVED",
+              "MODIFIED"
+            ]
+          },
+          "before_id": {
+            "description": "Node of the old version, or null when it was added.",
+            "$ref": "#/$defs/optional_id"
+          },
+          "after_id": {
+            "description": "Node of the new version, or null when it was removed.",
+            "$ref": "#/$defs/optional_id"
+          },
+          "same_code": {
+            "description": "Only docstrings or annotations differ, and none of the analyzed code reads those: what runs is the same in both versions.",
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "impacts": {
+      "description": "For each changed symbol: who calls it and what it calls.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "changed_symbol",
+          "callers",
+          "callees",
+          "truncated"
+        ],
+        "properties": {
+          "changed_symbol": {
+            "description": "The changed symbol, as in `changed_symbols`.",
+            "type": "string"
+          },
+          "truncated": {
+            "description": "The search for callers stopped at --max-nodes.",
+            "type": "boolean"
+          },
+          "callers": {
+            "description": "Functions that call it, directly or through others.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "symbol",
+                "kind",
+                "distance",
+                "resolution",
+                "snapshots",
+                "path",
+                "value_flow"
+              ],
+              "properties": {
+                "symbol": {
+                  "description": "Full dotted name of the caller.",
+                  "type": "string"
+                },
+                "kind": {
+                  "description": "Whether it calls the changed symbol itself.",
+                  "enum": [
+                    "DIRECT",
+                    "TRANSITIVE"
+                  ]
+                },
+                "distance": {
+                  "description": "Calls between the two; 1 for a direct caller.",
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "resolution": {
+                  "description": "The least certain call on the way.",
+                  "$ref": "#/$defs/resolution"
+                },
+                "snapshots": {
+                  "description": "The versions in which it is a caller.",
+                  "type": "array",
+                  "items": {
+                    "enum": [
+                      "before",
+                      "after"
+                    ]
+                  },
+                  "minItems": 1,
+                  "uniqueItems": true
+                },
+                "path": {
+                  "description": "Nodes of one shortest way from the caller to the changed symbol.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/id"
+                  },
+                  "minItems": 2
+                },
+                "value_flow": {
+                  "description": "PROVEN: what the changed symbol returns reaches the caller's code; NONE: it does not (side effects are not excluded); UNKNOWN: the caller's value flow is not fully modeled.",
+                  "enum": [
+                    "PROVEN",
+                    "NONE",
+                    "UNKNOWN"
+                  ]
+                }
+              }
+            }
+          },
+          "callees": {
+            "description": "Functions it calls.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "symbol",
+                "value_flow"
+              ],
+              "properties": {
+                "symbol": {
+                  "description": "Full dotted name of the function called.",
+                  "type": "string"
+                },
+                "value_flow": {
+                  "description": "Whether a changed value is passed to it.",
+                  "enum": [
+                    "PROVEN",
+                    "NONE",
+                    "UNKNOWN"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "value_impacts": {
+      "description": "For each changed symbol: where the values it returns or writes go.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "changed_symbol",
+          "before",
+          "after",
+          "truncated"
+        ],
+        "properties": {
+          "changed_symbol": {
+            "description": "The changed symbol, as in `changed_symbols`.",
+            "type": "string"
+          },
+          "before": {
+            "description": "Places in the old version.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "kind",
+                "function",
+                "label",
+                "distance",
+                "resolution",
+                "boundary"
+              ],
+              "properties": {
+                "id": {
+                  "description": "The node.",
+                  "$ref": "#/$defs/id"
+                },
+                "kind": {
+                  "description": "Kind of the node.",
+                  "$ref": "#/$defs/node_kind"
+                },
+                "function": {
+                  "description": "Function the node is in.",
+                  "type": "string"
+                },
+                "label": {
+                  "description": "Short name of the node: a variable, `return`, `if`.",
+                  "type": "string"
+                },
+                "distance": {
+                  "description": "Steps from what the changed function returns.",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "resolution": {
+                  "description": "The least certain step on the way.",
+                  "$ref": "#/$defs/resolution"
+                },
+                "boundary": {
+                  "description": "A call of code that is not followed, which got the value: its result may depend on it.",
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "after": {
+            "description": "Places in the new version.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "kind",
+                "function",
+                "label",
+                "distance",
+                "resolution",
+                "boundary"
+              ],
+              "properties": {
+                "id": {
+                  "description": "The node.",
+                  "$ref": "#/$defs/id"
+                },
+                "kind": {
+                  "description": "Kind of the node.",
+                  "$ref": "#/$defs/node_kind"
+                },
+                "function": {
+                  "description": "Function the node is in.",
+                  "type": "string"
+                },
+                "label": {
+                  "description": "Short name of the node: a variable, `return`, `if`.",
+                  "type": "string"
+                },
+                "distance": {
+                  "description": "Steps from what the changed function returns.",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "resolution": {
+                  "description": "The least certain step on the way.",
+                  "$ref": "#/$defs/resolution"
+                },
+                "boundary": {
+                  "description": "A call of code that is not followed, which got the value: its result may depend on it.",
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "truncated": {
+            "description": "The search stopped at a limit.",
+            "type": "boolean"
+          }
+        }
+      }
+    },
+    "node_matches": {
+      "description": "How the expressions of matched functions correspond.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "function",
+          "kind",
+          "before_id",
+          "after_id",
+          "status",
+          "method"
+        ],
+        "properties": {
+          "function": {
+            "description": "Function the nodes are in.",
+            "type": "string"
+          },
+          "kind": {
+            "description": "Kind of the nodes.",
+            "$ref": "#/$defs/node_kind"
+          },
+          "before_id": {
+            "description": "Node of the old version, or null.",
+            "$ref": "#/$defs/optional_id"
+          },
+          "after_id": {
+            "description": "Node of the new version, or null.",
+            "$ref": "#/$defs/optional_id"
+          },
+          "status": {
+            "description": "How the node changed.",
+            "$ref": "#/$defs/change_status"
+          },
+          "method": {
+            "description": "Matched by equal syntax, by place in the function, or not at all.",
+            "enum": [
+              "syntax",
+              "path",
+              "none"
+            ]
+          }
+        }
+      }
+    },
+    "call_changes": {
+      "description": "Calls between functions that only one version has.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "caller",
+          "callee",
+          "status"
+        ],
+        "properties": {
+          "caller": {
+            "description": "Function that makes the call.",
+            "type": "string"
+          },
+          "callee": {
+            "description": "Function called.",
+            "type": "string"
+          },
+          "status": {
+            "description": "Whether the call was added or removed.",
+            "enum": [
+              "ADDED",
+              "REMOVED"
+            ]
+          }
+        }
+      }
+    },
+    "scenario_runs": {
+      "description": "Results of the scenarios given with --scenario.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "scenario_id",
+          "entry",
+          "input_digest",
+          "before",
+          "after",
+          "result",
+          "comparisons",
+          "assumptions"
+        ],
+        "properties": {
+          "scenario_id": {
+            "description": "The `id` of the scenario file.",
+            "type": "string"
+          },
+          "entry": {
+            "description": "The function run.",
+            "type": "string"
+          },
+          "input_digest": {
+            "description": "Hash of the scenario (FNV-1a), to tell whether two runs had the same inputs.",
+            "type": "string",
+            "pattern": "^[0-9a-f]{16}$"
+          },
+          "before": {
+            "description": "The run on the old version.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "result",
+              "reason",
+              "bindings",
+              "cells",
+              "stub_calls",
+              "diagnostics"
+            ],
+            "properties": {
+              "status": {
+                "description": "VALUE: it returned; ERROR: it raised; UNKNOWN: the outcome cannot be computed; ABSENT: this version has no such function.",
+                "enum": [
+                  "VALUE",
+                  "ERROR",
+                  "UNKNOWN",
+                  "ABSENT"
+                ]
+              },
+              "result": {
+                "description": "What it returned, or null.",
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/typed_value"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "description": "The exception, or why the outcome is unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bindings": {
+                "description": "Values of the parameters.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "parameter",
+                    "value",
+                    "provenance"
+                  ],
+                  "properties": {
+                    "parameter": {
+                      "description": "Name of the parameter.",
+                      "type": "string"
+                    },
+                    "value": {
+                      "description": "Its value.",
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "provenance": {
+                      "description": "Where the value comes from.",
+                      "enum": [
+                        "INPUT",
+                        "DEFAULT",
+                        "STUB",
+                        "COMPUTED"
+                      ]
+                    }
+                  }
+                }
+              },
+              "cells": {
+                "description": "Values of the nodes on the way.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "function",
+                    "kind",
+                    "label",
+                    "status",
+                    "value",
+                    "reason",
+                    "provenance",
+                    "occurrence"
+                  ],
+                  "properties": {
+                    "id": {
+                      "description": "The node.",
+                      "$ref": "#/$defs/id"
+                    },
+                    "function": {
+                      "description": "Function the node is in.",
+                      "type": "string"
+                    },
+                    "kind": {
+                      "description": "Kind of the node.",
+                      "$ref": "#/$defs/node_kind"
+                    },
+                    "label": {
+                      "description": "Short name of the node.",
+                      "type": "string"
+                    },
+                    "status": {
+                      "description": "Whether the node has a value.",
+                      "enum": [
+                        "VALUE",
+                        "UNKNOWN",
+                        "ERROR",
+                        "NOT_EXECUTED"
+                      ]
+                    },
+                    "value": {
+                      "description": "The value, or null.",
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "description": "Why there is no value.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "provenance": {
+                      "description": "Where the value comes from.",
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "INPUT",
+                            "DEFAULT",
+                            "STUB",
+                            "COMPUTED"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "occurrence": {
+                      "description": "Which time the node ran in this run, from 1; 0 when it did not.",
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              "stub_calls": {
+                "description": "Calls answered by a stub.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "callsite",
+                    "callee",
+                    "args"
+                  ],
+                  "properties": {
+                    "callsite": {
+                      "description": "Node of the call.",
+                      "type": "string"
+                    },
+                    "callee": {
+                      "description": "Function the stub stands for.",
+                      "type": "string"
+                    },
+                    "args": {
+                      "description": "Arguments of the call; null for one that is not known.",
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "$ref": "#/$defs/typed_value"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "diagnostics": {
+                "description": "Notes on this run.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "after": {
+            "description": "The run on the new version.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "result",
+              "reason",
+              "bindings",
+              "cells",
+              "stub_calls",
+              "diagnostics"
+            ],
+            "properties": {
+              "status": {
+                "description": "VALUE: it returned; ERROR: it raised; UNKNOWN: the outcome cannot be computed; ABSENT: this version has no such function.",
+                "enum": [
+                  "VALUE",
+                  "ERROR",
+                  "UNKNOWN",
+                  "ABSENT"
+                ]
+              },
+              "result": {
+                "description": "What it returned, or null.",
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/typed_value"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "description": "The exception, or why the outcome is unknown.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "bindings": {
+                "description": "Values of the parameters.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "parameter",
+                    "value",
+                    "provenance"
+                  ],
+                  "properties": {
+                    "parameter": {
+                      "description": "Name of the parameter.",
+                      "type": "string"
+                    },
+                    "value": {
+                      "description": "Its value.",
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "provenance": {
+                      "description": "Where the value comes from.",
+                      "enum": [
+                        "INPUT",
+                        "DEFAULT",
+                        "STUB",
+                        "COMPUTED"
+                      ]
+                    }
+                  }
+                }
+              },
+              "cells": {
+                "description": "Values of the nodes on the way.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "id",
+                    "function",
+                    "kind",
+                    "label",
+                    "status",
+                    "value",
+                    "reason",
+                    "provenance",
+                    "occurrence"
+                  ],
+                  "properties": {
+                    "id": {
+                      "description": "The node.",
+                      "$ref": "#/$defs/id"
+                    },
+                    "function": {
+                      "description": "Function the node is in.",
+                      "type": "string"
+                    },
+                    "kind": {
+                      "description": "Kind of the node.",
+                      "$ref": "#/$defs/node_kind"
+                    },
+                    "label": {
+                      "description": "Short name of the node.",
+                      "type": "string"
+                    },
+                    "status": {
+                      "description": "Whether the node has a value.",
+                      "enum": [
+                        "VALUE",
+                        "UNKNOWN",
+                        "ERROR",
+                        "NOT_EXECUTED"
+                      ]
+                    },
+                    "value": {
+                      "description": "The value, or null.",
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "description": "Why there is no value.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "provenance": {
+                      "description": "Where the value comes from.",
+                      "oneOf": [
+                        {
+                          "enum": [
+                            "INPUT",
+                            "DEFAULT",
+                            "STUB",
+                            "COMPUTED"
+                          ]
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "occurrence": {
+                      "description": "Which time the node ran in this run, from 1; 0 when it did not.",
+                      "type": "integer",
+                      "minimum": 0
+                    }
+                  }
+                }
+              },
+              "stub_calls": {
+                "description": "Calls answered by a stub.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "callsite",
+                    "callee",
+                    "args"
+                  ],
+                  "properties": {
+                    "callsite": {
+                      "description": "Node of the call.",
+                      "type": "string"
+                    },
+                    "callee": {
+                      "description": "Function the stub stands for.",
+                      "type": "string"
+                    },
+                    "args": {
+                      "description": "Arguments of the call; null for one that is not known.",
+                      "type": "array",
+                      "items": {
+                        "oneOf": [
+                          {
+                            "$ref": "#/$defs/typed_value"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              },
+              "diagnostics": {
+                "description": "Notes on this run.",
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "result": {
+            "description": "How the results compare.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "comparison",
+              "status_changed"
+            ],
+            "properties": {
+              "comparison": {
+                "description": "Whether the versions gave the same result.",
+                "enum": [
+                  "SAME",
+                  "DIFFERENT",
+                  "NOT_COMPARABLE"
+                ]
+              },
+              "status_changed": {
+                "description": "One returned and the other raised.",
+                "type": "boolean"
+              }
+            }
+          },
+          "comparisons": {
+            "description": "How the values of matched nodes compare.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "function",
+                "kind",
+                "label",
+                "before_id",
+                "after_id",
+                "occurrence",
+                "before",
+                "after",
+                "comparison",
+                "status_changed"
+              ],
+              "properties": {
+                "function": {
+                  "description": "Function the nodes are in.",
+                  "type": "string"
+                },
+                "kind": {
+                  "description": "Kind of the nodes.",
+                  "$ref": "#/$defs/node_kind"
+                },
+                "label": {
+                  "description": "Short name of the node.",
+                  "type": "string"
+                },
+                "before_id": {
+                  "description": "Node of the old version, or null.",
+                  "$ref": "#/$defs/optional_id"
+                },
+                "after_id": {
+                  "description": "Node of the new version, or null.",
+                  "$ref": "#/$defs/optional_id"
+                },
+                "occurrence": {
+                  "description": "Which time the node ran, from 1; 0 when it did not.",
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "before": {
+                  "description": "Its value in the old version.",
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "status",
+                        "value"
+                      ],
+                      "properties": {
+                        "status": {
+                          "description": "Whether the node has a value in this version.",
+                          "enum": [
+                            "VALUE",
+                            "UNKNOWN",
+                            "ERROR",
+                            "NOT_EXECUTED"
+                          ]
+                        },
+                        "value": {
+                          "description": "The value, or null.",
+                          "oneOf": [
+                            {
+                              "$ref": "#/$defs/typed_value"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "after": {
+                  "description": "Its value in the new version.",
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "status",
+                        "value"
+                      ],
+                      "properties": {
+                        "status": {
+                          "description": "Whether the node has a value in this version.",
+                          "enum": [
+                            "VALUE",
+                            "UNKNOWN",
+                            "ERROR",
+                            "NOT_EXECUTED"
+                          ]
+                        },
+                        "value": {
+                          "description": "The value, or null.",
+                          "oneOf": [
+                            {
+                              "$ref": "#/$defs/typed_value"
+                            },
+                            {
+                              "type": "null"
+                            }
+                          ]
+                        }
+                      }
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "comparison": {
+                  "description": "Whether the values are the same.",
+                  "enum": [
+                    "SAME",
+                    "DIFFERENT",
+                    "NOT_COMPARABLE"
+                  ]
+                },
+                "status_changed": {
+                  "description": "Only one version has a value here.",
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "assumptions": {
+            "description": "What the runs take for granted: stubs, defaults, results of outside code.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "change_sets": {
+      "type": "array",
+      "description": "Independent groups of changes whose impact scopes overlap.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "title",
+          "changed_symbols",
+          "scope_functions",
+          "direct_callers",
+          "transitive_callers",
+          "proven",
+          "none",
+          "unknown",
+          "conditions",
+          "scenarios"
+        ],
+        "properties": {
+          "id": {
+            "description": "Name of the set in this report.",
+            "type": "string"
+          },
+          "title": {
+            "description": "The changed symbols in short.",
+            "type": "string"
+          },
+          "changed_symbols": {
+            "description": "Changed symbols of the set.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "scope_functions": {
+            "description": "Functions the set can affect.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "direct_callers": {
+            "description": "Functions that call a changed symbol.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "transitive_callers": {
+            "description": "Functions that call one through others.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "proven": {
+            "description": "Callers with value flow PROVEN.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "none": {
+            "description": "Callers with value flow NONE.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "unknown": {
+            "description": "Callers with value flow UNKNOWN.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "conditions": {
+            "description": "Conditions a changed value reaches.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "scenarios": {
+            "description": "Scenarios whose function is in the set.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "secrets": {
+      "type": "array",
+      "description": "Possible secrets on lines the change adds, in files of every kind. The value is not kept: redacted shows its first characters and its length.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "line",
+          "kind",
+          "confidence",
+          "redacted"
+        ],
+        "properties": {
+          "path": {
+            "description": "File.",
+            "type": "string"
+          },
+          "line": {
+            "description": "Line in the new version.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "kind": {
+            "description": "What the text looks like: a token of a service, a private key, a password.",
+            "type": "string"
+          },
+          "confidence": {
+            "description": "How likely it is a real secret.",
+            "enum": [
+              "high",
+              "medium",
+              "low"
+            ]
+          },
+          "redacted": {
+            "description": "Its first four characters and its length; the value itself is not kept.",
+            "type": "string"
+          }
+        }
+      }
+    },
+    "config_changes": {
+      "type": "array",
+      "description": "Deployment configuration the change makes different in YAML files (Kubernetes manifests, Helm values and templates, Compose files).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "resource",
+          "key",
+          "category",
+          "before",
+          "after",
+          "change"
+        ],
+        "properties": {
+          "path": {
+            "description": "File.",
+            "type": "string"
+          },
+          "resource": {
+            "description": "The object in the file, such as a Deployment, or the whole file.",
+            "type": "string"
+          },
+          "key": {
+            "description": "The setting.",
+            "type": "string"
+          },
+          "category": {
+            "description": "What the setting is about.",
+            "enum": [
+              "resources",
+              "replicas",
+              "probes",
+              "timeouts",
+              "env",
+              "image"
+            ]
+          },
+          "before": {
+            "description": "Old value, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "after": {
+            "description": "New value, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "change": {
+            "description": "How it changed.",
+            "enum": [
+              "added",
+              "removed",
+              "increased",
+              "decreased",
+              "changed"
+            ]
+          }
+        }
+      }
+    },
+    "diagnostics": {
+      "description": "What was skipped or could not be analyzed; the codes are listed in docs/INTERFACE.md.",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "code",
+          "severity",
+          "message",
+          "snapshot",
+          "path"
+        ],
+        "properties": {
+          "code": {
+            "description": "What it is about (docs/INTERFACE.md).",
+            "type": "string",
+            "pattern": "^RD[0-9]{3}$"
+          },
+          "severity": {
+            "description": "A `warning` may make the analysis partial.",
+            "enum": [
+              "error",
+              "warning",
+              "info"
+            ]
+          },
+          "message": {
+            "description": "Text for people.",
+            "type": "string"
+          },
+          "snapshot": {
+            "description": "The version it is about, or null for both.",
+            "enum": [
+              "before",
+              "after",
+              null
+            ]
+          },
+          "path": {
+            "description": "The file it is about, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      }
+    },
+    "completeness": {
+      "description": "Whether something may hide part of the change.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "static_status",
+        "reasons",
+        "notes",
+        "flow",
+        "before",
+        "after"
+      ],
+      "properties": {
+        "static_status": {
+          "description": "`partial` when something may hide part of this change; `reasons` says what.",
+          "enum": [
+            "complete",
+            "partial"
+          ]
+        },
+        "reasons": {
+          "description": "What can make the analysis of this change incomplete; the status is partial when there is any.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notes": {
+          "description": "Gaps elsewhere in the repository (unresolved calls, unanalyzed files, value flow) that cannot reach the change.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "flow": {
+          "description": "The functions of the analyzed code (not tests, examples, docs or benchmarks) that are changed or that the changed values reach, and how many of them the value flow follows fully: no write of a changed value it stops at and no construct it does not model.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "functions",
+            "followed"
+          ],
+          "properties": {
+            "functions": {
+              "description": "Functions the changed values reach.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "followed": {
+              "description": "Those of them whose value flow is fully modeled.",
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "before": {
+          "description": "Counts of the old version.",
+          "$ref": "#/$defs/counts"
+        },
+        "after": {
+          "description": "Counts of the new version.",
+          "$ref": "#/$defs/counts"
+        }
+      }
+    },
+    "explorations": {
+      "description": "Automatically generated before/after cases per entry function (--explore).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "entry",
+          "skipped",
+          "dimensions",
+          "combinations",
+          "counts",
+          "cases"
+        ],
+        "properties": {
+          "entry": {
+            "description": "The function run.",
+            "type": "string"
+          },
+          "skipped": {
+            "description": "Why it was not run, or null.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "same_code": {
+            "description": "Skipped because everything a call of the entry runs is the same code in both versions (docstrings, annotations nothing reads and formatting aside), so no input can tell them apart. skipped says it, and names a changed member of a class when an object of that class given as an input would be an exception.",
+            "type": "boolean"
+          },
+          "new_code": {
+            "description": "The entry is new in this change: each case runs the new version alone, so nothing is compared; counts.same are cases that return a value and counts.same_error cases that raise.",
+            "type": "boolean"
+          },
+          "notes": {
+            "description": "What is known about the entry besides its cases: what new code raises, the old and new values of names a module- or class-level change sets and the functions that read them, what a changed test checks differently, why Explore stopped before the case limit.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed_lines": {
+            "description": "How much of the changed code the cases with a known outcome ran: of the entry's own changed statements or, when only what it calls changed, of those of the changed functions it calls. Absent when there are none.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "statements",
+              "ran",
+              "not_run"
+            ],
+            "properties": {
+              "statements": {
+                "description": "Statements that differ, in both versions together. A compound statement counts by its first line and by the statements in its blocks.",
+                "type": "integer",
+                "minimum": 1
+              },
+              "ran": {
+                "description": "Those at least one case ran. With 0 the cases do not show what the change does.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "not_run": {
+                "description": "Where the others are, at most 20 places.",
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "function",
+                    "version",
+                    "start",
+                    "end"
+                  ],
+                  "properties": {
+                    "function": {
+                      "description": "Changed function the lines are in.",
+                      "type": "string"
+                    },
+                    "version": {
+                      "description": "The version the line numbers are of.",
+                      "enum": [
+                        "before",
+                        "after"
+                      ]
+                    },
+                    "start": {
+                      "description": "First line.",
+                      "type": "integer",
+                      "minimum": 1
+                    },
+                    "end": {
+                      "description": "Last line.",
+                      "type": "integer",
+                      "minimum": 1
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "dimensions": {
+            "description": "What was varied: inputs, fields of `self`, results of outside calls.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "name",
+                "kind",
+                "values"
+              ],
+              "properties": {
+                "name": {
+                  "description": "Name of the parameter, the field or the call.",
+                  "type": "string"
+                },
+                "kind": {
+                  "description": "What is varied.",
+                  "enum": [
+                    "input",
+                    "field",
+                    "stub"
+                  ]
+                },
+                "values": {
+                  "description": "The values tried.",
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/typed_value"
+                  }
+                }
+              }
+            }
+          },
+          "combinations": {
+            "description": "Cases these values would give; `cases` holds those that ran.",
+            "type": "integer",
+            "minimum": 0
+          },
+          "counts": {
+            "description": "Cases by outcome.",
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "same",
+              "same_error",
+              "output_changed",
+              "branch_changed",
+              "error_changed",
+              "unknown"
+            ],
+            "properties": {
+              "same": {
+                "description": "Cases with equal returned values, no branch change and no known difference in what the versions do outside the repository.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "same_error": {
+                "description": "Cases where both versions raised the same exception type.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "output_changed": {
+                "description": "Cases in which the versions returned something different.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "branch_changed": {
+                "description": "Cases with another branch and the same outcome.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "error_changed": {
+                "description": "Cases in which one version raised and the other did not, or raised something else.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "unknown": {
+                "description": "Cases without an answer.",
+                "type": "integer",
+                "minimum": 0
+              },
+              "outside_changed": {
+                "description": "Cases in which the versions use code outside the analyzed repository, or a function whose result a stub gives, differently (outside_changed of a case).",
+                "type": "integer",
+                "minimum": 0
+              },
+              "external": {
+                "description": "Cases that are not unknown and rely on code outside the analyzed repository.",
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "cases": {
+            "description": "The cases.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "inputs",
+                "stubs",
+                "before",
+                "after",
+                "output_changed",
+                "branch_changed",
+                "error_changed",
+                "same_error",
+                "unknown"
+              ],
+              "properties": {
+                "inputs": {
+                  "description": "Values of the parameters.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/typed_value"
+                  }
+                },
+                "stubs": {
+                  "description": "Results given to outside calls, and answers to questions about them.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/typed_value"
+                  }
+                },
+                "before": {
+                  "description": "The old version.",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "status",
+                    "result",
+                    "reason"
+                  ],
+                  "properties": {
+                    "status": {
+                      "description": "VALUE: it returned; ERROR: it raised; UNKNOWN: the outcome cannot be computed; ABSENT: this version has no such function.",
+                      "enum": [
+                        "VALUE",
+                        "ERROR",
+                        "UNKNOWN",
+                        "ABSENT"
+                      ]
+                    },
+                    "result": {
+                      "description": "What it returned, or null.",
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "description": "The exception, or why the outcome is unknown.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                },
+                "after": {
+                  "description": "The new version.",
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "status",
+                    "result",
+                    "reason"
+                  ],
+                  "properties": {
+                    "status": {
+                      "description": "VALUE: it returned; ERROR: it raised; UNKNOWN: the outcome cannot be computed; ABSENT: this version has no such function.",
+                      "enum": [
+                        "VALUE",
+                        "ERROR",
+                        "UNKNOWN",
+                        "ABSENT"
+                      ]
+                    },
+                    "result": {
+                      "description": "What it returned, or null.",
+                      "oneOf": [
+                        {
+                          "$ref": "#/$defs/typed_value"
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "reason": {
+                      "description": "The exception, or why the outcome is unknown.",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  }
+                },
+                "output_changed": {
+                  "description": "The versions returned, or left in their arguments, something different.",
+                  "type": "boolean"
+                },
+                "branch_changed": {
+                  "description": "They took another branch.",
+                  "type": "boolean"
+                },
+                "error_changed": {
+                  "description": "One raised and the other did not, or raised something else.",
+                  "type": "boolean"
+                },
+                "same_error": {
+                  "description": "Both versions raised the same exception type.",
+                  "type": "boolean"
+                },
+                "unknown": {
+                  "description": "The outcome of a version, or whether the two are equal, is not known.",
+                  "type": "boolean"
+                },
+                "unknown_reason": {
+                  "description": "Why the case is unknown when neither version's own reason says it: the rule that set unknown.",
+                  "type": "string"
+                },
+                "external": {
+                  "description": "The compared outcome relies on code outside the analyzed repository: a call there gave a placeholder value, or a generated stub answered a question about such a value.",
+                  "type": "boolean"
+                },
+                "outside_changed": {
+                  "description": "Both versions ran to the end and use code outside the analyzed repository, or a function whose result a stub gives, differently: another call, other arguments, or a decision about another outside value (difference says which). What they give or do there depends on that code, so nothing else is said about the case.",
+                  "type": "boolean"
+                },
+                "difference": {
+                  "description": "What differs when an output change has equal returned values (an argument the function leaves different, or dict keys in another order), or how the versions use outside code differently (outside_changed).",
+                  "type": "string"
+                },
+                "confidence": {
+                  "description": "How far a changed output or error can be trusted (docs/SIMULATION.md, Confidence of a finding). Only on cases whose output or error changed.",
+                  "enum": [
+                    "high",
+                    "medium",
+                    "low"
+                  ]
+                },
+                "confidence_reason": {
+                  "description": "Why the case has its confidence.",
+                  "type": "string"
+                },
+                "then_call": {
+                  "description": "What the entry returned was called with these inputs (by parameter name), then what that returned with the next ones; before and after are what the last call gave (a factory or decorator and the function it makes).",
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "$ref": "#/$defs/typed_value"
+                    }
+                  }
+                },
+                "fields": {
+                  "description": "Values of the attributes of `self`.",
+                  "type": "object",
+                  "additionalProperties": {
+                    "$ref": "#/$defs/typed_value"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}([0-9a-f]{24})?$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[bh]:(mod|cls|fn|call|ext|param|expr|cond|ret):"
+    },
+    "optional_id": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/id"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "node_kind": {
+      "enum": [
+        "MODULE",
+        "CLASS",
+        "FUNCTION",
+        "EXTERNAL",
+        "PARAMETER",
+        "EXPRESSION",
+        "CONDITION",
+        "RETURN",
+        "CALLSITE"
+      ]
+    },
+    "resolution": {
+      "enum": [
+        "RESOLVED",
+        "POSSIBLE",
+        "UNRESOLVED"
+      ]
+    },
+    "change_status": {
+      "enum": [
+        "ADDED",
+        "REMOVED",
+        "MODIFIED",
+        "UNCHANGED"
+      ]
+    },
+    "span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "start_line",
+        "start_column",
+        "end_line",
+        "end_column"
+      ],
+      "properties": {
+        "path": {
+          "description": "File, relative to the root of the repository.",
+          "type": "string",
+          "not": {
+            "pattern": "^(/|[A-Za-z]:\\\\)"
+          }
+        },
+        "start_line": {
+          "description": "From 1.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "start_column": {
+          "description": "From 1, in bytes of UTF-8.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "description": "From 1.",
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_column": {
+          "description": "From 1, after the last character.",
+          "type": "integer",
+          "minimum": 1
+        }
+      }
+    },
+    "callsite": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "source",
+        "construct"
+      ],
+      "properties": {
+        "id": {
+          "description": "Name of the call in this version.",
+          "type": "string",
+          "pattern": "^[bh]:call:"
+        },
+        "source": {
+          "description": "Where it is.",
+          "oneOf": [
+            {
+              "$ref": "#/$defs/span"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "construct": {
+          "description": "The kind of syntax that makes the call.",
+          "type": "string",
+          "pattern": "^(call|decorator|implicit:.+)$"
+        }
+      }
+    },
+    "snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sha",
+        "nodes",
+        "edges",
+        "unresolved_calls"
+      ],
+      "properties": {
+        "sha": {
+          "description": "The commit.",
+          "$ref": "#/$defs/sha"
+        },
+        "nodes": {
+          "description": "Functions, parameters, expressions, conditions, returns and calls.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "language",
+              "symbol",
+              "source"
+            ],
+            "properties": {
+              "id": {
+                "description": "Name of the node; stable within one report.",
+                "$ref": "#/$defs/id"
+              },
+              "kind": {
+                "description": "Kind of the node.",
+                "$ref": "#/$defs/node_kind"
+              },
+              "language": {
+                "description": "The language.",
+                "const": "python"
+              },
+              "symbol": {
+                "description": "Full dotted name of the function, class or module.",
+                "type": "string"
+              },
+              "source": {
+                "description": "Where it is; null for one outside the analyzed code.",
+                "oneOf": [
+                  {
+                    "$ref": "#/$defs/span"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "function": {
+                "description": "The function it is in.",
+                "$ref": "#/$defs/id"
+              },
+              "label": {
+                "description": "Short name.",
+                "type": "string"
+              },
+              "expression": {
+                "description": "Its source text.",
+                "type": "string"
+              }
+            }
+          }
+        },
+        "edges": {
+          "description": "Calls and value flow between them.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "from",
+              "to",
+              "resolution"
+            ],
+            "properties": {
+              "id": {
+                "description": "Name of the edge.",
+                "type": "string"
+              },
+              "kind": {
+                "description": "What connects the nodes.",
+                "$ref": "#/$defs/edge_kind"
+              },
+              "from": {
+                "description": "Where it starts.",
+                "$ref": "#/$defs/id"
+              },
+              "to": {
+                "description": "Where it ends.",
+                "$ref": "#/$defs/id"
+              },
+              "resolution": {
+                "description": "Whether the target is certain.",
+                "$ref": "#/$defs/resolution"
+              },
+              "callsite": {
+                "description": "The call that makes it.",
+                "$ref": "#/$defs/callsite"
+              },
+              "slot": {
+                "description": "The parameter or argument a value is passed in.",
+                "type": "string"
+              }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": {
+                    "kind": {
+                      "const": "CALLS"
+                    }
+                  }
+                },
+                "then": {
+                  "required": [
+                    "callsite"
+                  ]
+                }
+              }
+            ]
+          }
+        },
+        "unresolved_calls": {
+          "description": "Calls whose target is not known.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "caller",
+              "callsite",
+              "cause"
+            ],
+            "properties": {
+              "caller": {
+                "description": "Function that makes the call.",
+                "$ref": "#/$defs/id"
+              },
+              "callsite": {
+                "description": "The call.",
+                "$ref": "#/$defs/callsite"
+              },
+              "cause": {
+                "description": "Why its target is not known.",
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "python_files",
+        "parse_failures",
+        "skipped_files",
+        "callables",
+        "call_edges",
+        "unresolved_calls",
+        "flow_functions",
+        "flow_incomplete_functions"
+      ],
+      "properties": {
+        "python_files": {
+          "description": "Python files.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "parse_failures": {
+          "description": "Python files that could not be parsed.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "skipped_files": {
+          "description": "Files left out when the commit was read.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "callables": {
+          "description": "Functions and classes.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "call_edges": {
+          "description": "Calls with a known target.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "unresolved_calls": {
+          "description": "Calls without one.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "flow_functions": {
+          "description": "Functions whose value flow was computed.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "flow_incomplete_functions": {
+          "description": "Those of them with something the flow does not model.",
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "edge_kind": {
+      "enum": [
+        "CALLS",
+        "DEF_USE",
+        "CONTROL_DEP",
+        "ARG_TO_PARAM",
+        "RETURN_TO_CALL"
+      ]
+    },
+    "typed_value": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "repr"
+      ],
+      "properties": {
+        "type": {
+          "description": "Type of the value.",
+          "enum": [
+            "NoneType",
+            "bool",
+            "int",
+            "float",
+            "str",
+            "bytes",
+            "enum",
+            "list",
+            "tuple",
+            "dict",
+            "range",
+            "dict_keys",
+            "dict_values",
+            "dict_items",
+            "enumerate",
+            "zip",
+            "object",
+            "decimal",
+            "date",
+            "datetime",
+            "timedelta",
+            "function",
+            "call"
+          ]
+        },
+        "repr": {
+          "description": "The value as Python prints it.",
+          "type": "string"
+        },
+        "text": {
+          "type": "string",
+          "description": "The characters of a str value, or str() of a Decimal, date, datetime or timedelta."
+        },
+        "symbol": {
+          "type": "string",
+          "description": "The member symbol of an enum value, the class of an object, or the def a function value runs."
+        },
+        "json": {
+          "type": "string",
+          "description": "A list, tuple, dict, object, class or bytes value as scenario JSON text."
+        }
+      }
+    }
+  }
+}

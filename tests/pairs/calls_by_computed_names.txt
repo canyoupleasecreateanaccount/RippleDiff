@@ -1,0 +1,111 @@
+Calls of functions and classes that the code takes from a module by a name it has as a value.
+=== base m.py
+import sys
+
+import conf
+
+
+def do_run(x: int):
+    return x + 1
+
+
+def do_stop(x: int):
+    return x - 1
+
+
+def run(name: str, x: int):
+    return globals()["do_" + name](x)
+
+
+def got(name: str, x: int):
+    f = globals().get("do_" + name)
+    if f is None:
+        return 0
+    return f(x)
+
+
+def fixed(x: int):
+    return globals()["do_run"](x)
+
+
+def here(name: str, x: int):
+    return getattr(sys.modules[__name__], f"do_{name}")(x)
+
+
+def other(name: str, x: int):
+    return getattr(conf, name)(x)
+
+
+def made(kind: str):
+    return getattr(conf, f"{kind}Shape")(2).size
+
+
+def not_it(name: str, x: int):
+    return globals()["stop_" + name](x)
+=== base conf.py
+def big(x):
+    return x + 10
+
+
+class RoundShape:
+    def __init__(self, size):
+        self.size = size * 2
+=== head m.py
+import sys
+
+import conf
+
+
+def do_run(x: int):
+    return x + 2
+
+
+def do_stop(x: int):
+    return x - 1
+
+
+def run(name: str, x: int):
+    return globals()["do_" + name](x)
+
+
+def got(name: str, x: int):
+    f = globals().get("do_" + name)
+    if f is None:
+        return 0
+    return f(x)
+
+
+def fixed(x: int):
+    return globals()["do_run"](x)
+
+
+def here(name: str, x: int):
+    return getattr(sys.modules[__name__], f"do_{name}")(x)
+
+
+def other(name: str, x: int):
+    return getattr(conf, name)(x)
+
+
+def made(kind: str):
+    return getattr(conf, f"{kind}Shape")(2).size
+
+
+def not_it(name: str, x: int):
+    return globals()["stop_" + name](x)
+=== head conf.py
+def big(x):
+    return x + 11
+
+
+class RoundShape:
+    def __init__(self, size):
+        self.size = size * 3
+=== expect
+m.do_run: output_changed
+m.run: same same_error output_changed
+m.got: same output_changed
+m.fixed: output_changed
+m.here: same same_error output_changed
+m.other: same same_error output_changed
+m.made: same_error output_changed

@@ -1,0 +1,402 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/canyoupleasecreateanaccount/RippleDiff/docs/schema/scenario.schema.json",
+  "title": "RippleDiff scenario",
+  "description": "Input for `ripplediff analyze --scenario`. Values are Python None, bool, int (no decimal point), float (with a decimal point), str (a JSON string), list (array), dict (object, or {\"dict\": [[key, value], ...]} for other keys), tuple ({\"tuple\": [...]}) or an Enum member ({\"enum\": \"pkg.module.Class.MEMBER\"}, looked up in each version). Inputs bind by parameter name; stubs replace a callee symbol (as reported in analysis.json) with a fixed value. Version-specific maps override the shared ones.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "scenario_version",
+    "id",
+    "entry"
+  ],
+  "properties": {
+    "scenario_version": {
+      "enum": [
+        "1.0",
+        "0.1"
+      ],
+      "description": "Files written before RippleDiff 1.0 say 0.1; the format is the same."
+    },
+    "id": {
+      "type": "string",
+      "description": "Names the scenario in the report and in messages; unique within one run.",
+      "pattern": "^[A-Za-z0-9._-]{1,100}$"
+    },
+    "entry": {
+      "type": "string",
+      "description": "The function to run, by its full name (pkg.module.function, pkg.module.Class.method), in both versions.",
+      "minLength": 1
+    },
+    "inputs": {
+      "type": "object",
+      "description": "Arguments by parameter name, for both versions; a parameter that is left out takes its default. `self` is the object a method runs on.",
+      "additionalProperties": {
+        "$ref": "#/$defs/value"
+      }
+    },
+    "inputs_before": {
+      "type": "object",
+      "description": "Arguments for the old version only, in addition to `inputs` or in their place.",
+      "additionalProperties": {
+        "$ref": "#/$defs/value"
+      }
+    },
+    "inputs_after": {
+      "type": "object",
+      "description": "Arguments for the new version only, in addition to `inputs` or in their place.",
+      "additionalProperties": {
+        "$ref": "#/$defs/value"
+      }
+    },
+    "stubs": {
+      "type": "object",
+      "description": "Results of calls (`name`, or `name#2` for the second call), of functions that are not run, and answers to questions about values from outside (`?...`, as reasons and reports show them); docs/SIMULATION.md lists the forms.",
+      "additionalProperties": {
+        "$ref": "#/$defs/value"
+      }
+    },
+    "stubs_before": {
+      "type": "object",
+      "description": "Stubs for the old version only, in addition to `stubs` or in their place.",
+      "additionalProperties": {
+        "$ref": "#/$defs/value"
+      }
+    },
+    "stubs_after": {
+      "type": "object",
+      "description": "Stubs for the new version only, in addition to `stubs` or in their place.",
+      "additionalProperties": {
+        "$ref": "#/$defs/value"
+      }
+    },
+    "then_call": {
+      "description": "Call what the entry returns with these inputs (by parameter name; *args takes a list, **kwargs a dict), then what that returns with the next ones: the scenario's result is what the last call gives (a factory or decorator and the function it makes).",
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "inputs": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/value"
+            },
+            "description": "Arguments of this call, by parameter name."
+          }
+        }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "description": "Where the run stops; a run that reaches a limit is UNKNOWN.",
+      "additionalProperties": false,
+      "properties": {
+        "max_steps": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Capped at 1,000,000; default 100,000."
+        },
+        "max_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Capped at 200; default 64."
+        },
+        "max_cases": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Exploration only: most generated cases per function. Capped at 4096; default 64."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "value": {
+      "anyOf": [
+        {
+          "type": "null"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "string",
+          "maxLength": 10000
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/value"
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "enum"
+          ],
+          "properties": {
+            "enum": {
+              "type": "string",
+              "pattern": "^[A-Za-z_][A-Za-z0-9_.]*\\.[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "A member of an Enum class, by its full name (pkg.module.Color.RED)."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "class"
+          ],
+          "properties": {
+            "class": {
+              "type": "string",
+              "description": "A class itself, by its full name (pkg.module.Class, builtins.ValueError)."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "tuple"
+          ],
+          "properties": {
+            "tuple": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/value"
+              },
+              "description": "The items of a tuple."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "dict"
+          ],
+          "properties": {
+            "dict": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "minItems": 2,
+                "maxItems": 2,
+                "items": {
+                  "$ref": "#/$defs/value"
+                }
+              },
+              "description": "The [key, value] pairs of a dict, for keys that are not plain strings."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "object"
+          ],
+          "properties": {
+            "object": {
+              "type": "string",
+              "description": "An object of this class (pkg.module.Class), made without running its constructor."
+            },
+            "fields": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/value"
+              },
+              "description": "Its attributes; one that is read and not given is UNKNOWN."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "new"
+          ],
+          "properties": {
+            "new": {
+              "type": "string",
+              "description": "An object of this class (pkg.module.Class), made by running its constructor."
+            },
+            "args": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/value"
+              },
+              "description": "Arguments of the constructor, by parameter name."
+            },
+            "unfinished": {
+              "type": "boolean",
+              "description": "Where a statement of the constructor raises or cannot be run, go on after it; an attribute that gets no value is a value from outside the analyzed code."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "decimal"
+          ],
+          "properties": {
+            "decimal": {
+              "type": "string",
+              "description": "A decimal.Decimal, as text (\"1.50\")."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "date"
+          ],
+          "properties": {
+            "date": {
+              "type": "string",
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "A datetime.date (2024-02-29)."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "bytes"
+          ],
+          "properties": {
+            "bytes": {
+              "type": "string",
+              "description": "One character per byte, U+0000..U+00FF (Latin-1).",
+              "pattern": "^[\\u0000-\\u00ff]*$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "set"
+          ],
+          "properties": {
+            "set": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/value"
+              },
+              "description": "The items of a set."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "frozenset"
+          ],
+          "properties": {
+            "frozenset": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/value"
+              },
+              "description": "The items of a frozenset."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "int"
+          ],
+          "properties": {
+            "int": {
+              "type": "string",
+              "description": "An integer of any size.",
+              "pattern": "^-?\\d+$"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "datetime"
+          ],
+          "properties": {
+            "datetime": {
+              "type": "string",
+              "description": "A datetime.datetime in ISO format, without an offset (2024-02-29T12:30:00)."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "timedelta"
+          ],
+          "properties": {
+            "timedelta": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "days": {
+                  "type": "integer",
+                  "description": "Whole days."
+                },
+                "seconds": {
+                  "type": "integer",
+                  "description": "Whole seconds."
+                },
+                "microseconds": {
+                  "type": "integer",
+                  "description": "Whole microseconds."
+                },
+                "milliseconds": {
+                  "type": "integer",
+                  "description": "Whole milliseconds."
+                },
+                "minutes": {
+                  "type": "integer",
+                  "description": "Whole minutes."
+                },
+                "hours": {
+                  "type": "integer",
+                  "description": "Whole hours."
+                },
+                "weeks": {
+                  "type": "integer",
+                  "description": "Whole weeks."
+                }
+              },
+              "description": "A datetime.timedelta, by the arguments of its constructor."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "not": {
+            "required": [
+              "object"
+            ]
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/value"
+          }
+        }
+      ],
+      "description": "JSON integers bind as Python int, numbers with a decimal point or exponent as float, strings as str, arrays as list, objects as dict with str keys; {\"tuple\": [...]} is a tuple, {\"dict\": [[key, value], ...]} a dict with any keys and {\"enum\": symbol} an Enum member. {\"object\": class, \"fields\": {...}} is an instance whose attributes are set directly (no __init__ runs); {\"new\": class, \"args\": {...}} is one its constructor builds. {\"decimal\": \"1.10\"}, {\"date\": \"YYYY-MM-DD\"}, {\"datetime\": \"YYYY-MM-DDTHH:MM:SS\"} and {\"timedelta\": {\"days\": ..., \"seconds\": ...}} are decimal.Decimal and datetime values."
+    }
+  }
+}

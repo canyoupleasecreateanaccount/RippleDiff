@@ -12,49 +12,60 @@
   ],
   "properties": {
     "scenario_version": {
-      "enum": ["1.0", "0.1"],
+      "enum": [
+        "1.0",
+        "0.1"
+      ],
       "description": "Files written before RippleDiff 1.0 say 0.1; the format is the same."
     },
     "id": {
       "type": "string",
+      "description": "Names the scenario in the report and in messages; unique within one run.",
       "pattern": "^[A-Za-z0-9._-]{1,100}$"
     },
     "entry": {
       "type": "string",
+      "description": "The function to run, by its full name (pkg.module.function, pkg.module.Class.method), in both versions.",
       "minLength": 1
     },
     "inputs": {
       "type": "object",
+      "description": "Arguments by parameter name, for both versions; a parameter that is left out takes its default. `self` is the object a method runs on.",
       "additionalProperties": {
         "$ref": "#/$defs/value"
       }
     },
     "inputs_before": {
       "type": "object",
+      "description": "Arguments for the old version only, in addition to `inputs` or in their place.",
       "additionalProperties": {
         "$ref": "#/$defs/value"
       }
     },
     "inputs_after": {
       "type": "object",
+      "description": "Arguments for the new version only, in addition to `inputs` or in their place.",
       "additionalProperties": {
         "$ref": "#/$defs/value"
       }
     },
     "stubs": {
       "type": "object",
+      "description": "Results of calls (`name`, or `name#2` for the second call), of functions that are not run, and answers to questions about values from outside (`?...`, as reasons and reports show them); docs/SIMULATION.md lists the forms.",
       "additionalProperties": {
         "$ref": "#/$defs/value"
       }
     },
     "stubs_before": {
       "type": "object",
+      "description": "Stubs for the old version only, in addition to `stubs` or in their place.",
       "additionalProperties": {
         "$ref": "#/$defs/value"
       }
     },
     "stubs_after": {
       "type": "object",
+      "description": "Stubs for the new version only, in addition to `stubs` or in their place.",
       "additionalProperties": {
         "$ref": "#/$defs/value"
       }
@@ -70,13 +81,15 @@
             "type": "object",
             "additionalProperties": {
               "$ref": "#/$defs/value"
-            }
+            },
+            "description": "Arguments of this call, by parameter name."
           }
         }
       }
     },
     "limits": {
       "type": "object",
+      "description": "Where the run stops; a run that reaches a limit is UNKNOWN.",
       "additionalProperties": false,
       "properties": {
         "max_steps": {
@@ -128,7 +141,8 @@
           "properties": {
             "enum": {
               "type": "string",
-              "pattern": "^[A-Za-z_][A-Za-z0-9_.]*\\.[A-Za-z_][A-Za-z0-9_]*$"
+              "pattern": "^[A-Za-z_][A-Za-z0-9_.]*\\.[A-Za-z_][A-Za-z0-9_]*$",
+              "description": "A member of an Enum class, by its full name (pkg.module.Color.RED)."
             }
           }
         },
@@ -156,7 +170,8 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/value"
-              }
+              },
+              "description": "The items of a tuple."
             }
           }
         },
@@ -176,7 +191,8 @@
                 "items": {
                   "$ref": "#/$defs/value"
                 }
-              }
+              },
+              "description": "The [key, value] pairs of a dict, for keys that are not plain strings."
             }
           }
         },
@@ -188,13 +204,15 @@
           ],
           "properties": {
             "object": {
-              "type": "string"
+              "type": "string",
+              "description": "An object of this class (pkg.module.Class), made without running its constructor."
             },
             "fields": {
               "type": "object",
               "additionalProperties": {
                 "$ref": "#/$defs/value"
-              }
+              },
+              "description": "Its attributes; one that is read and not given is UNKNOWN."
             }
           }
         },
@@ -206,13 +224,15 @@
           ],
           "properties": {
             "new": {
-              "type": "string"
+              "type": "string",
+              "description": "An object of this class (pkg.module.Class), made by running its constructor."
             },
             "args": {
               "type": "object",
               "additionalProperties": {
                 "$ref": "#/$defs/value"
-              }
+              },
+              "description": "Arguments of the constructor, by parameter name."
             },
             "unfinished": {
               "type": "boolean",
@@ -228,7 +248,8 @@
           ],
           "properties": {
             "decimal": {
-              "type": "string"
+              "type": "string",
+              "description": "A decimal.Decimal, as text (\"1.50\")."
             }
           }
         },
@@ -241,7 +262,8 @@
           "properties": {
             "date": {
               "type": "string",
-              "pattern": "^\\d{4}-\\d{2}-\\d{2}$"
+              "pattern": "^\\d{4}-\\d{2}-\\d{2}$",
+              "description": "A datetime.date (2024-02-29)."
             }
           }
         },
@@ -270,7 +292,8 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/value"
-              }
+              },
+              "description": "The items of a set."
             }
           }
         },
@@ -285,7 +308,8 @@
               "type": "array",
               "items": {
                 "$ref": "#/$defs/value"
-              }
+              },
+              "description": "The items of a frozenset."
             }
           }
         },
@@ -311,7 +335,8 @@
           ],
           "properties": {
             "datetime": {
-              "type": "string"
+              "type": "string",
+              "description": "A datetime.datetime in ISO format, without an offset (2024-02-29T12:30:00)."
             }
           }
         },
@@ -327,27 +352,35 @@
               "additionalProperties": false,
               "properties": {
                 "days": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Whole days."
                 },
                 "seconds": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Whole seconds."
                 },
                 "microseconds": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Whole microseconds."
                 },
                 "milliseconds": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Whole milliseconds."
                 },
                 "minutes": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Whole minutes."
                 },
                 "hours": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Whole hours."
                 },
                 "weeks": {
-                  "type": "integer"
+                  "type": "integer",
+                  "description": "Whole weeks."
                 }
-              }
+              },
+              "description": "A datetime.timedelta, by the arguments of its constructor."
             }
           }
         },

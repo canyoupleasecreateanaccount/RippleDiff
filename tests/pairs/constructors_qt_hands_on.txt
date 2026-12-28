@@ -1,0 +1,92 @@
+`super().__init__(name=value)` of a class with a Qt base before one of the analyzed code: PyQt5 and PyQt6 give the keyword arguments they do not use to the next class.
+=== base m.py
+from PyQt5.QtCore import QObject
+from PyQt5.QtWidgets import QWidget
+from other import Base
+
+
+class Console:
+    def __init__(self, prompt="> ", width=80):
+        self.prompt = prompt
+        self.width = width
+
+
+class Needs:
+    def __init__(self, parts):
+        self.parts = parts
+
+
+class Shell(QObject, Console):
+    def __init__(self, prompt: str):
+        super().__init__(prompt=prompt)
+        self.depth = 1
+
+    def line(self, text: str):
+        return self.prompt + text
+
+    def wide(self):
+        return self.width + self.depth
+
+
+class Window(QWidget, Needs):
+    def __init__(self, parent=None):
+        super(Window, self).__init__(parent, parts=3)
+
+    def count(self):
+        return self.parts
+
+
+class Unknown(Base, Console):
+    def __init__(self, prompt: str):
+        super().__init__(prompt=prompt)
+
+    def line(self, text: str):
+        return self.prompt + text
+=== head m.py
+from PyQt5.QtCore import QObject
+from PyQt5.QtWidgets import QWidget
+from other import Base
+
+
+class Console:
+    def __init__(self, prompt="> ", width=80):
+        self.prompt = prompt
+        self.width = width
+
+
+class Needs:
+    def __init__(self, parts):
+        self.parts = parts
+
+
+class Shell(QObject, Console):
+    def __init__(self, prompt: str):
+        super().__init__(prompt=prompt)
+        self.depth = 2
+
+    def line(self, text: str):
+        return self.prompt + text + "!"
+
+    def wide(self):
+        return self.width + self.depth
+
+
+class Window(QWidget, Needs):
+    def __init__(self, parent=None):
+        super(Window, self).__init__(parent, parts=4)
+
+    def count(self):
+        return self.parts
+
+
+class Unknown(Base, Console):
+    def __init__(self, prompt: str):
+        super().__init__(prompt=prompt)
+
+    def line(self, text: str):
+        return self.prompt + text + "!"
+=== expect
+m.Shell.line: output_changed
+m.Shell.wide: output_changed
+m.Window.__init__: output_changed
+m.Unknown.line: output_changed unknown

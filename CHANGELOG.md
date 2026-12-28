@@ -14,11 +14,28 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 - [`docs/INTERFACE.md`](docs/INTERFACE.md): what stays the same through every 1.x version (options, exit codes, fields, diagnostic codes, scenario files) and what may change. Every field of the schema has a description.
 
+- More of Python is run, each compared with CPython 3.13:
+  - `super().method()` of a mixin, and of a class whose base is outside the repository: Explore asks what comes next and names it. Keywords that a PyQt constructor hands on to the next class are handed on.
+  - `shlex.split`, `shlex.join` and `shlex.quote`; `pow` with three arguments; `timedelta` with fractions, and its errors; `isinstance` and `issubclass` with something that is no type.
+  - `globals()["NAME"]`, `globals().get("NAME")` and `"NAME" in globals()`.
+  - `os.path.abspath` and `os.path.join` with a working directory from outside or a value that is no path; the `TypeError` of `super()` outside a method and of `sort(cmp=...)`.
+- Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
+
 ### Changed
 
 - The schema of `analysis.json` is 1.0, and so is the version of scenario files (`"scenario_version": "1.0"`); files that say `0.1` are read as before.
 
 ### Fixed
+
+- Readers of a changed name that take it by a name they compute are found: `globals()["RATE"]`, `getattr(config, f"LIMIT_{kind}")`, `getattr(self, kind + "_rows")`, `vars(config)`. So are calls of what is taken from a module that way (`globals()["do_" + action](x)`, `getattr(handlers, name)(x)`). A report could say "complete" and "0 direct callers" without them.
+
+- An error that only one version raises shows as a changed error also when code from outside ran before it or a value could not be computed in the other version, as long as the error does not come from what is unknown: an exception the changed code raises itself, a missing key, a wrong call. These cases were UNKNOWN or counted as "the versions call different functions outside".
+
+- `except Own:` around a call of outside code does not catch what that code raises: an exception class from outside the repository is not a subclass of one of the repository.
+
+- A function defined only inside a function that fails before the `def` is said to be never defined, with the error that keeps it from being, and is not run with made-up free variables.
+
+- A directory that is a plain library next to the project (`libs/tool/tool.py`, imported from the root by its path) is told from a package of the same name, also through `from .x import *`.
 
 - A comparison of a value from outside the analyzed code whose result is used as an object (`mask = scores > 0.5`, then `mask.sum()` or `mask[0]`, as arrays, tensors and data frames give) stays such a value. It was taken as a yes/no question, and the function failed on `True.sum()` in both versions.
 

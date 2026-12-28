@@ -1,0 +1,105 @@
+Changed names of a module or class that are read by a name that is not written out, or through `globals()`.
+=== base conf.py
+LIMIT_LOW = 1
+LIMIT_HIGH = 5
+RATE = 4
+=== base m.py
+import conf
+
+FACTOR = 2
+STEP_A = 1
+
+
+class Table:
+    max_rows = 10
+    min_rows = 1
+
+    def bound(self, which: str):
+        return getattr(self, f"{which}_rows")
+
+
+class Wide(Table):
+    def twice(self, which: str):
+        return getattr(self, which + "_rows") * 2
+
+
+def limit(kind: str):
+    if kind not in ("LOW", "HIGH"):
+        return 0
+    return getattr(conf, f"LIMIT_{kind}")
+
+
+def rate(kind: str):
+    return getattr(conf, "RATE_" + kind, 0)
+
+
+def factor():
+    return globals()["FACTOR"] * 3
+
+
+def step(name: str):
+    return globals().get("STEP_" + name, 0)
+
+
+def total(kind: str):
+    return limit(kind) + 1
+
+
+def settings():
+    return {k: v for k, v in vars(conf).items() if k.isupper()}
+=== head conf.py
+LIMIT_LOW = 1
+LIMIT_HIGH = 6
+RATE = 4
+=== head m.py
+import conf
+
+FACTOR = 3
+STEP_A = 2
+
+
+class Table:
+    max_rows = 11
+    min_rows = 1
+
+    def bound(self, which: str):
+        return getattr(self, f"{which}_rows")
+
+
+class Wide(Table):
+    def twice(self, which: str):
+        return getattr(self, which + "_rows") * 2
+
+
+def limit(kind: str):
+    if kind not in ("LOW", "HIGH"):
+        return 0
+    return getattr(conf, f"LIMIT_{kind}")
+
+
+def rate(kind: str):
+    return getattr(conf, "RATE_" + kind, 0)
+
+
+def factor():
+    return globals()["FACTOR"] * 3
+
+
+def step(name: str):
+    return globals().get("STEP_" + name, 0)
+
+
+def total(kind: str):
+    return limit(kind) + 1
+
+
+def settings():
+    return {k: v for k, v in vars(conf).items() if k.isupper()}
+=== expect
+m.limit: same output_changed
+m.total: same output_changed
+m.factor: output_changed
+m.step: same output_changed
+m.Table.bound: same same_error output_changed
+m.Wide.twice: same same_error output_changed
+m.settings: unknown

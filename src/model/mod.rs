@@ -613,6 +613,10 @@ pub struct SideRun {
     /// code: its outcome follows from the inputs and the code alone.
     #[serde(skip)]
     pub assumes_nothing: bool,
+    /// The exception the run ended with was made by a `raise` of the
+    /// analyzed code, outside any `except` block.
+    #[serde(skip)]
+    pub own_raise: bool,
     /// With the answers of this run a module of the analyzed code cannot be
     /// imported: there is no such run.
     #[serde(skip)]

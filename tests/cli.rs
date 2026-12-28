@@ -10438,11 +10438,11 @@ fn methods_passed_outside_call_outside_through_their_object() {
 }
 
 /// An unchanged helper of the analyzed code that stops on an outside
-/// value it was given (`globals()[seg]` of a version string read from a reply)
+/// value it was given (`exec(seg)` of a version string read from a reply)
 /// is a place a stub fills, even when it may have changed what it got.
 #[test]
 fn helpers_stopped_by_outside_values_are_stubbed() {
-    let before = "import json\nimport urllib.request\n\n\ndef _parse(v: str) -> tuple:\n    parts = []\n    for seg in v.strip().split('.'):\n        try:\n            parts.append(globals()[seg])\n        except ValueError:\n            parts.append(0)\n    return tuple(parts)\n\n\ndef latest():\n    with urllib.request.urlopen('https://example.org/x.json') as r:\n        return json.loads(r.read())['version']\n\n\ndef check(quiet: bool):\n    new = latest()\n    ok = _parse('0.1.0') >= _parse(new)\n    if not quiet:\n        print(f'up to date: {ok}')\n    return ok\n";
+    let before = "import json\nimport urllib.request\n\n\ndef _parse(v: str) -> tuple:\n    parts = []\n    for seg in v.strip().split('.'):\n        try:\n            parts.append(exec(seg))\n        except ValueError:\n            parts.append(0)\n    return tuple(parts)\n\n\ndef latest():\n    with urllib.request.urlopen('https://example.org/x.json') as r:\n        return json.loads(r.read())['version']\n\n\ndef check(quiet: bool):\n    new = latest()\n    ok = _parse('0.1.0') >= _parse(new)\n    if not quiet:\n        print(f'up to date: {ok}')\n    return ok\n";
     let after = before.replace("print(f'up to date: {ok}')", "print('up to date:', ok)");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.check");

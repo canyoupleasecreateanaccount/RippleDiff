@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Stmt, StmtFunctionDef};
+use ruff_python_ast::{CmpOp, Expr, Stmt, StmtFunctionDef};
 use ruff_text_size::Ranged;
 
 use super::eval::SimEnv;
@@ -45,6 +45,50 @@ pub struct Readers<'a> {
     /// that use the name itself, not something below it; `module:name` is
     /// a name a module imports.
     by_name: HashMap<String, Vec<u32>>,
+    /// By module or class, those that read names of it that are not written
+    /// out (`globals()[name]`, `getattr(conf, f"MAX_{kind}")`), with what
+    /// such a name starts and ends with.
+    computed: HashMap<String, Vec<(Ends, u32)>>,
+}
+
+/// The parts of a computed name that are written out: its start and its end.
+type Ends = (String, String);
+
+fn ends(name: &Expr) -> Ends {
+    let text = |e: &Expr| match e {
+        Expr::StringLiteral(s) => Some(s.value.to_str().to_owned()),
+        _ => None,
+    };
+    match name {
+        Expr::FString(f) => {
+            let mut parts = f.value.elements();
+            let literal = |e: Option<&ruff_python_ast::InterpolatedStringElement>| {
+                e.and_then(|e| e.as_literal())
+                    .map(|l| l.value.to_string())
+                    .unwrap_or_default()
+            };
+            let first = literal(parts.next());
+            (first, literal(parts.last()))
+        }
+        Expr::BinOp(b) if b.op == ruff_python_ast::Operator::Add => (
+            text(&b.left).unwrap_or_else(|| ends(&b.left).0),
+            text(&b.right).unwrap_or_default(),
+        ),
+        _ => Default::default(),
+    }
+}
+
+/// `sys.modules[__name__]`.
+pub(super) fn is_own_module(e: &Expr) -> bool {
+    matches!(e, Expr::Subscript(s)
+        if chain(&s.value).0 == ["sys", "modules"]
+            && matches!(&*s.slice, Expr::Name(n) if n.id.as_str() == "__name__"))
+}
+
+/// `globals()`.
+fn is_globals(e: &Expr) -> bool {
+    matches!(e, Expr::Call(c) if c.arguments.is_empty()
+        && matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "globals"))
 }
 
 /// The names a piece of code reads.
@@ -60,6 +104,25 @@ struct Reads<'a> {
     /// Local name -> what it is assigned from.
     assigned: BTreeMap<&'a str, Vec<&'a Expr>>,
     imports: Vec<&'a Stmt>,
+    /// Names read as items of `globals()`.
+    named: BTreeSet<&'a str>,
+    /// Computed names read of `globals()` (no chain) or of an object.
+    computed: BTreeSet<(Vec<&'a str>, Ends)>,
+}
+
+impl<'a> Reads<'a> {
+    /// `globals()` read by the name `key`.
+    fn global(&mut self, key: &'a Expr) {
+        match key {
+            Expr::StringLiteral(s) => {
+                self.named.insert(s.value.to_str());
+            }
+            _ => {
+                self.computed.insert((Vec::new(), ends(key)));
+                self.visit_expr(key);
+            }
+        }
+    }
 }
 
 /// `a.b.c` as its parts, innermost first; what it is read from otherwise.
@@ -113,13 +176,47 @@ impl<'a> Visitor<'a> for Reads<'a> {
         if let Expr::Call(c) = e
             && let Expr::Name(f) = c.func.as_ref()
             && matches!(f.id.as_str(), "getattr" | "hasattr")
-            && let [of, Expr::StringLiteral(name), ..] = &*c.arguments.args
-            && let (mut parts, None) = chain(of)
+            && let [of, name, rest @ ..] = &*c.arguments.args
         {
-            parts.push(name.value.to_str());
-            self.chains.insert(parts);
+            if is_own_module(of) {
+                self.global(name);
+                return rest.iter().for_each(|e| self.visit_expr(e));
+            }
+            let (mut parts, None) = chain(of) else {
+                return walk_expr(self, e);
+            };
+            match name {
+                Expr::StringLiteral(name) => {
+                    parts.push(name.value.to_str());
+                    self.chains.insert(parts);
+                }
+                _ => {
+                    self.computed.insert((parts, ends(name)));
+                    self.visit_expr(name);
+                }
+            }
+            return rest.iter().for_each(|e| self.visit_expr(e));
         }
         match e {
+            Expr::Subscript(s) if is_globals(&s.value) => self.global(&s.slice),
+            Expr::Call(c)
+                if let Expr::Attribute(a) = &*c.func
+                    && is_globals(&a.value)
+                    && matches!(a.attr.as_str(), "get" | "setdefault" | "pop")
+                    && let [key, rest @ ..] = &*c.arguments.args =>
+            {
+                self.global(key);
+                rest.iter().for_each(|e| self.visit_expr(e));
+            }
+            Expr::Compare(c)
+                if matches!(&*c.ops, [CmpOp::In | CmpOp::NotIn]) && is_globals(&c.operands[1]) =>
+            {
+                self.global(&c.operands[0]);
+            }
+            // Used in another way: any of the names.
+            _ if is_globals(e) => {
+                self.computed.insert(Default::default());
+            }
             Expr::Attribute(_) | Expr::Name(_) => {
                 let (parts, from) = chain(e);
                 match from {
@@ -164,6 +261,7 @@ impl<'a> Readers<'a> {
                 .collect(),
             units: Vec::new(),
             by_name: HashMap::default(),
+            computed: HashMap::default(),
         };
         for (symbol, callable) in &snap.callables {
             if callable.kind == NodeKind::Function
@@ -344,6 +442,49 @@ impl<'a> Readers<'a> {
         self.add(format!("{full}()"), unit);
     }
 
+    /// Note that `unit` reads a name the module imports from elsewhere.
+    fn read_imported(&mut self, name: &str, place: &Place, unit: u32) {
+        let Some(target) = self.snap.enums.alias(place.module, name) else {
+            return;
+        };
+        let target = target.to_owned();
+        self.add(format!("{}:{name}", place.module), unit);
+        // Imported there from elsewhere too.
+        if let Some((through, name)) = target.rsplit_once('.')
+            && self.snap.enums.alias(through, name).is_some()
+        {
+            self.add(format!("{through}:{name}"), unit);
+        }
+    }
+
+    /// Note that `unit` reads names of the module or class `of` that are
+    /// not written out.
+    fn read_computed(&mut self, of: &str, ends: &Ends, unit: u32) {
+        let mut line = self.snap.enums.line_of(of).unwrap_or_default();
+        if line.is_empty() && self.snap.modules.contains_key(of) {
+            line.push(of);
+        }
+        for of in line {
+            let list = self.computed.entry(of.to_owned()).or_default();
+            list.push((ends.clone(), unit));
+        }
+    }
+
+    /// What reads the full name `name`.
+    fn readers_of(&self, name: &str) -> impl Iterator<Item = &Unit> {
+        let written = self.by_name.get(name).into_iter().flatten().copied();
+        let (of, attribute) = name.rsplit_once('.').unwrap_or(("", name));
+        let computed = self.computed.get(of).into_iter().flatten();
+        let computed = computed
+            .filter(|((start, end), _)| {
+                attribute.len() >= start.len() + end.len()
+                    && attribute.starts_with(start.as_str())
+                    && attribute.ends_with(end.as_str())
+            })
+            .map(|(_, unit)| *unit);
+        written.chain(computed).map(|i| &self.units[i as usize])
+    }
+
     fn register(&mut self, reads: &Reads<'a>, place: &Place<'a>, unit: u32) {
         let package = enums::is_package(place.parsed);
         let imported: BTreeMap<String, String> = reads
@@ -371,20 +512,41 @@ impl<'a> Readers<'a> {
                 }
                 continue;
             }
-            if !imported.contains_key(parts[0])
-                && let Some(target) = self.snap.enums.alias(place.module, parts[0])
-            {
-                let target = target.to_owned();
-                self.add(format!("{}:{}", place.module, parts[0]), unit);
-                // Imported there from elsewhere too.
-                if let Some((through, name)) = target.rsplit_once('.')
-                    && self.snap.enums.alias(through, name).is_some()
-                {
-                    self.add(format!("{through}:{name}"), unit);
-                }
+            if !imported.contains_key(parts[0]) {
+                self.read_imported(parts[0], place, unit);
             }
             if let Some(full) = self.full(parts, place, &imported) {
+                // The module itself, given on: any of its names.
+                if self.snap.modules.contains_key(&full) {
+                    self.read_computed(&full, &Default::default(), unit);
+                }
                 self.read(&full, unit);
+            }
+        }
+        for name in &reads.named {
+            self.read_imported(name, place, unit);
+            let full = (self.snap.enums.resolve(place.module, &[name]))
+                .unwrap_or_else(|| format!("{}.{name}", place.module));
+            self.read(&full, unit);
+        }
+        for (of, ends) in &reads.computed {
+            let mut all: Vec<String> = Vec::new();
+            match of.as_slice() {
+                [] => all.push(place.module.to_owned()),
+                ["self" | "cls"] if !place.in_body => {
+                    all.extend(place.class.map(str::to_owned));
+                }
+                [name, ..] => {
+                    all.extend(place.typed.get(name).cloned().unwrap_or_default());
+                    let callee = reads.held.get(name).filter(|_| of.len() == 1);
+                    all.extend(callee.and_then(|c| self.full(c, place, &imported)));
+                    if all.is_empty() {
+                        all.extend(self.full(of, place, &imported));
+                    }
+                }
+            }
+            for of in all {
+                self.read_computed(&of, ends, unit);
             }
         }
         for (callee, attributes) in &reads.made {
@@ -543,9 +705,8 @@ impl<'a> Readers<'a> {
 
     /// The functions that read `name`, not through another value.
     pub fn direct(&self, name: &str) -> BTreeSet<String> {
-        let units = self.by_name.get(name).into_iter().flatten();
-        units
-            .filter_map(|&i| match &self.units[i as usize] {
+        self.readers_of(name)
+            .filter_map(|unit| match unit {
                 Unit::Function(f) | Unit::Definition(f) => Some(f.clone()),
                 Unit::Value(_) => None,
             })
@@ -560,8 +721,8 @@ impl<'a> Readers<'a> {
         let mut seen: BTreeSet<&str> = from.iter().map(String::as_str).collect();
         let mut queue: VecDeque<(&str, u32)> = seen.iter().map(|n| (*n, 1)).collect();
         while let Some((name, step)) = queue.pop_front() {
-            for &i in self.by_name.get(name).into_iter().flatten() {
-                match &self.units[i as usize] {
+            for unit in self.readers_of(name) {
+                match unit {
                     Unit::Function(_) if !functions && step == 1 => {}
                     Unit::Function(f) | Unit::Definition(f) => {
                         if out.len() < MAX_FUNCTIONS && !is_test_or_example(f) {

@@ -2080,6 +2080,12 @@ fn attributes_from(stmt: &Stmt, is_it: &dyn Fn(&Expr) -> bool) -> bool {
     }
 }
 
+/// Whether a call is `isinstance(x, it)` or `issubclass(x, it)`.
+fn type_argument(c: &ast::ExprCall, is_it: &dyn Fn(&Expr) -> bool) -> bool {
+    matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "isinstance" | "issubclass"))
+        && c.arguments.args.get(1).is_some_and(is_it)
+}
+
 fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
     struct V<'a> {
         param: &'a str,
@@ -2130,6 +2136,12 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                 Expr::Call(c) if json_texts::parses(c, &is_param) => self.out.called = true,
                 Expr::Call(c) if json_texts::parses(c, &|e| self.attr_of_param(e).is_some()) => {
                     let a = (c.arguments.args.first()).and_then(|e| self.attr_of_param(e));
+                    self.out.deep.extend(a.map(str::to_owned));
+                }
+                // `isinstance(x, p)`, `isinstance(x, config.types)`: a type.
+                Expr::Call(c) if type_argument(c, &is_param) => self.out.called = true,
+                Expr::Call(c) if type_argument(c, &|e| self.attr_of_param(e).is_some()) => {
+                    let a = (c.arguments.args.get(1)).and_then(|e| self.attr_of_param(e));
                     self.out.deep.extend(a.map(str::to_owned));
                 }
                 // No builtin value has a `__dict__`.
@@ -4729,8 +4741,10 @@ fn drop_undefined(best: &mut Exploration) {
 /// Cases with an object the constructor of one version does not make
 /// (`Stats(db)` raises now where it left that to its methods before): in
 /// that version there is none to call the function with, and what the
-/// constructor does differently is its own finding. They stay when no
-/// other case was settled.
+/// constructor does differently is its own finding. The same goes for a
+/// function defined in another one (a route in `create_app`) that raises in
+/// one version before it comes there. They stay when no other case was
+/// settled.
 fn drop_unbuilt(best: &mut Exploration) {
     if nothing_settled(best) {
         return;
@@ -4740,7 +4754,11 @@ fn drop_unbuilt(best: &mut Exploration) {
     let all = best.cases.len();
     best.cases.retain(|c| {
         let failed = (c.unknown && !c.outside_changed)
-            .then(|| [&c.before, &c.after].into_iter().find_map(build_failure))
+            .then(|| {
+                let sides = [&c.before, &c.after];
+                (sides.into_iter().find_map(build_failure))
+                    .or_else(|| sides.into_iter().find_map(enclosing_failure))
+            })
             .flatten();
         let gone = failed.is_some();
         if gone {
@@ -4753,7 +4771,7 @@ fn drop_unbuilt(best: &mut Exploration) {
     if let Some(why) = why {
         let gone = all - best.cases.len();
         best.notes.push(format!(
-            "{gone} case(s) left out: the constructor of one version does not make an object they use ({why})"
+            "{gone} case(s) left out: one version does not make an object they use, or not the function itself ({why})"
         ));
     }
 }
@@ -4808,6 +4826,17 @@ fn same_case(a: &ExploreCase, b: &ExploreCase) -> bool {
 fn build_failure(r: &CaseResult) -> Option<String> {
     let rest = r.reason.as_deref()?.strip_prefix("input '")?;
     let (_, why) = rest.split_once("' cannot be built in this version (")?;
+    Some(why.strip_suffix(')').unwrap_or(why).to_owned())
+}
+
+/// The error the function around a nested entry ended with before it came
+/// to its `def`.
+fn enclosing_failure(r: &CaseResult) -> Option<String> {
+    let (_, rest) = r
+        .reason
+        .as_deref()?
+        .split_once(crate::languages::python::eval::NOT_DEFINED)?;
+    let (_, why) = rest.split_once(" (raised ")?;
     Some(why.strip_suffix(')').unwrap_or(why).to_owned())
 }
 
@@ -7794,7 +7823,17 @@ fn explore_round(
         } else {
             certain.1
         };
-        let unsure_error = unsure_error && !(known_split && raising_certain);
+        // A `raise` of the analyzed code that the inputs alone lead to (a
+        // new check of an argument), or an error of what it computes from
+        // them (`range()` with a step of zero, a key a dict lacks): the
+        // other version goes past it, and an exception outside code may
+        // raise there is another one. Not one that says that the input is
+        // of a wrong kind, which outside code would not take either.
+        let checks = [&run.before, &run.after]
+            .into_iter()
+            .filter(|r| r.status == RunStatus::Error)
+            .all(|r| r.own_raise || computed_error(r));
+        let unsure_error = unsure_error && !((known_split || checks) && raising_certain);
         let split_past_assumptions =
             known_split && (unpaired_stubs || unpaired_questions) && !agree;
         let unpaired_stubs = unpaired_stubs && !agree && !known_split;
@@ -8313,6 +8352,28 @@ fn confidence(
             "the error changed for made-up inputs, which real callers may not pass",
         )
     })
+}
+
+/// An error of what the code computes, or of how it calls its own
+/// functions, whatever kind of values it was given. A text given where the
+/// format asks for a number (`"{:02X}".format("a")`) is of a wrong kind.
+fn computed_error(r: &crate::model::SideRun) -> bool {
+    let Some(reason) = side_exception(r) else {
+        return false;
+    };
+    let kind = reason.split(':').next().unwrap_or(reason);
+    match kind {
+        "ValueError" if reason.contains("Unknown format code") => false,
+        "ValueError" | "KeyError" | "IndexError" | "ZeroDivisionError" | "OverflowError"
+        | "UnboundLocalError" | "NameError" => true,
+        "TypeError" => {
+            reason.contains("() missing ")
+                || reason.contains("() takes ")
+                || reason.contains("() got an unexpected keyword argument")
+                || reason.contains("() got multiple values for argument")
+        }
+        _ => false,
+    }
 }
 
 /// An AttributeError for a method a number, a bool, None, a str or a
@@ -9020,6 +9081,7 @@ mod tests {
             known_conditions: Vec::new(),
             built_conditions: 0,
             assumes_nothing: false,
+            own_raise: false,
             impossible: false,
         };
         side.reason = Some(
@@ -9066,6 +9128,7 @@ mod tests {
             known_conditions: Vec::new(),
             built_conditions: 0,
             assumes_nothing: false,
+            own_raise: false,
             impossible: false,
         };
         let raising = side(GenEnd::Raise(

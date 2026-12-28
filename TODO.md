@@ -47,29 +47,33 @@ The quotas are flatter than the use of Python on purpose: a field with
 three commits says nothing about that field. Totals over all fields are
 reported twice, as they are and weighted by the shares in the base.
 
-- [ ] Find the repositories: per field a list of topics, of libraries a
+Done: [`research/corpus`](research/corpus/README.md), 10,000 pull requests
+of 8,719 repositories.
+
+- [x] Find the repositories: per field a list of topics, of libraries a
       project depends on and of known project lists; the field is then
       decided from the dependency files, not from the search that found
-      it, and 100 of these decisions are checked by hand.
-- [ ] Rules for a commit: a merged pull request; 8 to 900 changed lines of
+      it, and 100 of these decisions are checked by hand (89 are right).
+- [x] Rules for a commit: a merged pull request; 8 to 900 changed lines of
       Python outside tests, docs and examples; no change that only formats,
       retypes or bumps a version; at most two per repository; no
       repository that is in the present base; no forks or copies of
       another repository in the corpus.
-- [ ] In each field a spread that is written down: size of the change (a
+- [x] In each field a spread that is written down: size of the change (a
       third each of 8 to 40, 41 to 150 and 151 to 900 lines), size of the
-      repository (up to 5,000 lines, up to 50,000, larger; at least 30
-      over 200,000 lines in all), year of the change (2019 to now), code
+      repository (up to 35 Python files, up to 350, larger: files and not
+      lines, as they are counted without fetching the code), year of the change (2019 to now), code
       with and without annotations, `asyncio`, a `src` layout and
       several packages in one repository.
 - [ ] A set with known answers: at least 500 of the 10,000 are pull
       requests that broke something, found through a later one that fixes
       or reverts them and names them. Each has a note of what broke. They
       show how many real regressions the report names; so far only false
-      findings were counted, not missed ones.
-- [ ] Only names, commit ids, fields, notes and counts go into the
+      findings were counted, not missed ones. (540 are found, the notes
+      are written with the hand checks of each part.)
+- [x] Only names, commit ids, fields, notes and counts go into the
       repository (as in [`results/`](research/pilot-base/README.md)), no code. The code is fetched to be read, never installed or run.
-- [ ] Split before the first run: 2,000 commits (the same mix) are held
+- [x] Split before the first run: 2,000 commits (the same mix) are held
       out and run once, for the release. The other 8,000 are run in four
       parts of 2,000. Each part is measured before anyone looks at it,
       then studied and fixed; the first numbers of the next part show

@@ -249,6 +249,41 @@ pub(super) fn int_of(v: &Value) -> Option<BigInt> {
     }
 }
 
+/// `pow(base, exponent, modulus)` of ints; `None` for numbers so long that
+/// the result takes too much time.
+pub(super) fn modular_power(
+    base: BigInt,
+    exponent: BigInt,
+    modulus: BigInt,
+) -> Option<Result<BigInt, &'static str>> {
+    const MAX_BITS: u64 = 8192;
+    let zero = BigInt::from(0);
+    if modulus == zero {
+        return Some(Err("pow() 3rd argument cannot be 0"));
+    }
+    let size = BigInt::from(modulus.magnitude().clone());
+    if size == BigInt::from(1) {
+        return Some(Ok(zero));
+    }
+    if size.bits() > MAX_BITS || exponent.bits() > MAX_BITS {
+        return None;
+    }
+    let result = if exponent < zero {
+        match base.modinv(&size) {
+            Some(inverse) => inverse.modpow(&-exponent, &size),
+            None => return Some(Err("base is not invertible for the given modulus")),
+        }
+    } else {
+        base.modpow(&exponent, &size)
+    };
+    // The result has the sign of the modulus.
+    Some(Ok(if modulus < zero && result != zero {
+        result - size
+    } else {
+        result
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

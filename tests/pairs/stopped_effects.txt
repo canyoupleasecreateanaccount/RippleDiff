@@ -27,7 +27,7 @@ class Plain:
 
 
 def stop():
-    return globals()["ONE"]
+    return globals()["__one__"]
 
 
 def outside_given(x):
@@ -184,7 +184,7 @@ class Plain:
 
 
 def stop():
-    return globals()["ONE"]
+    return globals()["__one__"]
 
 
 def outside_given(x):

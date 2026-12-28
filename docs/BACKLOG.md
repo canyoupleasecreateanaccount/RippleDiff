@@ -6,6 +6,21 @@ run it is named after, so older sections describe older builds. What is
 planned for 1.0.0 is in [TODO.md](../TODO.md); pilots that found an item
 are in [PILOT.md](PILOT.md).
 
+## From the first part of the new corpus (1.0.0)
+
+- A submodule bound by `from .genshin import *` of a package whose
+  `__init__` itself imports it with `*` (`ui.MeToo`) has no value.
+- Two results whose outside calls differ are `outside_changed`, also when a
+  known part differs too (`success=True` and `success=False`): that part
+  should be named as a changed output.
+- `vars(module)` and `module.__dict__` have no value; what they may read is
+  counted (every name of the module).
+- `tokenize`, `io.BytesIO(...).readline`, `.__dict__` of a class made in a
+  function, `reversed()` of other objects.
+- Tornado's `@gen.coroutine` and Twisted's `inlineCallbacks`.
+- The static flow does not follow keywords a PyQt constructor hands on to
+  the next class (Explore does).
+
 ## From the work on partial reports
 
 What keeps the reports of the hard pilot commits partial, and what a
@@ -137,7 +152,7 @@ complete report still leaves out (changelog, 0.9.0):
   enough values to unpack" where the program would go on. 227 of 57,000
   cases on 16 pilot commits.
 - `dataclasses.fields(obj)`, `io.StringIO(text).readline` as a value,
-  `exec`, `globals()`, `reversed()` of a value from outside,
+  `exec`, `reversed()` of a value from outside,
   `list.insert` with an index from outside.
 
 ## From the first rounds on UNKNOWN cases for 0.9.0
@@ -159,7 +174,7 @@ small gaps:
 - A class with a constant bound twice in its body and used as a default
   (`K = 1; a: int = K; K = 2`), two classes of one name in a function,
   `Enum.__dict__`.
-- `globals()`, `eval()`, `exec`, `type(name, bases, dict)`, codecs such
+- `globals()` as a whole, `eval()`, `exec`, `type(name, bases, dict)`, codecs such
   as `punycode`.
 - A class inside the body of a class defined in a function (cachetools,
   m2c).

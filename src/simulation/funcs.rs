@@ -419,8 +419,8 @@ fn relevant_prefix(log: &[Value], result: &Value) -> usize {
 /// raise would end both runs. Attributes read are not calls. The error
 /// names the first call that differs, where that is known.
 pub fn calls_shared(
-    returning: Option<&[Value]>,
-    raising: Option<&[Value]>,
+    returning: Option<Vec<Value>>,
+    raising: Option<Vec<Value>>,
     before: &dyn SimEnv,
     after: &dyn SimEnv,
     states: (&State, &State),
@@ -436,8 +436,7 @@ pub fn calls_shared(
             })
         })
     };
-    let calls =
-        |log: &'_ [Value]| -> Vec<Value> { log.iter().filter(|v| !read(v)).cloned().collect() };
+    let calls = |log: Vec<Value>| -> Vec<Value> { log.into_iter().filter(|v| !read(&v)).collect() };
     let (r, e) = (calls(r), calls(e));
     for (x, y) in r.iter().zip(&e) {
         let (x, y) = if returning_first { (x, y) } else { (y, x) };

@@ -413,9 +413,11 @@ different: each call makes them afresh.
 
 Classes: `super()` along the method resolution order (C3) of the
 object's class, so a mixin's `super()` reaches the next class of the
-object (`class Store(Mixin, Base)`: from `Mixin` to `Base`); a class
-outside the analyzed code before other bases in that order makes it
-UNKNOWN, since where it goes depends on its own bases. Explicit
+object (`class Store(Mixin, Base)`: from `Mixin` to `Base`). With a class
+outside the analyzed code before other bases in that order, where it goes
+depends on that class: a question (`?super().save of lib.Base goes on to
+app.Next`) asks whether it is the next class of the analyzed code. The constructors of PyQt5 and PyQt6
+hand on the keywords the next class takes. Explicit
 `Base.method(self, ...)`, `metaclass=ABCMeta`, exception classes (`class
 ParseError(ValueError)`, matched by `except` through their bases), `@dataclass` (generated `__init__`, `__eq__`, `__repr__`,
 `frozen`, `order`, defaults including tuples of literals and a
@@ -651,8 +653,10 @@ The changed functions come first, then the others by how many steps they
 are away from the change: callers, and what reads a value the change sets
 at import, which is as near as a direct caller: a module
 constant or class attribute (`conf.LIMIT`, `from conf import LIMIT as L`,
-an import inside the function, `getattr(conf, "LIMIT")`, `self.size` in the
-class, its subclasses and its bases), an object, table or call result made
+an import inside the function, `getattr(conf, "LIMIT")`,
+`globals()["LIMIT"]`, `self.size` in the class, its subclasses and its
+bases; also by a name the code computes, `getattr(conf, f"MAX_{kind}")`,
+which every name that fits may be), an object, table or call result made
 at import from one, a decorator, a default value, an attribute a changed
 constructor sets another way. Functions that hold what a call of a changed
 function gave at import, and those a changed value reaches only through an
@@ -800,7 +804,9 @@ A text is tried for a parameter the code joins with a text (`a + " " +
 b`), gives to `getattr`, `os.getenv` or `import_module`; a number for one
 of `min(n, LIMIT)`. When the runs show that a parameter, or text made of
 it, was looked up in a container without success, the round runs again
-with keys that container has. A parameter without an annotation that is
+with keys that container has. The same holds for names of attributes and of
+`globals()`: with `getattr(self, f"{kind}_rows")` the inputs `kind` can
+have are read off the attributes that end with `_rows`. A parameter without an annotation that is
 handed on to a function of the analyzed code gets the type declared there,
 also through several calls. Where the declared class is a base class
 without the attributes the code reads (`node.op` of a `Node`), objects of
@@ -1660,6 +1666,14 @@ Only code that surely changed counts: a name that may hold something else
 does not. The same rule names the values two results hold: attributes set
 to a changed function on an object from outside are `sets ... to code that
 changed`.
+
+When one version ends with an error and the other does not, or with
+another one, the case is a changed error also after different outside
+calls, as long as the error is of the analyzed code: a `raise` it runs
+itself, or an error of what it computed (a missing key, a wrong call, an
+index or a name that is not there). An error that comes from an outside
+value of unknown kind is not one: then the case is UNKNOWN or
+`outside_changed`.
 
 Two results that hold external values are the same when their known parts
 are equal and their external parts came from the same calls with the same

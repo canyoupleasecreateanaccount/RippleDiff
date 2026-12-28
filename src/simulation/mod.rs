@@ -760,6 +760,10 @@ struct SideOutcome {
     given_unknown: BTreeMap<String, String>,
     /// See [`eval::RunResult::unlogged_calls`].
     unlogged_calls: bool,
+    /// See [`eval::RunResult::outside_inits`].
+    outside_inits: Vec<(usize, Value)>,
+    /// See [`eval::RunResult::unplaced_calls`].
+    unplaced_calls: bool,
     /// The calls stubs gave the results of: the function and the call as
     /// shown (see [`eval::StubCall::shown`]).
     stubbed: Vec<funcs::Stubbed>,
@@ -845,6 +849,22 @@ impl SideOutcome {
             .filter(|_| !self.unlogged_calls)
     }
 
+    /// The outside log with the constructors of outside base classes at
+    /// their places in it.
+    fn all_calls(&self) -> Option<Vec<Value>> {
+        let log = self.external_log.as_deref()?;
+        let mut all = Vec::with_capacity(log.len() + self.outside_inits.len());
+        let mut taken = 0;
+        for (at, call) in &self.outside_inits {
+            let at = (*at).clamp(taken, log.len());
+            all.extend_from_slice(&log[taken..at]);
+            all.push(call.clone());
+            taken = at;
+        }
+        all.extend_from_slice(&log[taken..]);
+        Some(all)
+    }
+
     /// The outcome of a side whose run (or the comparison of its values)
     /// could not be finished: unknown, with nothing recorded.
     fn unknown(reason: String) -> Self {
@@ -868,6 +888,7 @@ impl SideOutcome {
                 known_conditions: Vec::new(),
                 built_conditions: 0,
                 assumes_nothing: false,
+                own_raise: false,
                 impossible: false,
                 steps: 0,
             },
@@ -880,6 +901,8 @@ impl SideOutcome {
             stopped: Vec::new(),
             given_unknown: BTreeMap::new(),
             unlogged_calls: false,
+            outside_inits: Vec::new(),
+            unplaced_calls: false,
             stubbed: Vec::new(),
             args_after: Vec::new(),
             built_before: Vec::new(),
@@ -1004,6 +1027,7 @@ fn run_side_unguarded(
                 known_conditions: Vec::new(),
                 built_conditions: 0,
                 assumes_nothing: false,
+                own_raise: false,
                 impossible: false,
                 steps: 0,
             },
@@ -1016,6 +1040,8 @@ fn run_side_unguarded(
             stopped: Vec::new(),
             given_unknown: BTreeMap::new(),
             unlogged_calls: false,
+            outside_inits: Vec::new(),
+            unplaced_calls: false,
             stubbed: Vec::new(),
             args_after: Vec::new(),
             built_before: Vec::new(),
@@ -1456,6 +1482,7 @@ fn run_side_unguarded(
             known_conditions,
             built_conditions,
             assumes_nothing: out.assumed_at.is_none(),
+            own_raise: out.own_raise,
             impossible: out.impossible,
             steps: out.steps,
         },
@@ -1468,6 +1495,8 @@ fn run_side_unguarded(
         stopped: out.stopped,
         given_unknown: out.given_unknown,
         unlogged_calls: out.unlogged_calls,
+        outside_inits: out.outside_inits,
+        unplaced_calls: out.unplaced_calls,
         changed_given: out.changed_given,
         stubbed: out
             .stub_calls
@@ -2779,9 +2808,9 @@ fn paired(
         _ => None,
     };
     let (shared_calls, lone_call) = match lone {
-        Some((r, _, _)) if r.unlogged_calls => (false, None),
+        Some((r, _, _)) if r.unplaced_calls => (false, None),
         Some((r, e, first)) => {
-            let (r, e) = (r.external_log.as_deref(), e.external_log.as_deref());
+            let (r, e) = (r.all_calls(), e.all_calls());
             match funcs::calls_shared(r, e, before, after, states, first) {
                 Ok(()) => (true, None),
                 Err(call) => (false, call),

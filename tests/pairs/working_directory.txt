@@ -1,0 +1,57 @@
+Paths relative to the working directory, and `os.path.join` with something that is no path.
+=== base m.py
+import os
+from datetime import datetime, timedelta
+
+
+def full(name: str):
+    path = os.path.abspath(name)
+    return os.path.basename(path)
+
+
+def place(name: str):
+    return os.path.abspath(os.path.join("data", name))
+
+
+def joined(name: str):
+    root = os.environ.get("ROOT_DIR")
+    return os.path.join(root, name)
+
+
+def nothing(name: str):
+    return os.path.join(os.path.abspath("x"), None)
+
+
+def yesterday(days: float):
+    return (datetime(2024, 5, 1) - timedelta(days=days)).isoformat()
+=== head m.py
+import os
+from datetime import datetime, timedelta
+
+
+def full(name: str):
+    path = os.path.abspath(name)
+    return os.path.basename(path) + "~"
+
+
+def place(name: str):
+    return os.path.abspath(os.path.join("info", name))
+
+
+def joined(name: str):
+    root = os.environ.get("ROOT_DIR", "")
+    return os.path.join(root, name)
+
+
+def nothing(name: str):
+    return os.path.join(os.path.abspath("x"), name)
+
+
+def yesterday(days: float):
+    return (datetime(2024, 5, 1) - timedelta(days=days, hours=0.5)).isoformat()
+=== expect
+m.full: output_changed
+m.place: output_changed
+m.joined: branch_changed error_changed
+m.nothing: branch_changed error_changed
+m.yesterday: output_changed

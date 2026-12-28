@@ -51,6 +51,9 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "inspect.isgeneratorfunction",
     "inspect.isasyncgenfunction",
     "re.escape",
+    "shlex.join",
+    "shlex.quote",
+    "shlex.split",
     "posixpath.join",
     "posixpath.basename",
     "posixpath.dirname",
@@ -235,6 +238,8 @@ impl Interp<'_> {
             "urllib.parse.quote" | "urllib.parse.quote_plus" => &["safe", "encoding", "errors"],
             "urllib.parse.unquote" | "urllib.parse.unquote_plus" => &["encoding", "errors"],
             "copy.deepcopy" => &["memo"],
+            // Other arguments than known text leave the call outside.
+            "shlex.split" | "shlex.quote" | "shlex.join" => &["*"],
             // `eval_str` makes text annotations into values; the values of
             // annotations are not known in either case.
             "inspect.signature" => &["eval_str"],
@@ -281,6 +286,23 @@ impl Interp<'_> {
                 Ok(v) => Some(v),
                 Err(why) => self.unknown(why),
             });
+        }
+        if let Some(function) = name.strip_prefix("shlex.") {
+            let known = if kwargs.is_empty() {
+                super::shell::call(function, &args)
+            } else {
+                None
+            };
+            return match known {
+                Some(Ok(v)) => Ok(Some(v)),
+                Some(Err(message)) => Err(value_error(message)),
+                None => {
+                    let args: Vec<Val> = args.into_iter().map(Some).collect();
+                    let named: Vec<(String, Val)> =
+                        kwargs.into_iter().map(|(k, v)| (k, Some(v))).collect();
+                    Ok(self.external_call(name, &args, &named))
+                }
+            };
         }
         // `re.escape`: CPython 3.7+ escapes these characters only.
         if name == "re.escape" {

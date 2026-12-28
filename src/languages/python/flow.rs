@@ -2925,7 +2925,7 @@ impl<'a> Builder<'a> {
         for a in handed_args(call) {
             let method = match (a.method, a.value) {
                 (Some(m), _) => Some(m.to_owned()),
-                (_, Expr::Attribute(a)) => Some(a.attr.to_string()),
+                (_, Expr::Attribute(a)) => Some(super::privates::written(&a.attr).to_owned()),
                 _ => None,
             };
             let key = (id.to_owned(), a.slot);

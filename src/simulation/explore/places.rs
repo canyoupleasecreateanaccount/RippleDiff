@@ -226,7 +226,7 @@ fn all_stores<'e>(env: &'e dyn SimEnv, place: &str) -> Vec<Store<'e>> {
                 continue;
             };
             for method in rec.methods.keys() {
-                let symbol = format!("{class}.{method}");
+                let symbol = rec.symbol_of(&class, method);
                 let Some((def, ..)) = env.function(&symbol) else {
                     continue;
                 };

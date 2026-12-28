@@ -67,11 +67,8 @@ pub(super) fn names(modules: &BTreeMap<String, ParsedModule>) -> Vec<&str> {
                     .last()
                     .is_some_and(|n| n.starts_with("singledispatch"))
             {
-                self.0.extend(a.targets.iter().filter_map(|t| match t {
-                    Expr::Name(n) => Some(n.id.as_str()),
-                    Expr::Attribute(a) => Some(a.attr.as_str()),
-                    _ => None,
-                }));
+                self.0
+                    .extend(a.targets.iter().filter_map(super::privates::last_written));
             }
             walk_stmt(self, s);
         }

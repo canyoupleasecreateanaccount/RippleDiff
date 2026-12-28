@@ -43,6 +43,7 @@ mod named_calls;
 pub mod names;
 mod on_classes;
 pub mod paths;
+pub mod privates;
 pub mod readers;
 pub mod rebinding;
 pub mod regex;
@@ -264,6 +265,8 @@ impl ParsedModule {
     }
 
     pub(crate) fn new(path: String, text: String, parsed: Parsed<ModModule>) -> ParsedModule {
+        let mut ast = parsed.into_syntax();
+        privates::read(&mut ast, &text);
         ParsedModule {
             path,
             index: LineIndex::from_source_text(&text),
@@ -273,7 +276,7 @@ impl ParsedModule {
             compared: std::sync::OnceLock::new(),
             names: NameFacts::default(),
             text,
-            ast: parsed.into_syntax(),
+            ast,
         }
     }
 
@@ -391,7 +394,7 @@ fn index_defs(
             // it is the function.
             Stmt::FunctionDef(f) if is_overload_stub(f, &module.ast.body) => {}
             Stmt::FunctionDef(f) => {
-                let base = format!("{scope}.{}", f.name.id);
+                let base = privates::symbol_in(scope, &f.name);
                 let symbol = unique(&base, seen);
                 let text = text_hash(&module.text[stmt.range()]);
                 callables.insert(
@@ -423,7 +426,7 @@ fn index_defs(
                 );
             }
             Stmt::ClassDef(c) => {
-                let base = format!("{scope}.{}", c.name.id);
+                let base = privates::symbol_in(scope, &c.name);
                 let symbol = unique(&base, seen);
                 let mut header = c.clone();
                 header.body = c
@@ -3134,8 +3137,7 @@ impl Staged {
 fn called_name(func: &ruff_python_ast::Expr) -> Option<String> {
     use ruff_python_ast::Expr;
     match func {
-        Expr::Name(n) => Some(n.id.to_string()),
-        Expr::Attribute(a) => Some(a.attr.to_string()),
+        Expr::Name(_) | Expr::Attribute(_) => privates::last_written(func).map(str::to_owned),
         // `getattr(shape, "area")()`
         Expr::Call(c) => match flow::get_call(c) {
             Some((_, Expr::StringLiteral(s), _)) => Some(s.value.to_str().to_owned()),
@@ -3540,11 +3542,7 @@ fn wrapped_functions(modules: &BTreeMap<String, ParsedModule>) -> crate::fast::H
             {
                 let named = c.arguments.keywords.iter().map(|k| &k.value);
                 for a in c.arguments.args.iter().chain(named) {
-                    match a {
-                        Expr::Name(n) => self.names.insert(n.id.as_str()),
-                        Expr::Attribute(a) => self.names.insert(a.attr.as_str()),
-                        _ => false,
-                    };
+                    self.names.extend(privates::last_written(a));
                 }
             }
             walk_expr(self, e);
@@ -4582,7 +4580,7 @@ fn resolve_self_calls(
         // An instance method directly in the class body.
         if !records
             .get(class)
-            .and_then(|r| r.methods.get(method))
+            .and_then(|r| r.methods.get(&privates::mangled(class, method)))
             .is_some_and(|d| d.is_empty() || d == "property")
         {
             continue;
@@ -4630,7 +4628,7 @@ fn resolve_self_calls(
         let mut rebinds = Rebinds(first, false);
         rebinds.visit_body(&def.body);
         if !rebinds.1 {
-            calls.push((i, class, a.attr.to_string()));
+            calls.push((i, class, privates::mangled(class, &a.attr)));
         }
     }
     if calls.is_empty() {
@@ -4690,9 +4688,9 @@ fn resolve_self_calls(
             let kr = &records[k];
             let found = match kr.methods.get(name) {
                 Some(d) if d == "property" => return None,
-                Some(_) => name,
+                Some(_) => privates::own_name(k, name),
                 None => match kr.method_aliases.get(name) {
-                    Some(target) => target.as_str(),
+                    Some(target) => privates::own_name(k, target),
                     None if kr.body_names.contains(name) => return None,
                     None => continue,
                 },
@@ -6681,8 +6679,8 @@ fn attribute_sites(modules: &BTreeMap<String, ParsedModule>) -> AttributeSites<'
                     }
                     let outer = self.method_self.take();
                     let name = match self.class.last() {
-                        Some(parent) => format!("{parent}.{}", c.name.id),
-                        None => format!("{}.{}", self.module, c.name.id),
+                        Some(parent) => privates::symbol_in(parent, &c.name),
+                        None => privates::symbol_in(self.module, &c.name),
                     };
                     self.class.push(name);
                     walk_stmt(self, stmt);
@@ -8742,7 +8740,7 @@ fn handed_links(
                 (None, _) => of(&format!("{base}.{first}"), 0),
                 // `self.work`, `cls.work`.
                 (Some(m), Some(class)) if matches!(first, "self" | "cls") && !m.contains('.') => {
-                    let (found, kind) = enums.find_method(class, m)?;
+                    let (found, kind) = enums.find_method(class, &privates::mangled(class, m))?;
                     let offset = usize::from(kind != "staticmethod");
                     of(&found, offset).filter(|_| kind != "property")
                 }
@@ -8780,8 +8778,8 @@ fn handed_links(
         match bindings.follow(&dotted, modules, 0) {
             NameTarget::Symbol(s) => of(&s, 0).or_else(|| {
                 // `Work.run` of a class.
-                let (class, m) = s.rsplit_once('.')?;
-                let (found, kind) = enums.find_method(class, m)?;
+                let (class, _) = s.rsplit_once('.')?;
+                let (found, kind) = enums.find_method(class, &privates::attribute_of(&s))?;
                 of(&found, usize::from(kind == "classmethod")).filter(|_| kind != "property")
             }),
             _ => None,

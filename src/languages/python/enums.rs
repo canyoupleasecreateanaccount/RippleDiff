@@ -731,6 +731,13 @@ pub const REBOUND: &str = "rebound";
 pub(super) const ANY_NAME: &str = "*";
 
 impl RecordDef {
+    /// The symbol of the method of this class, called `class`, that
+    /// attributes have as `name`: the last one of the body.
+    pub fn symbol_of(&self, class: &str, name: &str) -> String {
+        let last = self.repeated.get(name).map_or(name, String::as_str);
+        format!("{class}.{last}")
+    }
+
     /// Whether `name` is a field that a generated `__init__` sets, or that
     /// of a class from outside in the class's line may set (`outside`, as a
     /// pydantic model has it): what the class gives for it is a default.
@@ -1269,7 +1276,7 @@ impl<'a> ruff_python_ast::visitor::Visitor<'a> for Stores {
                         .next()
                         .map(|p| p.name().to_string())
                         .unwrap_or_default();
-                    self.current_method = Some((format!("{class}.{}", f.name.id), this));
+                    self.current_method = Some((super::privates::symbol_in(class, &f.name), this));
                 }
                 self.depth += 1;
                 self.fn_depth += u32::from(is_fn);
@@ -4607,7 +4614,7 @@ impl EnumIndex {
                 let around: Option<std::rc::Rc<LocalScope>> = around;
                 match stmt {
                     Stmt::FunctionDef(f) => {
-                        let scope = format!("{scope}.{}", f.name.id);
+                        let scope = super::privates::symbol_in(&scope, &f.name);
                         let mut own = around.as_deref().cloned().unwrap_or_default();
                         let bound = super::flow::local_names(f);
                         own.classes.retain(|n, _| !bound.contains(n));
@@ -4631,7 +4638,7 @@ impl EnumIndex {
                         }
                     }
                     Stmt::ClassDef(c) => {
-                        let symbol = format!("{scope}.{}", c.name.id);
+                        let symbol = super::privates::symbol_in(&scope, &c.name);
                         if let Some(l) = &around
                             && l.classes.get(c.name.id.as_str()) == Some(&symbol)
                             && let Some(def) = self.local_record(name, &m.ast.body, c, l)
@@ -5479,9 +5486,14 @@ impl EnumIndex {
         };
         // Defs with the same name get `#2`, `#3`, ... in their symbols.
         let mut def_count: BTreeMap<String, u32> = BTreeMap::new();
-        let symbol_of = |name: &str, n: u32| match n {
-            1 => name.to_owned(),
-            n => format!("{name}#{n}"),
+        // A name the class makes its own is as written in them.
+        let own_class = super::privates::written(&c.name);
+        let symbol_of = |name: &str, n: u32| {
+            let name = super::privates::own_name(own_class, name);
+            match n {
+                1 => name.to_owned(),
+                n => format!("{name}#{n}"),
+            }
         };
         // Properties made by a call (`x = property(get_x)`).
         let mut called: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -5593,8 +5605,10 @@ impl EnumIndex {
                     if !(kind == "setter"
                         && def.methods.get(&name).is_some_and(|k| k == "property"))
                     {
-                        if n > 1 && !overload_stub(f) {
-                            def.repeated.insert(name.clone(), symbol_of(&name, n));
+                        // `__load` of a class `Row` is its `_Row__load`.
+                        let symbol = symbol_of(&name, n.max(1));
+                        if symbol != name && !(n > 1 && overload_stub(f)) {
+                            def.repeated.insert(name.clone(), symbol);
                         }
                         def.methods.insert(name, kind);
                     }
@@ -5777,14 +5791,6 @@ impl EnumIndex {
         // A class with an `__init__` of its own never gets a generated one.
         if def.own_init() && def.opaque.as_deref() == Some("dataclass option init") {
             def.opaque = None;
-        }
-        // `__x` in a class body is mangled to `_Class__x`.
-        if def
-            .fields
-            .iter()
-            .any(|f| f.name.starts_with("__") && !f.name.ends_with("__"))
-        {
-            def.opaque = Some("a field with a mangled name (__x)".into());
         }
         // Assigned once, reading no name the class body binds (in a class
         // body those would shadow the module's).
@@ -6114,6 +6120,14 @@ impl EnumIndex {
         self.modules.contains(top) || has_inside(&self.modules, top)
     }
 
+    /// The kind of the method of `class` with this name at the end of its
+    /// symbol, by its decorator.
+    pub fn kind_of_method(&self, class: &str, name: &str) -> Option<&str> {
+        let methods = &self.record_def(class)?.methods;
+        let kind = methods.get(&super::privates::mangled(class, name))?;
+        Some(kind.as_str())
+    }
+
     /// The symbol of method `name` for instances of `class` (own class
     /// first, then bases), with its decorator kind.
     pub fn find_method(&self, class: &str, name: &str) -> Option<(String, &str)> {
@@ -6325,7 +6339,8 @@ impl EnumIndex {
                 continue;
             };
             if r.nested.contains(name) {
-                return Some(Value::Class(format!("{c}.{name}").as_str().into()));
+                let own = super::privates::own_name(c, name);
+                return Some(Value::Class(format!("{c}.{own}").as_str().into()));
             }
             if let Some(v) = r.class_attrs.get(name) {
                 return Some(v.value());
@@ -6929,6 +6944,16 @@ impl EnumIndex {
             if let Some(class) = self.inherited_class(&full) {
                 return class;
             }
+            // `Row.__load` in the code of `Row` is written `Row._Row__load`.
+            if let Some((class, name)) = full.rsplit_once('.')
+                && super::privates::is_mangled(name)
+            {
+                let own = format!("{class}.{}", super::privates::own_name(class, name));
+                let method = || self.records.get(class)?.methods.get(name);
+                if self.records.contains_key(&own) || own != full && method().is_some() {
+                    return own;
+                }
+            }
             if self.classes.contains_key(&full)
                 || behind_name(&full)
                 || self.constants.contains_key(&full)
@@ -6980,7 +7005,8 @@ impl EnumIndex {
         let has = |b: &&String| self.records.get(*b).is_some_and(|b| b.binds(name));
         let base = r.bases.iter().find(has)?;
         let nested = &self.records.get(base)?.nested;
-        nested.contains(name).then(|| format!("{base}.{name}"))
+        let own = super::privates::own_name(base, name);
+        nested.contains(name).then(|| format!("{base}.{own}"))
     }
 
     fn split_member<'a>(&self, full: &'a str) -> Option<(&'a str, &'a str)> {
@@ -7124,11 +7150,17 @@ fn sets_value(body: &[Stmt]) -> bool {
 }
 
 /// Whether the Enum class `class` makes no member of a name of its body:
-/// `_ignore_`, `__slots__`, `__private`.
-fn no_member_name(name: &str) -> bool {
+/// `_ignore_`, `__slots__`, `__private` (`_Color__private` there).
+fn no_member_name(class: &str, name: &str) -> bool {
     let dunder = name.len() > 4 && name.starts_with("__") && name.ends_with("__");
     let sunder = name.len() > 2 && name.starts_with('_') && name.ends_with('_');
-    dunder || sunder || name.starts_with("__")
+    // Python looks for the name of the class as it is written: `__private`
+    // of a class `_Color` is a member.
+    let short = class.rsplit('.').next().unwrap_or(class);
+    let private = (name.strip_prefix('_'))
+        .and_then(|n| n.strip_prefix(short)?.strip_prefix("__"))
+        .is_some_and(|n| !n.is_empty() && !n.ends_with("__"));
+    dunder || sunder || private
 }
 
 /// Whether an Enum class makes no member of a name with this value: a
@@ -7237,7 +7269,7 @@ fn members(
                 },
             };
         }
-        if no_member_name(target)
+        if no_member_name(super::privates::written(&c.name), target)
             || no_member_value(value, &methods)
             || ignored.iter().any(|n| n == target)
         {
@@ -7382,7 +7414,7 @@ fn classes_of<'a>(
                 let same =
                     |s: &&&Stmt| matches!(s, Stmt::ClassDef(o) if o.name.id.as_str() == name);
                 if body.iter().filter(same).count() == 1 {
-                    let own = format!("{symbol}.{name}");
+                    let own = super::privates::symbol_in(symbol, &i.name);
                     out.push((own.clone(), i, Some(around.clone())));
                     inner(&own, top, i, out);
                     around.classes.insert(name.to_owned(), own);

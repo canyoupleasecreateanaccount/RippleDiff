@@ -1025,7 +1025,12 @@ cases it has not answered, at least 8 later (4 when they take much more
 than the share), with a note that says how many. It also ends when the
 first cases it answers all run out of steps, as in a loop that only
 something outside would end. When no case came to a changed line, the
-search for inputs that do has a share of its own.
+search for inputs that do has a share of its own. The last thing it tries
+are separate answers: calls of the same outside code at different places
+are asked about together (`a = get("a")` and `b = get("b")`: is either
+`shown`?), so a line behind `if a.shown: ... elif b.shown:` is not
+reached. In these cases the first three calls at each place have answers
+of their own, and a note says how many cases that added.
 One limit depends on the machine: after twice `--explore-seconds` no new
 function or stub round starts, and the functions left are listed as
 skipped with that reason. `--explore-seconds 0` lifts both limits; only
@@ -1134,7 +1139,8 @@ makes the generator unknown. A generator sharing closure cells with other
 code runs this way only when it changes neither its arguments nor module
 state. Its call read whole right away (`list(gen())`, `tuple`, `set`,
 `sorted`, `sum`, `min`, `max`, `dict`, `"sep".join(gen())`) needs no
-check, since no other code runs in between. A generator that
+check, since no other code runs in between; the same goes for an object
+whose `__iter__` is a generator function (`list(rows)`). A generator that
 does not finish within a step allowance is unknown. A generator that
 raises `StopIteration` (also from `next()` on an exhausted iterator)
 raises `RuntimeError: generator raised StopIteration` instead (PEP 479).

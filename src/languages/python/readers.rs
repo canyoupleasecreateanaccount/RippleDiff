@@ -433,10 +433,19 @@ impl<'a> Readers<'a> {
             let rest = &full[at + 1..];
             let name = &rest[..rest.find('.').unwrap_or(rest.len())];
             self.add(full[..at + 1 + name.len()].to_owned(), unit);
+            // `_Row__load` of a class `Row` is its method `__load`.
+            let own = super::privates::own_name(&full[..at], name);
+            if own != name {
+                self.add(format!("{}.{own}", &full[..at]), unit);
+            }
             let line = self.snap.enums.line_of(&full[..at]).unwrap_or_default();
             for class in line.into_iter().skip(1) {
                 let inherited = format!("{class}.{name}");
                 self.add(inherited, unit);
+                let own = super::privates::own_name(class, name);
+                if own != name {
+                    self.add(format!("{class}.{own}"), unit);
+                }
             }
         }
         self.add(format!("{full}()"), unit);
@@ -629,13 +638,13 @@ impl<'a> Readers<'a> {
                     let mut reads = Reads::default();
                     under.iter().for_each(|e| reads.visit_expr(e));
                     if !reads.chains.is_empty() {
-                        let unit = Unit::Value(format!("{symbol}.{}", d.name.as_str()));
+                        let unit = Unit::Value(super::privates::symbol_in(symbol, &d.name));
                         let unit = self.unit(unit);
                         self.register(&reads, place, unit);
                     }
                 }
                 Stmt::ClassDef(c) => {
-                    let class = format!("{symbol}.{}", c.name.as_str());
+                    let class = super::privates::symbol_in(symbol, &c.name);
                     let Some((class, _)) = self.snap.callables.get_key_value(&class) else {
                         continue;
                     };

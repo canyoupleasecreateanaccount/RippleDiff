@@ -18,6 +18,7 @@ use ruff_text_size::Ranged;
 
 use super::{READING_METHODS, dotted, not_imported_by_product};
 use crate::languages::python::ParsedModule;
+use crate::languages::python::privates::symbol_in;
 
 /// Functions one module's import is followed into, at most.
 const MAX_RUNS: usize = 4000;
@@ -678,8 +679,8 @@ impl<'a> Visitor<'a> for Walk<'a, '_> {
             Stmt::ClassDef(c) => {
                 let module = self.program.names[self.module].clone();
                 let full = match self.classes.last() {
-                    Some((outer, _)) => format!("{outer}.{}", c.name),
-                    None => format!("{module}.{}", c.name),
+                    Some((outer, _)) => symbol_in(outer, &c.name),
+                    None => symbol_in(&module, &c.name),
                 };
                 self.bind(c.name.as_str(), None);
                 let known = self.depth == 0;

@@ -3945,6 +3945,21 @@ pub fn question_label(o: &Object) -> String {
     }
 }
 
+/// What stands before the number of an object in a question about what a
+/// class outside the analyzed code gives for it (`m.Panel object#2.shown`).
+pub const OBJECT_NUMBER: &str = " object#";
+
+/// The value a question is about, as facts on its answers name it: with the
+/// arguments of the calls that gave it, and with the number of the object
+/// where questions tell objects apart.
+pub fn about_label(o: &Object) -> String {
+    let asked = question_label(o);
+    match asked.contains(OBJECT_NUMBER) {
+        true => asked,
+        false => placeholder_label(&o.class).to_owned(),
+    }
+}
+
 /// Whether `v` is the external value its holder `parent` gives for
 /// attribute `name` when nothing was assigned to it, and nothing was
 /// written into it either (`resp.headers["X"] = v` is a change of `resp`).

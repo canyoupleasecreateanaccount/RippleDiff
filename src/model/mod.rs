@@ -642,6 +642,11 @@ pub struct SideRun {
     /// Variables of the environment the run read and did not find.
     #[serde(skip)]
     pub not_set: Vec<String>,
+    /// Whether a question about one value from outside took the answer of
+    /// the same question about another one (`get(b).ok` that of
+    /// `get(a).ok`).
+    #[serde(skip)]
+    pub followed: bool,
 }
 
 /// A plain value looked up in a container (`HANDLERS[kind]`, `kind in
@@ -1164,6 +1169,9 @@ pub struct ExploreCase {
     /// [`SideRun::not_set`] of both versions.
     #[serde(skip)]
     pub not_set: Vec<String>,
+    /// [`SideRun::followed`] of either version.
+    #[serde(skip)]
+    pub followed: bool,
     /// How far a changed output or error can be trusted, for cases that
     /// have one (docs/SIMULATION.md, "Confidence of a finding").
     #[serde(skip_serializing_if = "Option::is_none")]

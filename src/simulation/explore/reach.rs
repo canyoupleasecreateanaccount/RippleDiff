@@ -122,6 +122,9 @@ pub(super) fn the_change(
     if left.iter().all(BTreeSet::is_empty) {
         return Ok(());
     }
+    // Whether calls of the same outside code had the same answers in the
+    // cases with these inputs.
+    let mut followed = false;
     // With a constructor that goes on after what fails in it, for a method.
     let method = before.is_method(&entry) || after.is_method(&entry);
     for unfinished in [false, true] {
@@ -138,6 +141,7 @@ pub(super) fn the_change(
         };
         let next = explore_rounds(before, after, &entry, &any)?;
         note(&next.cases, true, unfinished);
+        followed |= next.cases.iter().any(|c| c.followed);
         let came = these(next.cases, &left, EACH);
         if came.is_empty() {
             continue;
@@ -155,6 +159,22 @@ pub(super) fn the_change(
         best.counts = counts_of(&best.cases);
         break;
     }
+    raised(before, after, best, options, &statements, raises)?;
+    told_apart(before, after, best, options, &statements, followed)
+}
+
+/// Changed `except` clauses no case came to: adds cases in which one of the
+/// outside calls `raises` names (with how the cases that say so were made)
+/// raises what the clause catches.
+fn raised(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+    statements: &Statements<'_>,
+    mut raises: Vec<(String, bool, bool)>,
+) -> Result<()> {
+    let entry = best.entry.clone();
     let mut left = statements.left_by(&best.cases);
     for (left, env) in left.iter_mut().zip([before, after]) {
         left.retain(|n| env.changed_code().is_some_and(|c| c.handled.contains(n)));
@@ -201,6 +221,51 @@ pub(super) fn the_change(
         best.notes.push(format!(
             "a changed `except` clause was not reached until a call outside the analyzed code raises what it catches; {added} case(s) where it does were added"
         ));
+        best.counts = counts_of(&best.cases);
+    }
+    Ok(())
+}
+
+/// `if get(a).ok: ... elif get(b).ok:`, where the calls of the same outside
+/// code all had the same answers: adds cases in which they differ.
+/// `followed`: there are such calls in cases with inputs that stand for any
+/// value.
+fn told_apart(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+    statements: &Statements<'_>,
+    followed: bool,
+) -> Result<()> {
+    let entry = best.entry.clone();
+    let own = best.cases.iter().any(|c| c.followed);
+    for (any, asked) in [(false, own), (true, followed)] {
+        let left = statements.left_by(&best.cases);
+        if left.iter().all(BTreeSet::is_empty) || past_deadline() || share_used_up() {
+            return Ok(());
+        }
+        if !asked {
+            continue;
+        }
+        SPENT.with(|s| s.set(0));
+        let apart = ExploreOptions {
+            apart: true,
+            any_inputs: any || options.any_inputs,
+            untyped_as_objects: any || options.untyped_as_objects,
+            preferred: &[],
+            ..*options
+        };
+        let next = explore_rounds(before, after, &entry, &apart)?;
+        let came = these(next.cases, &left, EACH);
+        if came.is_empty() {
+            continue;
+        }
+        best.notes.push(format!(
+            "a changed line was not reached while calls of the same outside code all had the same answers; {} case(s) in which they differ were added",
+            came.len()
+        ));
+        best.cases.extend(came);
         best.counts = counts_of(&best.cases);
     }
     Ok(())

@@ -1,0 +1,138 @@
+Several calls of the same outside code that answer differently: a changed line behind the second one is reached only when the first says no and the second yes. The same for objects whose class has a base class outside the analyzed code.
+=== base m.py
+import outside
+
+
+class Plain(outside.Base):
+    def __init__(self, title):
+        self.title = title
+
+
+def two_calls(x):
+    a = outside.get("a")
+    b = outside.get("b")
+    if a.shown:
+        return 0
+    if b.shown:
+        return 1
+    return -1
+
+
+def third_of_a_loop(names):
+    for i, name in enumerate(["a", "b", "c"]):
+        if outside.exists(name):
+            if i == 2:
+                return 1
+            return 0
+    return -1
+
+
+def two_objects(x):
+    a = Plain("a")
+    b = Plain("b")
+    if a.shown:
+        return 0
+    if b.shown:
+        return 1
+    return -1
+
+
+def compared(x):
+    a = Plain("a")
+    b = Plain("b")
+    if a == x:
+        return 0
+    if b == x:
+        return 1
+    return -1
+
+
+def equal_pairs(x):
+    a = Plain("a")
+    b = Plain("b")
+    c = Plain("c")
+    if a == b:
+        return 0
+    if b == c:
+        return 1
+    return -1
+
+
+def one_object_twice(x):
+    if Plain("a").shown:
+        return 0
+    if Plain("a").shown:
+        return 1
+    return -1
+=== head m.py
+import outside
+
+
+class Plain(outside.Base):
+    def __init__(self, title):
+        self.title = title
+
+
+def two_calls(x):
+    a = outside.get("a")
+    b = outside.get("b")
+    if a.shown:
+        return 0
+    if b.shown:
+        return 2
+    return -1
+
+
+def third_of_a_loop(names):
+    for i, name in enumerate(["a", "b", "c"]):
+        if outside.exists(name):
+            if i == 2:
+                return 2
+            return 0
+    return -1
+
+
+def two_objects(x):
+    a = Plain("a")
+    b = Plain("b")
+    if a.shown:
+        return 0
+    if b.shown:
+        return 2
+    return -1
+
+
+def compared(x):
+    a = Plain("a")
+    b = Plain("b")
+    if a == x:
+        return 0
+    if b == x:
+        return 2
+    return -1
+
+
+def equal_pairs(x):
+    a = Plain("a")
+    b = Plain("b")
+    c = Plain("c")
+    if a == b:
+        return 0
+    if b == c:
+        return 2
+    return -1
+
+
+def one_object_twice(x):
+    if Plain("a").shown:
+        return 0
+    if Plain("a").shown:
+        return 2
+    return -1
+=== expect
+m.compared: same output_changed
+m.equal_pairs: same output_changed
+m.one_object_twice: same
+m.third_of_a_loop: same output_changed
+m.two_calls: same output_changed
+m.two_objects: same output_changed

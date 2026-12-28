@@ -920,6 +920,7 @@ impl SideOutcome {
                 changed_ran: Default::default(),
                 may_raise: Default::default(),
                 not_set: Default::default(),
+                followed: false,
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 built_conditions: 0,
@@ -955,6 +956,10 @@ impl SideOutcome {
 /// a number to vary the answers by (see `Interp::answer_rest`). Explore uses
 /// it and writes the answers into the case as stubs of their own.
 const ANSWER_REST: &str = "?";
+
+/// The stub that has a run ask about each of the first few calls at one
+/// place apart (see `Interp::answer_apart`). Of Explore, too.
+const ASK_APART: &str = "?#";
 
 /// One version's run. A panic inside the evaluator costs this side only:
 /// everything the run built is dropped by the unwinding, and the next run
@@ -1049,6 +1054,7 @@ fn run_side_unguarded(
         Some(Value::Int(seed)) => Some(seed as u64),
         _ => None,
     };
+    let apart = stubs_map.remove(ASK_APART).is_some();
     let mut diagnostics = Vec::new();
     let mut stubs: HashMap<String, Value> = HashMap::default();
     for (k, v) in stubs_map {
@@ -1078,6 +1084,7 @@ fn run_side_unguarded(
                 changed_ran: Default::default(),
                 may_raise: Default::default(),
                 not_set: Default::default(),
+                followed: false,
                 facts: Vec::new(),
                 known_conditions: Vec::new(),
                 built_conditions: 0,
@@ -1254,6 +1261,9 @@ fn run_side_unguarded(
     let mut interp = Interp::new(snap, &stubs, limits).then_call(then);
     if let Some(seed) = answer_rest {
         interp.answer_rest(seed);
+    }
+    if apart {
+        interp.answer_apart();
     }
     if let Some((same, keep)) = unchanged {
         interp = interp.unchanged(std::rc::Rc::new(same), keep);
@@ -1543,6 +1553,7 @@ fn run_side_unguarded(
             changed_ran: std::mem::take(&mut out.changed_ran),
             may_raise: std::mem::take(&mut out.may_raise),
             not_set: std::mem::take(&mut out.not_set),
+            followed: out.followed,
             facts: out.facts.clone(),
             known_conditions,
             built_conditions,
@@ -2966,6 +2977,15 @@ fn paired(
                 states,
             )
             .or_else(|| funcs::orders_differ(&b.orders, &a.orders, before, after, states))
+            .or_else(|| {
+                funcs::asked_of_others(
+                    (&b.run.questions, b.external_log.as_deref()),
+                    (&a.run.questions, a.external_log.as_deref()),
+                    before,
+                    after,
+                    states,
+                )
+            })
         })
         .flatten();
     if rc == Comparison3::Same

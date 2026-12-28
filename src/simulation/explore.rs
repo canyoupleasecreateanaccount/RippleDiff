@@ -29,6 +29,7 @@ use crate::languages::python::eval::{
     class_constant, environ, environment_values, is_class_of_builtins, literal_default,
     stdlib_construct,
 };
+use crate::languages::python::privates::attribute_of;
 use crate::languages::python::value::Flow;
 use crate::languages::python::value::{GOES_ON, Object, ObjectKind, Value};
 use crate::model::{
@@ -3853,6 +3854,7 @@ fn explore_unguarded(
         keys: None,
         places: None,
         refused: None,
+        apart: false,
     };
     SPENT.with(|s| s.set(0));
     // A method of a base class that only a subclass gives changed code to.
@@ -4071,6 +4073,7 @@ fn call_returned_functions(
                 keys: None,
                 places: options.places,
                 refused: None,
+                apart: false,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
             if explored.skipped.is_some() || explored.cases.is_empty() {
@@ -4753,13 +4756,13 @@ fn rounds_with(
         }
     }
     // The same with a constructor that fails only once its questions are
-    // answered: all over with what it could compute.
+    // answered: all over with what it could compute, also when they took
+    // the function's share, as it was never run.
     if never_ran.is_none()
         && best.skipped.is_none()
         && !options.unfinished
         && not_built(&best)
         && !past_deadline()
-        && !share_used_up()
     {
         let spent = SPENT.with(|s| s.replace(0));
         let went_on = ExploreOptions {
@@ -5967,6 +5970,9 @@ struct ExploreOptions<'a> {
     places: Option<&'a BTreeSet<String>>,
     /// Values no input could be built with (see `unbuilt`).
     refused: Option<&'a unbuilt::Refused>,
+    /// Whether the first few outside calls at one place each have answers of
+    /// their own (see `Interp::answer_apart`).
+    apart: bool,
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -6126,6 +6132,7 @@ fn explore_round(
         keys,
         places,
         refused,
+        apart,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -7597,6 +7604,10 @@ fn explore_round(
                 });
             }
         }
+        let mut spec_stubs = spec_stubs;
+        if apart {
+            spec_stubs.insert(super::ASK_APART.into(), json(&Value::Bool(true)));
+        }
         // A function another one returns: run one of that function's
         // cases and call what it returned with these inputs.
         let spec = match maker {
@@ -8279,6 +8290,7 @@ fn explore_round(
                     .then(|| printed_alike_difference(&before_result, &after_result))
                     .flatten()
             });
+        current.stubs.remove(super::ASK_APART);
         let scenario = Some(Box::new(CaseScenario {
             entry: current.entry.clone(),
             inputs: current.inputs.clone(),
@@ -8338,6 +8350,7 @@ fn explore_round(
             ],
             may_raise: of_both(&run.before.may_raise, &run.after.may_raise),
             not_set: of_both(&run.before.not_set, &run.after.not_set),
+            followed: run.before.followed || run.after.followed,
             confidence: None,
             confidence_reason: None,
         };
@@ -9044,12 +9057,12 @@ pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
     if def.property_setters.values().any(|s| s == name) {
         return Some(instance(owner));
     }
+    let own = attribute_of(symbol);
     // `f#2`: the class's when it is the last `def f` of the body.
-    let name = match name.split_once('#') {
-        Some((base, _)) if def.repeated.get(base).is_some_and(|own| own == name) => base,
-        Some(_) => return None,
-        None => name,
-    };
+    if name.contains('#') && def.repeated.get(&own).is_none_or(|last| last != name) {
+        return None;
+    }
+    let name = own.as_str();
     match def.methods.get(name)?.as_str() {
         // What makes the members, with values no input has.
         _ if of_enum && matches!(name, "__new__" | "__init__" | "_generate_next_value_") => None,
@@ -9385,6 +9398,7 @@ mod tests {
             changed_ran: Default::default(),
             may_raise: Default::default(),
             not_set: Default::default(),
+            followed: false,
             status: RunStatus::Unknown,
             result: None,
             reason: None,
@@ -9429,6 +9443,7 @@ mod tests {
             changed_ran: Default::default(),
             may_raise: Default::default(),
             not_set: Default::default(),
+            followed: false,
             status: RunStatus::Value,
             result: Some(crate::model::TypedValue::of(&Value::generator(
                 "tracks",
@@ -9548,6 +9563,7 @@ mod tests {
             changed_ran: Default::default(),
             may_raise: Default::default(),
             not_set: Default::default(),
+            followed: false,
             difference: None,
             confidence: None,
             confidence_reason: None,
@@ -9712,6 +9728,7 @@ mod tests {
             changed_ran: Default::default(),
             may_raise: Default::default(),
             not_set: Default::default(),
+            followed: false,
             difference: None,
             confidence: None,
             confidence_reason: None,

@@ -6877,7 +6877,7 @@ fn keys_with_their_own_hash_do_not_vanish() {
         ("outside_key", "hashing an object"),
         (
             "outside_member",
-            "comparing an object whose base class is outside the analyzed code",
+            "a stub named '?m.Thing object == m.Thing object' with true or false answers it",
         ),
         (
             "outside_instance",
@@ -7287,7 +7287,7 @@ fn objects_inherit_from_a_base_class_outside_the_code() {
     // object compared with itself is known.
     assert_eq!(repr(6, "before"), "[3, True]");
     for (i, part) in [
-        (7, "may define __eq__"),
+        (7, "a stub named '?m.Other object == m.Other object'"),
         (8, "a stub named '?hasattr(webkit.BaseView(), 'endpoint')'"),
         (9, "a stub named '?bool(m.Other object)'"),
     ] {

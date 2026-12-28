@@ -608,6 +608,8 @@ pub struct RunResult {
     pub may_raise: Vec<String>,
     /// See [`crate::model::SideRun::not_set`].
     pub not_set: Vec<String>,
+    /// See [`crate::model::SideRun::followed`].
+    pub followed: bool,
     /// Orders given to the items of outside values.
     pub orders: Vec<orders::Order>,
     /// What those questions mean, where it is plain (see
@@ -945,6 +947,14 @@ pub struct Interp<'s> {
     /// its class name (see `text_of`).
     text_parts: BTreeMap<String, Vec<Value>>,
     answer_seed: Option<u64>,
+    /// See [`Interp::answer_apart`].
+    apart: bool,
+    /// Whether questions about a second object of a class tell it from the
+    /// first (`m.Panel object#2.shown`): in a run that asks about each
+    /// apart, and one with such answers.
+    numbered: bool,
+    /// See [`RunResult::followed`].
+    followed: bool,
     /// Whether a function is the same in both versions (see
     /// [`Interp::unchanged`]).
     unchanged: Option<Unchanged<'s>>,
@@ -1036,6 +1046,9 @@ pub struct Interp<'s> {
     /// it, by object and attribute: every read gives the same value. The
     /// object is kept so that its address stays its own.
     inherited: HashMap<(usize, String), (std::rc::Rc<value::Object>, Value)>,
+    /// The first objects of each class in `inherited` (see
+    /// [`Interp::object_number`]).
+    numbers: HashMap<String, Vec<std::rc::Rc<value::Object>>>,
     /// The objects that decorators made of functions (`@lazy def name`,
     /// where `lazy` is a class), by function: Python decorates once, so
     /// the object keeps its state for the whole run.
@@ -1088,6 +1101,9 @@ pub struct Interp<'s> {
     /// whole right away (`list(gen())`), so a generator it creates may run
     /// now without reordering side effects.
     consume_stack: Vec<bool>,
+    /// For each of them, whether it reads its only argument to the end
+    /// before anything else runs (`list(x)`).
+    draining: Vec<bool>,
     /// The argument of a whole-consuming call, about to be evaluated.
     consumed_whole: Option<TextRange>,
     /// The last call's result came from a stub.
@@ -1954,7 +1970,7 @@ impl<'s> Interp<'s> {
             || self.declared_class(label).is_some()
             || methods
                 .iter()
-                .any(|t| !self.snap.is_method(t) || target_name(t) != method)
+                .any(|t| !self.snap.is_method(t) || method_name(t) != method)
         {
             return None;
         }
@@ -2012,7 +2028,7 @@ impl<'s> Interp<'s> {
                 continue;
             }
             let (class, _) = t.rsplit_once('.')?;
-            if !self.snap.is_method(t) || target_name(t) != method {
+            if !self.snap.is_method(t) || method_name(t) != method {
                 return None;
             }
             let class = match &known {
@@ -2065,7 +2081,7 @@ impl<'s> Interp<'s> {
     fn instance_of(&mut self, o: &value::Object, class: &str) -> Option<bool> {
         let label = value::question_label(o);
         let question = format!("isinstance({label}, {class})");
-        let about = [value::placeholder_label(&o.class).to_owned()];
+        let about = [value::about_label(o)];
         if !self.stubs.contains_key(&format!("?{question}")) {
             let prefix = format!("?isinstance({label}, ");
             let implied = self
@@ -3087,7 +3103,7 @@ impl<'s> Interp<'s> {
                 Some(v) => Some(v),
                 None if rec.methods.contains_key(&n) => {
                     Some(Value::Func(std::rc::Rc::new(value::FuncVal {
-                        symbol: format!("{owner}.{n}"),
+                        symbol: rec.symbol_of(owner, &n),
                         captured: Vec::new(),
                         bound: None,
                         raw: false,
@@ -3978,7 +3994,7 @@ impl<'s> Interp<'s> {
             Value::Enum(m) if let Some(flags) = self.flags_in(m) => Ok(flags),
             Value::Object(o) if self.is_outside(v) => {
                 let label = value::question_label(o);
-                let about = [value::placeholder_label(&o.class).to_owned()];
+                let about = [value::about_label(o)];
                 match self.decide(&about, &format!("{label} has items")) {
                     Some(false) => Ok(Vec::new()),
                     Some(true) => match self.external_item(o, "*") {
@@ -3991,8 +4007,22 @@ impl<'s> Interp<'s> {
             Value::Object(o) if let Some(lines) = self.lines_outside(o) => self.iterate(&lines),
             // An object of the analyzed code: what its `__iter__` returns,
             // run to the end through `__next__` when that is an object.
-            Value::Object(_) if self.has_method(v, "__iter__") => {
-                let it = self.dunder_value(v, "__iter__")?;
+            Value::Object(o) if self.has_method(v, "__iter__") => {
+                // `list(rows)`: the generator `__iter__` is runs to its end
+                // here, as one given to `list` does.
+                let whole = self.draining.last() == Some(&true) && {
+                    let method = self.snap.enums().find_method(&o.class, "__iter__");
+                    let def = method.and_then(|(m, _)| self.snap.function(&m));
+                    def.is_some_and(|(d, _, _)| is_generator(&d.body))
+                };
+                if whole {
+                    self.consume_stack.push(true);
+                }
+                let it = self.dunder_value(v, "__iter__");
+                if whole {
+                    self.consume_stack.pop();
+                }
+                let it = it?;
                 match &it {
                     Value::Object(_) if self.has_method(&it, "__next__") => {
                         let mut items = Vec::new();
@@ -4201,6 +4231,9 @@ impl<'s> Interp<'s> {
             },
             text_parts: BTreeMap::new(),
             answer_seed: None,
+            apart: false,
+            numbered: stubs.keys().any(|k| k.contains(value::OBJECT_NUMBER)),
+            followed: false,
             unchanged: None,
             begun: Vec::new(),
             calls_of: HashMap::default(),
@@ -4250,6 +4283,7 @@ impl<'s> Interp<'s> {
             own_raise: None,
             code_raise: None,
             inherited: HashMap::default(),
+            numbers: HashMap::default(),
             decorated_objects: HashMap::default(),
             decorating: Vec::new(),
             outside_based: None,
@@ -4269,6 +4303,7 @@ impl<'s> Interp<'s> {
             frame_blocked: false,
             filled_in: false,
             consume_stack: Vec::new(),
+            draining: Vec::new(),
             consumed_whole: None,
             last_call_stubbed: false,
             frame_stop: None,
@@ -4620,6 +4655,7 @@ impl<'s> Interp<'s> {
             changed_ran: self.changed_ran,
             may_raise: self.raising.found,
             not_set: self.environ.missed,
+            followed: self.followed,
             orders: self.orders_given,
             made_answers: self
                 .made_answers
@@ -4751,13 +4787,18 @@ impl<'s> Interp<'s> {
     /// A value from outside the analyzed code that came from `origin`
     /// (unknown when the chain of origins grew too long).
     fn external(&mut self, origin: &str) -> Val {
+        self.external_as(origin, origin)
+    }
+
+    /// [`Interp::external`] with the name it has in questions.
+    fn external_as(&mut self, origin: &str, name: &str) -> Val {
         if origin.len() > value::MAX_EXTERNAL_LABEL {
             return self.unknown(format!(
                 "a long chain of values from outside the analyzed code ({}...)",
                 origin.chars().take(60).collect::<String>()
             ));
         }
-        Some(value::external_object(origin))
+        Some(value::external_named(origin, name))
     }
 
     /// Whether a dotted name belongs to code outside the analyzed
@@ -5571,7 +5612,7 @@ impl<'s> Interp<'s> {
                 return Some(None);
             }
             let question = format!("{} in {}", Value::str(name), value::question_label(m));
-            let about = [value::placeholder_label(&m.class).to_owned()];
+            let about = [value::about_label(m)];
             match self.decide(&about, &question) {
                 Some(true) => {}
                 Some(false) => return Some(None),
@@ -6332,6 +6373,20 @@ impl<'s> Interp<'s> {
         Some(v)
     }
 
+    /// Which of the objects of its class that were asked something of a
+    /// class outside `o` is, from one: those that hold the same are one.
+    fn object_number(&mut self, o: &std::rc::Rc<value::Object>) -> u32 {
+        let of_class = self.numbers.entry(o.class.clone()).or_default();
+        let same = |x: &std::rc::Rc<value::Object>| {
+            std::rc::Rc::ptr_eq(x, o) || Value::Object(x.clone()).same(&Value::Object(o.clone()))
+        };
+        let at = of_class.iter().position(same).unwrap_or(of_class.len());
+        if at == of_class.len() && of_class.len() <= MAX_APART as usize {
+            of_class.push(o.clone());
+        }
+        at as u32 + 1
+    }
+
     /// The external value that reading `attr` on `o` gives when code
     /// outside the analyzed code decides it (an inherited attribute, a
     /// class attribute that holds an outside value, which may be a
@@ -6355,7 +6410,15 @@ impl<'s> Interp<'s> {
             OWN_ITEMS => String::new(),
             _ => format!(".{attr}"),
         };
-        let v = self.external(&format!("{} object{made}{of}", o.class))?;
+        let origin = format!("{} object{made}{of}", o.class);
+        let number = self.object_number(o);
+        let v = if self.numbered && (2..=MAX_APART).contains(&number) {
+            let name = format!("{}{}{number}{made}{of}", o.class, value::OBJECT_NUMBER);
+            self.external_as(&origin, &name)?
+        } else {
+            self.followed |= number > 1;
+            self.external(&origin)?
+        };
         value::set_opaque_args(&v, vec![Value::Object(o.clone())]);
         self.notes.insert(note);
         self.inherited.insert(key, (o.clone(), v.clone()));
@@ -6942,6 +7005,7 @@ impl<'s> Interp<'s> {
                 if let Some((used, answer)) = self.earlier_answer(&key)
                     && (self.importing == 0 || self.asked_the_same(about, &used))
                 {
+                    self.followed = true;
                     self.answered_about(about, used);
                     return Some(answer);
                 }
@@ -7013,6 +7077,7 @@ impl<'s> Interp<'s> {
             None => self.earlier_stub(&family_key),
         };
         if let Some((k, v)) = answer {
+            self.followed |= k != family_key;
             let answer = match (&v, plain) {
                 (Value::Bool(b), _) => *b,
                 (v, Some(p)) => lit_of(v).and_then(|v| v.equals(p)).unwrap_or(false),
@@ -7035,6 +7100,14 @@ impl<'s> Interp<'s> {
     /// question the same answer. [`RunResult::made_answers`] lists them.
     pub fn answer_rest(&mut self, seed: u64) {
         self.answer_seed = Some(seed);
+    }
+
+    /// Have the first few calls at one place (`get(a)`, then `get(b)`), and
+    /// the first few objects of one class, each have answers of their own
+    /// rather than those of the first one (see `earlier_stub`).
+    pub fn answer_apart(&mut self) {
+        self.apart = true;
+        self.numbered = true;
     }
 
     /// The answer a run makes up for a question: mostly the one that leads
@@ -7073,6 +7146,9 @@ impl<'s> Interp<'s> {
     fn earlier_stub(&self, key: &str) -> Option<(String, Value)> {
         let (mine, counts) = question_family(key);
         if counts.is_empty() || counts.iter().any(|&n| n > MAX_FOLLOWED) {
+            return None;
+        }
+        if self.apart && counts.iter().all(|&n| n <= MAX_APART) {
             return None;
         }
         let (k, _) = self
@@ -8129,9 +8205,7 @@ impl<'s> Interp<'s> {
         };
         // The values a question is about, with the arguments of their calls.
         let label_of = |v: &Value| match v {
-            Value::Object(o) if value::is_placeholder(&o.class) => {
-                Some(value::placeholder_label(&o.class).to_owned())
-            }
+            Value::Object(o) if value::is_placeholder(&o.class) => Some(value::about_label(o)),
             _ => None,
         };
         let origin = |v: &Value| match v {
@@ -10133,7 +10207,9 @@ impl<'s> Interp<'s> {
                     .is_some_and(|all| !all.contains(name));
         }
         if index.classes.contains_key(c) {
-            return !name.starts_with('_')
+            // `_value2member_map_`, `_member_names_`.
+            let sunder = name.starts_with('_') && name.ends_with('_');
+            return !sunder
                 && name != "mro"
                 && self.enum_known(c)
                 && !index.enum_meta(c)
@@ -10144,7 +10220,6 @@ impl<'s> Interp<'s> {
         !(dunder
             && (TYPE_DUNDERS.binary_search(&name).is_ok()
                 || OBJECT_DUNDERS.binary_search(&name).is_ok() && !self.not_generated(c, name)))
-            && (dunder || !name.starts_with("__"))
             && name != "mro"
             && self.import_failed.is_none()
             && index.record_def(c).is_some_and(|d| {
@@ -14391,19 +14466,17 @@ impl<'s> Interp<'s> {
                         }
                         // `==` of an object whose base class is outside the
                         // analyzed code, which may define `__eq__`: known
-                        // only for the object itself.
+                        // only for the object itself, else a question.
                         if matches!(op, ast::CmpOp::Eq | ast::CmpOp::NotEq)
                             && let (Some(l), Some(r)) = (&left, &right)
-                            && [l, r].iter().any(|v| {
-                                matches!(v, Value::Object(o)
-                                    if !value::is_placeholder(&o.class)
-                                        && self.snap.enums().find_method(&o.class, "__eq__").is_none()
-                                        && self.outside_base(&o.class).is_some())
-                            })
-                            && !matches!(value::identical(l, r), Flow::Value(Value::Bool(true)))
+                            && let Some(answer) = self.outside_equality(*op, l, r)
                         {
+                            let answer = self.flow(answer)?;
+                            if last {
+                                return Ok(result.and(answer));
+                            }
                             return Ok(self.unknown(
-                                "comparing an object whose base class is outside the analyzed code: that class may define __eq__",
+                                "a comparison chain with an object whose base class is outside the analyzed code",
                             ));
                         }
                         // An `IntEnum` member compares by its value.
@@ -16287,7 +16360,7 @@ impl<'s> Interp<'s> {
             && value::is_external(&o.class)
         {
             let label = value::question_label(o);
-            let about = [value::placeholder_label(&o.class).to_owned()];
+            let about = [value::about_label(o)];
             if value::is_sum_with_text(&label) {
                 return Ok(Some(Value::Bool(true)));
             }
@@ -17512,22 +17585,55 @@ impl<'s> Interp<'s> {
         }
     }
 
+    /// Whether a class outside the analyzed code decides what `v` equals:
+    /// it has a base there and no `__eq__` of its own.
+    fn has_outside_eq(&self, v: &Value) -> bool {
+        matches!(v, Value::Object(o)
+            if !value::is_placeholder(&o.class)
+                && self.snap.enums().find_method(&o.class, "__eq__").is_none()
+                && self.outside_base(&o.class).is_some())
+    }
+
+    /// `l == r` (or `!=`, by `op`) where a class outside the analyzed code
+    /// decides it (see [`Self::has_outside_eq`]): the object equals itself,
+    /// anything else is a question. `None` when none does.
+    fn outside_equality(&mut self, op: ast::CmpOp, l: &Value, r: &Value) -> Option<Flow> {
+        let sides = [l, r].map(|v| self.has_outside_eq(v));
+        if sides == [false; 2] || matches!(value::identical(l, r), Flow::Value(Value::Bool(true))) {
+            return None;
+        }
+        let mut stand = [l.clone(), r.clone()];
+        for (v, outside) in stand.iter_mut().zip(sides) {
+            if outside && let Value::Object(o) = &*v {
+                let base = self.outside_base(&o.class).unwrap_or_default();
+                *v = self.external_of_object(
+                    &o.clone(),
+                    OWN_ITEMS,
+                    format!(
+                        "whether an object equals another value is asked of {base}, a base class outside the analyzed code"
+                    ),
+                )?;
+            }
+        }
+        Some(self.external_compare(op, &stand[0], &stand[1]))
+    }
+
     /// One rich comparison method of `a` (derived where Python derives it):
     /// `None` when `a` has no such method.
     fn rich_call(&mut self, a: &Value, name: &str, b: &Value) -> R<Option<Val>> {
         if self.has_method(a, name) {
             return Ok(Some(self.call_dunder(a, name, vec![Some(b.clone())])?));
         }
-        if matches!(name, "__eq__" | "__ne__")
-            && let Value::Object(o) = a
-            && !value::is_placeholder(&o.class)
-            && !self.has_method(a, "__eq__")
-            && self.outside_base(&o.class).is_some()
-            && !matches!(value::identical(a, b), Flow::Value(Value::Bool(true)))
+        let op = match name {
+            "__eq__" => Some(ast::CmpOp::Eq),
+            "__ne__" => Some(ast::CmpOp::NotEq),
+            _ => None,
+        };
+        if let Some(op) = op
+            && self.has_outside_eq(a)
+            && let Some(answer) = self.outside_equality(op, a, b)
         {
-            return Ok(Some(self.unknown(
-                "comparing an object whose base class is outside the analyzed code: that class may define __eq__",
-            )));
+            return Ok(Some(self.flow(answer)?));
         }
         // object.__ne__ inverts __eq__.
         if name == "__ne__" && self.has_method(a, "__eq__") {
@@ -17875,7 +17981,7 @@ impl<'s> Interp<'s> {
             },
             None if self.snap.is_method(target) => {
                 let (class, name) = target.rsplit_once('.')?;
-                let kind = index.record_def(class)?.methods.get(name)?.as_str();
+                let kind = index.kind_of_method(class, name)?;
                 let own = match (kind, receiver?) {
                     ("staticmethod", _) | ("", Value::Class(_)) => 0,
                     ("", _) | ("classmethod", _) => 1,
@@ -18249,10 +18355,7 @@ impl<'s> Interp<'s> {
                 break;
             };
             if let Some(kind) = rec.methods.get(attr).cloned() {
-                let symbol = match rec.repeated.get(attr) {
-                    Some(last) => format!("{base}.{last}"),
-                    None => format!("{base}.{attr}"),
-                };
+                let symbol = rec.symbol_of(base, attr);
                 let bound = match kind.as_str() {
                     "property" => {
                         let args = vec![Some(me)];
@@ -18515,10 +18618,7 @@ impl<'s> Interp<'s> {
                         None => Ok(None),
                     };
                 }
-                let symbol = match base_def.repeated.get(method) {
-                    Some(last) => format!("{base}.{last}"),
-                    None => format!("{base}.{method}"),
-                };
+                let symbol = base_def.symbol_of(base, method);
                 let mut all = Vec::new();
                 if kind != "staticmethod" {
                     all.push(me.clone());
@@ -19583,7 +19683,7 @@ impl<'s> Interp<'s> {
                     .is_some_and(String::is_empty)
             {
                 let method = value::FuncVal {
-                    symbol: format!("{symbol}.{}", d.name.id),
+                    symbol: super::privates::symbol_in(&symbol, &d.name),
                     captured: Vec::new(),
                     bound: None,
                     raw: false,
@@ -21451,7 +21551,7 @@ impl<'s> Interp<'s> {
                 value::question_label(o),
                 classes.join(" | ")
             );
-            let about = [value::placeholder_label(&o.class).to_owned()];
+            let about = [value::about_label(o)];
             let own = |c: &String| self.snap.enums().record_def(c).is_some();
             let answer = match classes.as_slice() {
                 _ if self.made_up_for(o, &names) => Some(true),
@@ -23538,7 +23638,7 @@ impl<'s> Interp<'s> {
             }
             ("callable", [Value::Object(o)]) if value::is_placeholder(&o.class) => {
                 let question = format!("callable({})", value::question_label(o));
-                let about = [value::placeholder_label(&o.class).to_owned()];
+                let about = [value::about_label(o)];
                 match self.decide(&about, &question) {
                     Some(yes) => Ok(Some(Value::Bool(yes))),
                     None => Ok(self.unknown(unanswered(&question))),
@@ -23703,7 +23803,7 @@ impl<'s> Interp<'s> {
                     }));
                 }
                 if builtin == "hasattr" {
-                    let about = [value::placeholder_label(&no.class).to_owned()];
+                    let about = [value::about_label(no)];
                     let question = format!("hasattr({obj}, {})", value::question_label(no));
                     return Ok(match self.decide(&about, &question) {
                         Some(answer) => Some(Value::Bool(answer)),
@@ -23744,7 +23844,7 @@ impl<'s> Interp<'s> {
                 let present = if builtin == "getattr" && sure {
                     true
                 } else {
-                    let about = [value::placeholder_label(&o.class).to_owned()];
+                    let about = [value::about_label(o)];
                     let question = format!(
                         "hasattr({}, {})",
                         value::question_label(o),
@@ -24328,7 +24428,7 @@ impl<'s> Interp<'s> {
                     value::question_label(o),
                     names.join(" | ")
                 );
-                let about = [value::placeholder_label(&o.class).to_owned()];
+                let about = [value::about_label(o)];
                 match self.decide(&about, &question) {
                     Some(answer) => Ok(Some(Value::Bool(answer))),
                     None => Ok(self.unknown(unanswered(&question))),
@@ -25757,16 +25857,29 @@ impl<'s> Interp<'s> {
         let whole = self.consumed_whole.take() == Some(expr.range());
         // `list(gen())`, `"".join(gen())`: the argument call's result is
         // read to its end before anything else runs.
+        // `sorted(rows, key=f)` calls `f` once it has all of them, and
+        // `max(rows, default=0)` calls nothing.
+        let func = call.func.as_name_expr().map(|n| n.id.as_str());
+        let after = |k: &ast::Keyword| {
+            matches!(
+                (func, k.arg.as_deref()),
+                (Some("sorted"), Some("key" | "reverse")) | (Some("min" | "max"), Some("default"))
+            )
+        };
+        let drains = call.arguments.args.len() == 1
+            && call.arguments.keywords.iter().all(after)
+            && self.consumes_whole(f, &call.func);
         if let [Expr::Call(_)] = &call.arguments.args[..]
-            && call.arguments.keywords.is_empty()
-            && self.consumes_whole(f, &call.func)
+            && drains
         {
             self.consumed_whole = Some(call.arguments.args[0].range());
         }
         self.consume_stack.push(whole);
+        self.draining.push(drains);
         let uncontained = self.uncontained_invokes;
         let v = self.call_inner(f, &id, call, depth);
         self.consume_stack.pop();
+        self.draining.pop();
         self.consumed_whole = None;
         // `out.append(x)` with an unknown `x` (or an unmodeled mutation):
         // the receiver's contents are no longer known, so the function stops
@@ -26824,7 +26937,7 @@ impl<'s> Interp<'s> {
         }
         if let Expr::Attribute(a) = call.func.as_ref() {
             let method = a.attr.as_str();
-            keep(&mut t, &|x| target_name(x) == method);
+            keep(&mut t, &|x| method_name(x) == method);
         }
         // One function defined several times (`f`, `f#2`): the definition
         // that runs last at import.
@@ -26892,11 +27005,7 @@ impl<'s> Interp<'s> {
             let plain = self.snap.function(t).is_some()
                 && (!self.snap.is_method(t)
                     || t.rsplit_once('.').is_some_and(|(owner, name)| {
-                        self.snap
-                            .enums()
-                            .record_def(owner)
-                            .and_then(|r| r.methods.get(name))
-                            .is_some_and(|k| k == "staticmethod")
+                        self.snap.enums().kind_of_method(owner, name) == Some("staticmethod")
                     }));
             if !plain
                 || self.stubs.contains_key(t)
@@ -27302,7 +27411,7 @@ impl<'s> Interp<'s> {
         {
             if let [default] = rest {
                 let label = value::question_label(o);
-                let about = [value::placeholder_label(&o.class).to_owned()];
+                let about = [value::about_label(o)];
                 match self.decide(&about, &format!("{label} has items")) {
                     Some(true) => {}
                     Some(false) => return Ok(Some(default.clone())),
@@ -28398,7 +28507,7 @@ impl<'s> Interp<'s> {
                 !targets.is_empty()
                     && ((targets.iter().any(|t| {
                         me.snap.function(t).is_some()
-                            && target_name(t) == method
+                            && method_name(t) == method
                             && !in_tests(me, t)
                     }) && !made_outside(o))
                         || targets.iter().all(|t| {
@@ -29032,12 +29141,8 @@ impl<'s> Interp<'s> {
                     .rsplit_once('.')
                     .map(|x| x.0.to_owned())
                     .unwrap_or_default();
-                let kind = self.snap.enums().record_def(&owner).and_then(|r| {
-                    r.methods
-                        .get(callee.rsplit('.').next().unwrap_or(""))
-                        .cloned()
-                });
-                match kind.as_deref() {
+                let name = callee.rsplit('.').next().unwrap_or("");
+                match self.snap.enums().kind_of_method(&owner, name) {
                     Some("staticmethod") => {
                         return self.invoke(&callee, Binding::Call { args, kwargs }, depth + 1);
                     }
@@ -33319,6 +33424,10 @@ pub(super) fn imported_in_try(body: &[Stmt], name: &str) -> Option<String> {
 
 /// How many later calls at one place share the answer given for the first.
 const MAX_FOLLOWED: u32 = 8;
+
+/// The first calls and objects with answers of their own (see
+/// [`Interp::answer_apart`]).
+const MAX_APART: u32 = 3;
 /// How many items of `min()` and `max()` may be compared by questions about
 /// values from outside the analyzed code.
 const MAX_ASKED_ITEMS: usize = 8;
@@ -34884,6 +34993,15 @@ fn operator_symbol(op: Operator) -> Option<&'static str> {
 fn target_name(target: &str) -> &str {
     let name = target.rsplit('.').next().unwrap_or(target);
     name.split('#').next().unwrap_or(name)
+}
+
+/// The attribute a call target is called as: [`target_name`], or `_Row__f`
+/// of a method `__f` of a class `Row`.
+fn method_name(target: &str) -> std::borrow::Cow<'_, str> {
+    match target_name(target) {
+        n if super::privates::is_private(n) => super::privates::attribute_of(target).into(),
+        n => n.into(),
+    }
 }
 
 /// Whether pydantic keeps `v` as it is for `ann`.

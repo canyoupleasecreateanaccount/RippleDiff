@@ -23,6 +23,7 @@ mod import_runs;
 
 use crate::languages::python::enums;
 use crate::languages::python::eval::{self, CELL_KEY, READ_KEY, SimEnv, bound_as};
+use crate::languages::python::privates::symbol_in;
 use crate::languages::python::value::{self, FuncVal, Value};
 pub(crate) use code::{
     ChangedMembers, Code, SameCode, definition_code, reads_descriptions, same_code,
@@ -154,6 +155,87 @@ pub fn other_outside_values(x: &Value, y: &Value) -> bool {
     let open = |v: &Value| holds_code(v) || value::holds_unknown_attr(v);
     b != a && !b.iter().chain(&a).any(unknown) && !open(x) && !open(y)
 }
+
+/// The questions a run got an answer to, each with the values it is about,
+/// and the values it got from outside the analyzed code.
+type Asked<'a> = (&'a [(String, Vec<String>)], Option<&'a [Value]>);
+
+/// A question both runs took the same answer to, about a value that a class
+/// outside the analyzed code gives for an object of the analyzed code
+/// (`panel["title"]`, `photo == x` where `Photo` has a base outside), when
+/// that object holds other values in each version: what it gives for one
+/// says nothing about the other. `None` when there is none, or it is not
+/// known.
+pub fn asked_of_others(
+    (questions_b, log_b): Asked<'_>,
+    (questions_a, log_a): Asked<'_>,
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    states: (&State, &State),
+) -> Option<String> {
+    let (log_b, log_a) = log_b.zip(log_a)?;
+    let own = |v: &Value| matches!(v, Value::Object(o) if !value::is_placeholder(&o.class));
+    // Those values, by their names in questions, with the objects.
+    let held = |log: &[Value]| -> Vec<(String, Vec<Value>)> {
+        log.iter()
+            .filter_map(|v| {
+                let Value::Object(o) = v else { return None };
+                match value::opaque_args(o)? {
+                    Value::Tuple(args) if args.iter().any(own) => {
+                        Some((value::question_label(o), args.to_vec()))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    };
+    let (held_b, held_a) = (held(log_b), held(log_a));
+    if held_b.is_empty() || held_a.is_empty() {
+        return None;
+    }
+    let differ = |b: &[Value], a: &[Value]| {
+        b.len() == a.len()
+            && (b.iter().zip(a)).any(|(x, y)| {
+                own(x) && matches!(same_behavior(x, y, before, after, states), Ok(false))
+            })
+    };
+    let both = (questions_b.iter()).filter(|q| questions_a.contains(q));
+    both.take(MAX_ASKED).find_map(|(key, _)| {
+        let asked = key.strip_prefix('?').unwrap_or(key);
+        let of = |held: &'_ [(String, Vec<Value>)], label: &str| -> Vec<Vec<Value>> {
+            let named = held.iter().filter(|(l, _)| l == label);
+            named.map(|(_, args)| args.clone()).collect()
+        };
+        let labels: BTreeSet<&String> = (held_b.iter())
+            .map(|(label, _)| label)
+            .filter(|label| names(asked, label))
+            .collect();
+        labels.into_iter().find_map(|label| {
+            let (b, a) = (of(&held_b, label), of(&held_a, label));
+            // One of an object like none of the other version.
+            let x = b.iter().find(|x| a.iter().all(|y| differ(x, y)));
+            let y = a.iter().find(|y| b.iter().all(|x| differ(x, y)));
+            if a.is_empty() || x.or(y).is_none() {
+                return None;
+            }
+            let (x, y) = (x.unwrap_or(&b[0]), y.unwrap_or(&a[0]));
+            outside::asked_of_other(asked, x, y)
+        })
+    })
+}
+
+/// Whether the question `asked` names the value `label` (and not just
+/// one whose name starts or ends the same).
+fn names(asked: &str, label: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    asked.match_indices(label).any(|(at, _)| {
+        !asked[..at].ends_with(|c: char| part(c) || c == '.')
+            && !asked[at + label.len()..].starts_with(|c: char| part(c) || c == '#')
+    })
+}
+
+/// The questions of a run that [`asked_of_others`] looks at.
+const MAX_ASKED: usize = 64;
 
 /// What one of the runs that gave the same did outside the analyzed code
 /// and the other did not: a call whose result nothing used (`requests.post`
@@ -2901,7 +2983,7 @@ impl Cx<'_> {
         let mut methods = Vec::new();
         for stmt in &class.body {
             if let Stmt::FunctionDef(f) = stmt {
-                methods.push(format!("{full}.{}", f.name));
+                methods.push(symbol_in(full, &f.name));
                 for d in &f.decorator_list {
                     names.visit_expr(&d.expression);
                 }
@@ -3036,7 +3118,7 @@ impl Cx<'_> {
                     .map(|r| {
                         r.methods
                             .keys()
-                            .map(|m| format!("{c}.{m}"))
+                            .map(|m| r.symbol_of(&c, m))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()

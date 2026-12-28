@@ -1,0 +1,176 @@
+`==` of an object whose class has a base class outside the analyzed code: the outside class may define `__eq__`, so both answers are tried. An answer about objects that hold other values in each version says nothing about the other version's object.
+=== base m.py
+from django.db import models
+
+
+class Photo(models.Model):
+    def __init__(self, title, n=0):
+        super().__init__()
+        self.title = title
+        self.n = n
+
+    def next_to(self, others):
+        for i, o in enumerate(others):
+            if o == self:
+                return i + 1
+        return -1
+
+
+class Plain(models.Model):
+    def __init__(self, title):
+        self.title = title
+
+
+def two(title):
+    a = Photo(title)
+    b = Photo(title)
+    if a == b:
+        return 1
+    return [a == a, a != a, 1 + 1]
+
+
+def known(title, x):
+    a = Photo(title)
+    if a == x:
+        return 1
+    return 1 + 1
+
+
+def among(title):
+    a = Photo(title)
+    b = Photo("k")
+    return [a in [a, b], a in [b], [b, a].index(a), 1]
+
+
+def other_data(x):
+    a = Photo("1")
+    if a == x:
+        return "yes"
+    return "no"
+
+
+def set_later(x):
+    a = Photo("k")
+    a.n = 1
+    return a == x
+
+
+def same_data(x):
+    a = Photo("k")
+    b = 1
+    return a == x
+
+
+def item(x):
+    a = Plain("1")
+    if a["k"]:
+        return "yes"
+    return "no"
+
+
+def attribute(x):
+    a = Plain("1")
+    if a.shown == x:
+        return "yes"
+    return "no"
+
+
+def not_the_data(x):
+    a = Plain("k")
+    n = 1
+    if a.shown == x:
+        return "yes"
+    return "no"
+=== head m.py
+from django.db import models
+
+
+class Photo(models.Model):
+    def __init__(self, title, n=0):
+        super().__init__()
+        self.title = title
+        self.n = n
+
+    def next_to(self, others):
+        for i, o in enumerate(others):
+            if o == self:
+                return i + 2
+        return -1
+
+
+class Plain(models.Model):
+    def __init__(self, title):
+        self.title = title
+
+
+def two(title):
+    a = Photo(title)
+    b = Photo(title)
+    if a == b:
+        return 2
+    return [a == a, a != a, 2 + 1]
+
+
+def known(title, x):
+    a = Photo(title)
+    if a == x:
+        return 2
+    return 2 + 1
+
+
+def among(title):
+    a = Photo(title)
+    b = Photo("k")
+    return [a in [a, b], a in [b], [b, a].index(a), 2]
+
+
+def other_data(x):
+    a = Photo("2")
+    if a == x:
+        return "yes"
+    return "no"
+
+
+def set_later(x):
+    a = Photo("k")
+    a.n = 2
+    return a == x
+
+
+def same_data(x):
+    a = Photo("k")
+    b = 2
+    return a == x
+
+
+def item(x):
+    a = Plain("2")
+    if a["k"]:
+        return "yes"
+    return "no"
+
+
+def attribute(x):
+    a = Plain("2")
+    if a.shown == x:
+        return "yes"
+    return "no"
+
+
+def not_the_data(x):
+    a = Plain("k")
+    n = 2
+    if a.shown == x:
+        return "yes"
+    return "no"
+=== expect
+m.Photo.next_to: same output_changed
+m.among: output_changed
+m.attribute: outside_changed
+m.item: outside_changed
+m.known: output_changed
+m.not_the_data: same
+m.other_data: outside_changed
+m.same_data: same
+m.set_later: outside_changed
+m.two: output_changed

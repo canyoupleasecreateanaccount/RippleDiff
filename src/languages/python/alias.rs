@@ -1922,9 +1922,9 @@ impl<'m> Aliases<'m> {
             }
         }
         for c in &inner {
-            if let Some((_, name)) = c.symbol.rsplit_once('.') {
+            if c.symbol.contains('.') {
                 self.inner
-                    .entry(name.to_owned())
+                    .entry(super::privates::attribute_of(&c.symbol))
                     .or_default()
                     .push(c.symbol.clone());
             }
@@ -2137,12 +2137,12 @@ impl<'m> Aliases<'m> {
             for s in stmts {
                 match s {
                     Stmt::ClassDef(c) => {
-                        let class = format!("{at}.{}", c.name.id);
+                        let class = super::privates::symbol_in(at, &c.name);
                         body(found, &class, true, None, &c.body);
                     }
                     Stmt::FunctionDef(f) => {
                         let own = class.then(|| first_param(f)).flatten();
-                        let inner = format!("{at}.{}", f.name.id);
+                        let inner = super::privates::symbol_in(at, &f.name);
                         body(found, &inner, false, own.map(|o| (at, o)), &f.body);
                         if class {
                             found.attrs.push((at.to_owned(), f.name.id.as_str(), None));
@@ -2390,7 +2390,8 @@ impl<'m> Aliases<'m> {
                             self.visit_arguments(a);
                         }
                         let outer = std::mem::replace(&mut self.class, true);
-                        let own = self.around.as_ref().map(|a| format!("{a}.{}", c.name));
+                        let own =
+                            (self.around.as_ref()).map(|a| super::privates::symbol_in(a, &c.name));
                         if let (Some(own), Some(a)) = (&own, &c.arguments) {
                             self.based.push((own.clone(), a));
                         }
@@ -3071,6 +3072,7 @@ impl<'m> Aliases<'m> {
             Expr::Name(n) => self.name_ref(unit, n.id.as_str()),
             Expr::Attribute(a) => {
                 let attr = a.attr.as_str();
+                let own = super::privates::written(&a.attr);
                 match self.dotted_ref(unit, &a.value)? {
                     Ref::Module(m) => {
                         let full = format!("{m}.{attr}");
@@ -3086,8 +3088,8 @@ impl<'m> Aliases<'m> {
                         }
                     }
                     // A class in a class.
-                    Ref::Name(s) if self.families.contains_key(&format!("{s}.{attr}")) => {
-                        Some(Ref::Name(format!("{s}.{attr}")))
+                    Ref::Name(s) if self.families.contains_key(&format!("{s}.{own}")) => {
+                        Some(Ref::Name(format!("{s}.{own}")))
                     }
                     // A module outside the analyzed code.
                     Ref::Name(s) if self.outside(&s) && self.module_like(&s, attr) => {
@@ -3786,11 +3788,11 @@ impl<'m> Aliases<'m> {
     fn enter_class(&mut self, r: &mut Reader<'m>, c: &'m ruff_python_ast::StmtClassDef) {
         // The class by the unit it is defined in.
         let class = match &r.class {
-            Some(around) => format!("{around}.{}", c.name.id),
+            Some(around) => super::privates::symbol_in(around, &c.name),
             None => {
                 let base = &self.units[r.unit as usize].symbol;
                 let base = base.split('#').next().unwrap_or(base);
-                format!("{base}.{}", c.name.id)
+                super::privates::symbol_in(base, &c.name)
             }
         };
         let family = self.families.get(&class).copied().unwrap_or(0);
@@ -4705,7 +4707,7 @@ impl<'m> Aliases<'m> {
         let p = Path::one(key).then(&path);
         let mut held = self.sources(r, value, p, does);
         // What the constructor of a class of other code kept.
-        let private = attr.starts_with("__") && !attr.ends_with("__");
+        let private = super::privates::is_mangled(attr);
         let set_any = !self.set_any.is_empty() && (!private || self.private_names);
         let by_name = self.dict_names.contains(attr);
         let kept: Vec<Source> = match set_any || by_name || self.kept_names.contains(attr) {

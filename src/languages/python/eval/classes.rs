@@ -848,7 +848,7 @@ impl<'s> Interp<'s> {
         };
         let snap = self.snap;
         for (k, _) in making.names.iter().filter(left_out) {
-            let k = own_name(&class, super::as_str(k).unwrap_or_default()).to_owned();
+            let k = super::as_str(k).unwrap_or_default().to_owned();
             let a_method = snap
                 .enums()
                 .record_def(&class)
@@ -882,7 +882,7 @@ impl<'s> Interp<'s> {
                 }
                 return Some(self.unknown(format!("a metaclass that sets {k} of a class")));
             }
-            self.store_class_attr(&class, own_name(&class, &k), Some(v));
+            self.store_class_attr(&class, &k, Some(v));
         }
         self.class_names.insert(class.clone(), order);
         Some(Some(Value::Class(class.into())))
@@ -1056,9 +1056,6 @@ impl<'s> Interp<'s> {
         if names.iter().any(|n| OWN.contains(&n.as_str())) {
             return None;
         }
-        for n in &mut names {
-            *n = mangled(class, n);
-        }
         let doc = matches!(body.first(), Some(Stmt::Expr(e)) if e.value.is_string_literal_expr());
         Some(BodyNames {
             names,
@@ -1211,8 +1208,6 @@ impl<'s> Interp<'s> {
             }
             _ => {}
         }
-        // `__cache` of a class `Row` is `_Row__cache` in its names.
-        let name = own_name(class, name);
         let kind = rec.methods.get(name).map(String::as_str);
         if let Some("property" | "cached_property" | "staticmethod" | "classmethod") = kind {
             return self.class_part(class, name, depth);
@@ -1223,10 +1218,7 @@ impl<'s> Interp<'s> {
         Ok(match kind {
             _ if !index.class_binds(class, name) => None,
             Some("decorated") => {
-                let symbol = match rec.repeated.get(name) {
-                    Some(last) => format!("{class}.{last}"),
-                    None => format!("{class}.{name}"),
-                };
+                let symbol = rec.symbol_of(class, name);
                 self.decorated(&symbol, depth)?.ok()
             }
             // As the body has it, without what reading it from the class
@@ -1270,7 +1262,7 @@ impl<'s> Interp<'s> {
         let mut items = Vec::new();
         for (name, v) in self.notes_as_values(class, &module, notes, depth) {
             let Some(v) = v else { return Ok(None) };
-            items.push((Value::str(&mangled(class, &name)), v));
+            items.push((Value::str(&name), v));
         }
         let made = Value::dict(items);
         self.class_parts.insert(full, made.clone());
@@ -1618,10 +1610,7 @@ impl<'s> Interp<'s> {
                 attrs: Default::default(),
             })))
         };
-        let symbol = match rec.repeated.get(name) {
-            Some(last) => format!("{class}.{last}"),
-            None => full.clone(),
-        };
+        let symbol = rec.symbol_of(class, name);
         if rec.outside_properties.contains(name) {
             let args = [function(symbol), Some(Value::Class(class.into()))];
             return Ok(self.external_call(&full, &args, &[]));
@@ -1802,25 +1791,6 @@ fn names_its_class(body: &[Stmt]) -> bool {
     let mut uses = Uses(false, 0);
     uses.visit_body(body);
     uses.0
-}
-
-/// The name `name` has outside the class `class` when its body binds it:
-/// `__cache` of a class `Row` is `_Row__cache`.
-fn mangled(class: &str, name: &str) -> String {
-    let short = class.rsplit('.').next().unwrap_or(class);
-    match name.starts_with("__") && !name.ends_with("__") {
-        true => format!("_{}{name}", short.trim_start_matches('_')),
-        false => name.to_owned(),
-    }
-}
-
-/// The name the body of `class` has for `name` (see [`mangled`]).
-fn own_name<'a>(class: &str, name: &'a str) -> &'a str {
-    let short = class.rsplit('.').next().unwrap_or(class);
-    name.strip_prefix('_')
-        .and_then(|n| n.strip_prefix(short.trim_start_matches('_')))
-        .filter(|n| n.starts_with("__") && !n.ends_with("__"))
-        .unwrap_or(name)
 }
 
 fn items_of(v: &Value) -> Vec<(Value, Value)> {

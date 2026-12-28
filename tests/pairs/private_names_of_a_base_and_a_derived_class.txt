@@ -1,0 +1,84 @@
+Each class has its own `__rate`: a change in that of the base is not one in that of the class derived from it.
+=== base m.py
+class Price:
+    __rate = 1
+
+    def __init__(self, n):
+        self.__n = n
+
+    def __scaled(self):
+        return self.__n * self.__rate
+
+    def full(self):
+        return self.__scaled()
+
+
+class Reduced(Price):
+    __rate = 5
+
+    def __init__(self, n):
+        super().__init__(n)
+        self.__n = n - 1
+
+    def __scaled(self):
+        return self.__n * self.__rate
+
+    def low(self):
+        return self.__scaled()
+
+
+def full(n: int):
+    return Reduced(n).full()
+
+
+def low(n: int):
+    return Reduced(n).low()
+
+
+def spelled(n: int):
+    r = Reduced(n)
+    return [r._Price__rate, r._Reduced__rate, hasattr(r, "__rate")]
+=== head m.py
+class Price:
+    __rate = 2
+
+    def __init__(self, n):
+        self.__n = n
+
+    def __scaled(self):
+        return self.__n * self.__rate
+
+    def full(self):
+        return self.__scaled()
+
+
+class Reduced(Price):
+    __rate = 5
+
+    def __init__(self, n):
+        super().__init__(n)
+        self.__n = n - 1
+
+    def __scaled(self):
+        return self.__n * self.__rate
+
+    def low(self):
+        return self.__scaled()
+
+
+def full(n: int):
+    return Reduced(n).full()
+
+
+def low(n: int):
+    return Reduced(n).low()
+
+
+def spelled(n: int):
+    r = Reduced(n)
+    return [r._Price__rate, r._Reduced__rate, hasattr(r, "__rate")]
+=== expect
+m.Price.__scaled: same output_changed
+m.Price.full: same output_changed
+m.full: same output_changed
+m.spelled: output_changed

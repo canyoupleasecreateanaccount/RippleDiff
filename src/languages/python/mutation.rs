@@ -1335,7 +1335,7 @@ impl<'a, 'c> Analysis<'a, 'c> {
         symbol.rsplit_once('.').is_some_and(|(owner, name)| {
             let methods = self.env.enums().record_def(owner).map(|r| &r.methods);
             methods
-                .and_then(|m| m.get(name))
+                .and_then(|m| m.get(&super::privates::mangled(owner, name)))
                 .is_some_and(|k| k == "classmethod")
         })
     }

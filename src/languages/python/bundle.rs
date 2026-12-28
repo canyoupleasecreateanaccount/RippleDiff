@@ -214,7 +214,7 @@ impl PythonSnapshot {
                 for full in self.module_expr_refs(&m) {
                     let mut named = vec![full.clone()];
                     if let Some(def) = self.enums.records.get(&full) {
-                        named.extend(def.methods.keys().map(|k| format!("{full}.{k}")));
+                        named.extend(def.methods.keys().map(|k| def.symbol_of(&full, k)));
                     }
                     for symbol in named {
                         if scope_of.contains_key(symbol.as_str()) && !closure.contains(&symbol) {

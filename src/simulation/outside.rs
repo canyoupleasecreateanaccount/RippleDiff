@@ -442,6 +442,16 @@ pub fn given_other(call: &str, b: &[Value], a: &[Value]) -> String {
     }
 }
 
+/// The question `asked` of objects with other values in the two versions:
+/// `b` and `a` are what the value it is about was read from. `None` when
+/// both hold the same in every place both have.
+pub fn asked_of_other(asked: &str, b: &[Value], a: &[Value]) -> Option<String> {
+    let (place, b, a) = (b.iter().zip(a)).find_map(|(b, a)| first_other(b, a, 0))?;
+    let (b, a) = narrowed(&b, &a, 0);
+    let what = format!("asks {} of an object with {place}", fit(asked));
+    Some(sides(&what, &b, &a))
+}
+
 /// The first place in two values where they show as different (`.k[0]`),
 /// and what is there.
 fn first_other(b: &Value, a: &Value, depth: usize) -> Option<(String, String, String)> {

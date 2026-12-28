@@ -275,7 +275,7 @@ impl<'s> Interp<'s> {
         c: &ast::StmtClassDef,
     ) -> Result<(), String> {
         let owner = f.class_body.clone().unwrap_or_default();
-        let class = format!("{owner}.{}", c.name.id);
+        let class = super::super::privates::symbol_in(&owner, &c.name);
         if self.snap.enums().record_def(&class).is_none() {
             return Err(format!("class {} is not indexed", c.name.id));
         }

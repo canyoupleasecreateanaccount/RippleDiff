@@ -1,0 +1,53 @@
+`list(rows)` runs the generator `__iter__` is to its end before anything else, so what it counts in the class is known.
+=== base m.py
+class Rows:
+    read = 0
+
+    def __init__(self, n):
+        self.n = n
+
+    def __iter__(self):
+        for i in range(self.n):
+            Rows.read += 1
+            yield i
+
+
+def items(n: int):
+    if n > 4:
+        n = 4
+    return list(Rows(n))
+
+
+def counted(n: int):
+    if n > 4:
+        n = 4
+    rows = list(Rows(n))
+    return [len(rows), Rows.read]
+=== head m.py
+class Rows:
+    read = 0
+
+    def __init__(self, n):
+        self.n = n
+
+    def __iter__(self):
+        for i in range(self.n):
+            Rows.read += 2
+            yield i
+
+
+def items(n: int):
+    if n > 4:
+        n = 4
+    return list(Rows(n))
+
+
+def counted(n: int):
+    if n > 4:
+        n = 4
+    rows = list(Rows(n))
+    return [len(rows), Rows.read]
+=== expect
+m.Rows.__iter__: same unknown
+m.counted: same output_changed
+m.items: same output_changed

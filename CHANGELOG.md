@@ -64,6 +64,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - Methods that a package adds to loggers (`log.trace(...)`): they log, and give `None`.
   - A class body that binds a name again (`x = 10` after `x = 1`, a loop, an `if`), and what its later lines read; a mutable default of a `NamedTuple`, which its objects share.
   - `int()`, `str()`, `float()` and `bool()` without arguments, `f.cache_clear()` of a cached function, and surrogates in the character classes of a regular expression.
+  - Private names as Python reads them: `self.__rate` in `class Price` is `_Price__rate`, so a class and the one derived from it can each have a `__rate` (attribute, method, property, nested class, dataclass field), `obj._Price__rate` finds it from outside, and `hasattr(obj, "__rate")` is false. Classes with such fields were UNKNOWN.
+  - `list(rows)`, `sorted(rows, key=...)`, `max(rows, default=0)` and `"-".join(rows)` of an object whose `__iter__` is a generator that changes a class or a module.
+- Objects of a class whose base is outside the repository are compared by asking (`a == b` may be the base's `__eq__`): the case was UNKNOWN.
+- When a changed line is not reached because calls of the same outside code (`a = get("a")`, `b = get("b")`) have the same answers, Explore tries cases in which they differ; a note says how many.
 - An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
 - Texts that the code reads as dates (`datetime.strptime(text, "%d.%m.%Y")`) are dates in that format, one of them a leap day, or a text that does not fit. An input used as a date (`day.replace(day=1).isoformat()`) is one.
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
@@ -81,6 +85,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 ### Fixed
 
 - Functions that give a generator were "same" when only the value it returns at its end changed.
+
+- A changed private attribute of a base class (`__rate = 1`, then `2`) was "same" in the methods that read it when the derived class has a private attribute of the same name: the run read that one.
+
+- An object of a class with a base outside the repository, given to outside code or compared with a value from there, was told by the class alone: with another title in it, the versions could count as the same.
 
 - An outside value compared with an object that has fields (`Node("a") in store.nodes()`) was asked about by the class of the object alone, so a version with other values in the fields could count as the same.
 

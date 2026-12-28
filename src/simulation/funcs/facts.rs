@@ -15,6 +15,7 @@ use super::{Cx, SelfAttrs};
 use crate::fast::HashMap;
 use crate::languages::python::enums;
 use crate::languages::python::eval::{self, SimEnv};
+use crate::languages::python::privates::symbol_in;
 use crate::model::NodeKind;
 
 /// Entries of one kind kept at a time.
@@ -231,7 +232,7 @@ impl<'c> Cx<'c> {
                 .chain(reads.classes.iter().flat_map(|c| {
                     c.body.iter().filter_map(|m| {
                         let m = m.as_function_def_stmt()?;
-                        Some(format!("{symbol}.{}.{}", c.name, m.name))
+                        Some(symbol_in(&symbol_in(symbol, &c.name), &m.name))
                     })
                 }))
                 .filter(|f| env.function(f).is_some())

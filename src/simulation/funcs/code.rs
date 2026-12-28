@@ -1443,16 +1443,16 @@ impl ChangedMembers {
             let mut seen: BTreeSet<String> = BTreeSet::new();
             let mut todo = vec![method.to_owned()];
             while let Some(name) = todo.pop() {
-                let Some(owner) = line.iter().find(|c| {
-                    en.body_of(c)
-                        .is_some_and(|r| r.methods.contains_key(&name) || r.binds(&name))
+                let Some((owner, r)) = line.iter().find_map(|c| {
+                    let r = en.body_of(c)?;
+                    (r.methods.contains_key(&name) || r.binds(&name)).then_some((c, r))
                 }) else {
                     continue;
                 };
                 if self.by_name.get(&name).is_some_and(|o| o.contains(*owner)) {
                     return true;
                 }
-                let symbol = format!("{owner}.{name}");
+                let symbol = r.symbol_of(owner, &name);
                 let Some((def, _, _)) = env.function(&symbol) else {
                     continue;
                 };

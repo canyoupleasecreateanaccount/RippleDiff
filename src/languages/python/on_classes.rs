@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt};
 
+use super::privates::last_written;
 use super::{ParsedModule, flow};
 
 #[derive(Default)]
@@ -180,12 +181,12 @@ impl<'m> Scan<'m> {
 
     fn assign(&mut self, target: &'m Expr, value: &'m Expr) {
         match target {
-            Expr::Name(n) if self.in_class => self.set(Some(n.id.as_str()), value),
+            Expr::Name(_) if self.in_class => self.set(last_written(target), value),
             Expr::Attribute(a)
                 if self.class(&a.value)
                     || last(value).is_some_and(|v| self.known.methods.contains(v)) =>
             {
-                self.set(Some(a.attr.as_str()), value);
+                self.set(last_written(target), value);
             }
             Expr::Tuple(t) => {
                 if let Expr::Tuple(v) = value

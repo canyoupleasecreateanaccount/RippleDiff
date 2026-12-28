@@ -10,12 +10,12 @@ class Box:
         self.kids = []
 
     def me(self, x: int):
-        if "%*d" % (5, x) > "3":
+        if format(x, "n") > "3":
             x += 1
         return self
 
     def keep(self, x: int, other):
-        if "%*d" % (5, x) > "3":
+        if format(x, "n") > "3":
             x += 1
         self.kid = other
 
@@ -24,7 +24,7 @@ class Box:
 
 
 def first(xs, k: int):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         k += 1
     return xs[0]
 
@@ -80,12 +80,12 @@ class Box:
         self.kids = []
 
     def me(self, x: int):
-        if "%*d" % (5, x) > "3":
+        if format(x, "n") > "3":
             x += 1
         return self
 
     def keep(self, x: int, other):
-        if "%*d" % (5, x) > "3":
+        if format(x, "n") > "3":
             x += 1
         self.kid = other
 
@@ -94,7 +94,7 @@ class Box:
 
 
 def first(xs, k: int):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         k += 1
     return xs[0]
 

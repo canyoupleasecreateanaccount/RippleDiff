@@ -767,8 +767,6 @@ struct SideOutcome {
     stopped: Vec<eval::StoppedCall>,
     /// See [`eval::RunResult::given_unknown`].
     given_unknown: BTreeMap<String, String>,
-    /// See [`eval::RunResult::unlogged_calls`].
-    unlogged_calls: bool,
     /// See [`eval::RunResult::outside_inits`].
     outside_inits: Vec<(usize, Value)>,
     /// See [`eval::RunResult::unplaced_calls`].
@@ -854,12 +852,10 @@ fn unknown_attrs(o: &crate::languages::python::value::Object) -> Vec<(String, St
 }
 
 impl SideOutcome {
-    /// The values the run got from outside; `None` when not all of them, or
-    /// not all calls, are known.
-    fn outside_log(&self) -> Option<&[Value]> {
-        self.external_log
-            .as_deref()
-            .filter(|_| !self.unlogged_calls)
+    /// The values the run got from outside and the constructors of outside
+    /// base classes it called; `None` when not all of them are known.
+    fn outside_log(&self) -> Option<Vec<Value>> {
+        (!self.unplaced_calls).then(|| self.all_calls()).flatten()
     }
 
     /// The outside log with the constructors of outside base classes at
@@ -914,7 +910,6 @@ impl SideOutcome {
             outside_sets: BTreeMap::new(),
             stopped: Vec::new(),
             given_unknown: BTreeMap::new(),
-            unlogged_calls: false,
             outside_inits: Vec::new(),
             unplaced_calls: false,
             stubbed: Vec::new(),
@@ -1056,7 +1051,6 @@ fn run_side_unguarded(
             outside_sets: BTreeMap::new(),
             stopped: Vec::new(),
             given_unknown: BTreeMap::new(),
-            unlogged_calls: false,
             outside_inits: Vec::new(),
             unplaced_calls: false,
             stubbed: Vec::new(),
@@ -1518,7 +1512,6 @@ fn run_side_unguarded(
         outside_sets: out.outside_sets,
         stopped: out.stopped,
         given_unknown: out.given_unknown,
-        unlogged_calls: out.unlogged_calls,
         outside_inits: out.outside_inits,
         unplaced_calls: out.unplaced_calls,
         changed_given: out.changed_given,
@@ -2114,33 +2107,54 @@ fn own_arguments(
     env: &dyn SimEnv,
     other: &dyn SimEnv,
 ) -> Option<OwnArguments> {
+    /// Takes them out of `v` and all it holds: the class and the argument.
+    fn take_out(
+        v: &mut serde_json::Value,
+        foreign: &dyn Fn(&str, &str) -> bool,
+        out: &mut BTreeSet<(String, String)>,
+    ) {
+        let class = v.get("new").and_then(|c| c.as_str()).map(str::to_owned);
+        if let (Some(class), Some(args)) = (
+            class,
+            v.get_mut("args").and_then(serde_json::Value::as_object_mut),
+        ) {
+            let theirs: Vec<String> = args
+                .keys()
+                .filter(|k| foreign(&class, k))
+                .cloned()
+                .collect();
+            for k in theirs {
+                args.remove(&k);
+                out.insert((class.clone(), k));
+            }
+        }
+        match v {
+            serde_json::Value::Object(o) => o.values_mut().for_each(|v| take_out(v, foreign, out)),
+            serde_json::Value::Array(a) => a.iter_mut().for_each(|v| take_out(v, foreign, out)),
+            _ => {}
+        }
+    }
+    let foreign = |class: &str, k: &str| {
+        !explore::constructor_accepts(env, class, k)
+            && explore::constructor_requires(other, class, k)
+    };
     let mut inputs = None;
     let mut left_out = Vec::new();
     for (name, v) in &spec.inputs {
-        let v = given.get(name).unwrap_or(v);
-        let (Some(class), Some(args)) = (
-            v.get("new").and_then(|c| c.as_str()),
-            v.get("args").and_then(|a| a.as_object()),
-        ) else {
+        let mut own = given.get(name).unwrap_or(v).clone();
+        let mut out = BTreeSet::new();
+        take_out(&mut own, &foreign, &mut out);
+        if out.is_empty() {
             continue;
-        };
-        let foreign: Vec<&String> = args
-            .keys()
-            .filter(|k| {
-                !explore::constructor_accepts(env, class, k)
-                    && explore::constructor_requires(other, class, k)
-            })
-            .collect();
-        for k in foreign {
+        }
+        for (class, k) in out {
             left_out.push(format!(
                 "input {name:?} is built without '{k}', which the constructor of {class} does not take in this version"
             ));
-            let inputs = inputs.get_or_insert_with(|| given.clone());
-            let own = inputs.entry(name.clone()).or_insert_with(|| v.clone());
-            if let Some(args) = own.get_mut("args").and_then(|a| a.as_object_mut()) {
-                args.remove(k);
-            }
         }
+        inputs
+            .get_or_insert_with(|| given.clone())
+            .insert(name.clone(), own);
     }
     Some((inputs?, left_out))
 }
@@ -2482,8 +2496,8 @@ fn paired(
         // Values from outside that are other ones, after other calls.
         if outside_change.is_none() && funcs::other_outside_values(x, y) {
             outside_change = funcs::other_deeds(
-                (b.outside_log(), &b.stubbed, &b.stopped),
-                (a.outside_log(), &a.stubbed, &a.stopped),
+                (b.outside_log().as_deref(), &b.stubbed, &b.stopped),
+                (a.outside_log().as_deref(), &a.stubbed, &a.stopped),
                 (before, after),
                 states,
             );
@@ -2811,8 +2825,8 @@ fn paired(
     let other_deeds = (rc == Comparison3::Same && !alone)
         .then(|| {
             funcs::other_deeds(
-                (b.outside_log(), &b.stubbed, &b.stopped),
-                (a.outside_log(), &a.stubbed, &a.stopped),
+                (b.outside_log().as_deref(), &b.stubbed, &b.stopped),
+                (a.outside_log().as_deref(), &a.stubbed, &a.stopped),
                 (before, after),
                 states,
             )
@@ -2843,8 +2857,8 @@ fn paired(
     // What the versions do outside that no run could follow.
     if rc == Comparison3::Same && other_deeds.is_none() && !alone {
         let open = funcs::open_deeds(
-            (b.outside_log(), &b.stopped, &b.given_unknown),
-            (a.outside_log(), &a.stopped, &a.given_unknown),
+            (b.outside_log().as_deref(), &b.stopped, &b.given_unknown),
+            (a.outside_log().as_deref(), &a.stopped, &a.given_unknown),
             (before, after),
             states,
         );

@@ -1,0 +1,220 @@
+Keys written to and deleted from mappings the code got from outside.
+=== base m.py
+class Pool:
+    def __init__(self, client):
+        self._conns = client.conns
+        self._seen = client.seen
+
+    def dropped(self, k: str):
+        if k in self._conns:
+            del self._conns[k]
+        return (k in self._conns), 1
+
+    def twice(self, a: int, b: int):
+        key = (a, b)
+        if key in self._conns:
+            c = self._conns[key]
+            if not c.connected():
+                del self._conns[key]
+            else:
+                return c
+        if key in self._conns:
+            return self._conns[key]
+        self._conns[key] = a + 1
+        if key not in self._conns:
+            return "never"
+        return self._conns[key]
+
+    def read(self, k: str):
+        del self._conns[k]
+        try:
+            return self._conns[k]
+        except KeyError as e:
+            return str(e) + "1"
+
+    def got(self, k: str):
+        del self._conns[k]
+        return self._conns.get(k, "none") + "1"
+
+    def put(self, k: str):
+        self._conns[k] = 5
+        if k in self._conns:
+            return 1
+        return "never"
+
+    def index(self, k: int):
+        self._conns[k] = 5
+        return k in self._conns, 1
+
+    def given(self, k: str, fill):
+        del self._conns[k]
+        fill(self._conns)
+        if k in self._conns:
+            return self._conns[k], 1
+        return 1
+
+    def popped(self, k: str):
+        self._conns.pop(k)
+        return k in self._conns, 1
+
+    def popped_twice(self, k: str):
+        self._conns.pop(k, None)
+        return self._conns.pop(k, None), 1
+
+    def discarded(self, k: str):
+        self._seen.discard(k)
+        return k in self._seen, 1
+
+    def other(self, k: str, j: str):
+        self._conns.pop(k)
+        return j in self._conns, 1
+
+    def back(self, k: str):
+        del self._conns[k]
+        return self._conns, 1
+
+    def order(self, k: str):
+        self._conns.pop(k)
+        self._conns[k] = 1
+        return self._conns[k]
+
+    def both(self, k: str):
+        self._conns.pop("a", None)
+        return self._conns.items()
+
+    def items_changed(self, k: str):
+        self._conns.pop("1", None)
+        return self._conns.items()
+
+    def held(self, k: str):
+        self._conns.pop("a")
+        del self._conns["1"]
+        return self._conns
+
+    def number(self, k: int):
+        del self._conns[k]
+        return self._conns[k], 1
+
+    def kept(self):
+        del self._conns["a"]
+        self._conns["b"] = 1
+        return self._conns
+=== head m.py
+class Pool:
+    def __init__(self, client):
+        self._conns = client.conns
+        self._seen = client.seen
+
+    def dropped(self, k: str):
+        if k in self._conns:
+            del self._conns[k]
+        return (k in self._conns), 2
+
+    def twice(self, a: int, b: int):
+        key = (a, b)
+        if key in self._conns:
+            c = self._conns[key]
+            if not c.connected():
+                del self._conns[key]
+            else:
+                return c
+        if key in self._conns:
+            return self._conns[key]
+        self._conns[key] = a + 2
+        if key not in self._conns:
+            return "never"
+        return self._conns[key]
+
+    def read(self, k: str):
+        del self._conns[k]
+        try:
+            return self._conns[k]
+        except KeyError as e:
+            return str(e) + "2"
+
+    def got(self, k: str):
+        del self._conns[k]
+        return self._conns.get(k, "none") + "2"
+
+    def put(self, k: str):
+        self._conns[k] = 5
+        if k in self._conns:
+            return 2
+        return "never"
+
+    def index(self, k: int):
+        self._conns[k] = 5
+        return k in self._conns, 2
+
+    def given(self, k: str, fill):
+        del self._conns[k]
+        fill(self._conns)
+        if k in self._conns:
+            return self._conns[k], 2
+        return 2
+
+    def popped(self, k: str):
+        self._conns.pop(k)
+        return k in self._conns, 2
+
+    def popped_twice(self, k: str):
+        self._conns.pop(k, None)
+        return self._conns.pop(k, None), 2
+
+    def discarded(self, k: str):
+        self._seen.discard(k)
+        return k in self._seen, 2
+
+    def other(self, k: str, j: str):
+        self._conns.pop(k)
+        return j in self._conns, 2
+
+    def back(self, k: str):
+        del self._conns[k]
+        return self._conns, 2
+
+    def order(self, k: str):
+        self._conns.pop(k)
+        self._conns[k] = 2
+        return self._conns[k]
+
+    def both(self, k: str):
+        self._conns.pop("a", None)
+        return self._conns.items()
+
+    def items_changed(self, k: str):
+        self._conns.pop("2", None)
+        return self._conns.items()
+
+    def held(self, k: str):
+        self._conns.pop("a")
+        del self._conns["2"]
+        return self._conns
+
+    def number(self, k: int):
+        del self._conns[k]
+        return self._conns[k], 2
+
+    def kept(self):
+        del self._conns["a"]
+        self._conns["b"] = 1  # as before
+        return self._conns
+=== expect
+m.Pool.back: output_changed
+m.Pool.both: same
+m.Pool.discarded: output_changed
+m.Pool.dropped: output_changed
+m.Pool.given: output_changed
+m.Pool.got: output_changed
+m.Pool.held: unknown
+m.Pool.index: output_changed
+m.Pool.items_changed: outside_changed
+m.Pool.kept: same
+m.Pool.number: unknown
+m.Pool.order: outside_changed
+m.Pool.other: output_changed
+m.Pool.popped: output_changed
+m.Pool.popped_twice: output_changed
+m.Pool.put: output_changed
+m.Pool.read: output_changed
+m.Pool.twice: same outside_changed

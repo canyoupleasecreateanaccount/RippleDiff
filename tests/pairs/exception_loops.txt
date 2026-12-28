@@ -1,0 +1,166 @@
+Loops that go on after an exception, and code that asks for the running event loop.
+=== base errs.py
+class KafkaError(RuntimeError):
+    retriable = False
+
+
+class NotReady(KafkaError):
+    retriable = True
+
+
+class Denied(KafkaError):
+    pass
+
+
+NoError = KafkaError
+=== base m.py
+import asyncio
+import logging
+
+import errs as Errors
+
+log = logging.getLogger(__name__)
+
+
+class Group:
+    def __init__(self, client, group_id: str):
+        self._client = client
+        self.group_id = group_id
+        self.coordinator_id = None
+        self._lock = asyncio.Lock()
+
+    async def known(self):
+        if self.coordinator_id is not None:
+            return
+        async with self._lock:
+            while self.coordinator_id is None:
+                try:
+                    found = await self._client.lookup(self.group_id)
+                except Errors.Denied:
+                    err = Errors.Denied(self.group_id)
+                    raise err
+                except Errors.KafkaError as err:
+                    log.error("failed: %s", err)
+                    if err.retriable:
+                        await self._client.update()
+                        await asyncio.sleep(1)
+                        continue
+                    else:
+                        raise
+                if not await self._client.ready(found):
+                    continue
+                self.coordinator_id = found
+
+
+def again(k: int):
+    n = 0
+    while n < 3:
+        try:
+            if n < 2:
+                raise Errors.NotReady(n)
+            n += k
+        except Errors.Denied:
+            err = Errors.Denied("x")
+            raise err
+        except Errors.KafkaError as err:
+            if err.retriable:
+                n += 1
+                continue
+            raise
+    return n
+
+
+def running(k: int):
+    loop = asyncio.get_event_loop()
+    if not loop.is_running():
+        raise RuntimeError("no loop")
+    return k + 1
+
+
+async def inside(k: int):
+    return running(k)
+=== head errs.py
+class KafkaError(RuntimeError):
+    retriable = False
+
+
+class NotReady(KafkaError):
+    retriable = True
+
+
+class Denied(KafkaError):
+    pass
+
+
+NoError = KafkaError
+=== head m.py
+import asyncio
+import logging
+
+import errs as Errors
+
+log = logging.getLogger(__name__)
+
+
+class Group:
+    def __init__(self, client, group_id: str):
+        self._client = client
+        self.group_id = group_id
+        self.coordinator_id = None
+        self._lock = asyncio.Lock()
+
+    async def known(self):
+        if self.coordinator_id is not None:
+            return
+        async with self._lock:
+            while self.coordinator_id is None:
+                try:
+                    found = await self._client.lookup(self.group_id)
+                except Errors.Denied:
+                    err = Errors.Denied(self.group_id)
+                    raise err
+                except Errors.KafkaError as err:
+                    log.error("failed: %s", err)
+                    if err.retriable:
+                        await self._client.update()
+                        await asyncio.sleep(2)
+                        continue
+                    else:
+                        raise
+                if not await self._client.ready(found):
+                    continue
+                self.coordinator_id = found
+
+
+def again(k: int):
+    n = 0
+    while n < 3:
+        try:
+            if n < 2:
+                raise Errors.NotReady(n)
+            n += k
+        except Errors.Denied:
+            err = Errors.Denied("x")
+            raise err
+        except Errors.KafkaError as err:
+            if err.retriable:
+                n += 2
+                continue
+            raise
+    return n
+
+
+def running(k: int):
+    loop = asyncio.get_event_loop()
+    if not loop.is_running():
+        raise RuntimeError("no loop")
+    return k + 2
+
+
+async def inside(k: int):
+    return running(k)
+=== expect
+m.Group.known: same unknown
+m.again: branch_changed unknown
+m.inside: same_error output_changed
+m.running: same_error output_changed

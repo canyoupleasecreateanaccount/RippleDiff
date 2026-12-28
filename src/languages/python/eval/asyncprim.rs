@@ -1,6 +1,7 @@
 //! `asyncio.Lock`, `asyncio.Semaphore` and `asyncio.Event` of a single task:
-//! their state is kept as attributes of a plain object. Waiting for another
-//! task (acquiring a held lock, waiting for an unset event) is not modeled.
+//! their state is kept as attributes of a plain object. An event that is not
+//! set is set by another task, as something outside this one; acquiring a held
+//! lock is not modeled.
 
 use super::*;
 use crate::languages::python::value::Object;
@@ -190,6 +191,20 @@ pub(super) fn call(
         ("asyncio.Event", "wait") => ok(pending("wait", o)),
         _ => None,
     }
+}
+
+/// Whether awaiting `a` waits for an event that is not set: only another
+/// task sets it, so the wait is one for something outside this task. The
+/// event is set from here on.
+pub(super) fn woken(a: &Object) -> bool {
+    let (Some(Value::Str(op)), Some(Value::Object(t))) = (a.get(OP), a.get(TARGET)) else {
+        return false;
+    };
+    let waits = &*op == "wait" && t.class == "asyncio.Event" && state(&t) == Some(0);
+    if waits {
+        t.set(STATE, Value::Int(1));
+    }
+    waits
 }
 
 /// `await` of what `acquire()` or `wait()` returned: `Ok(None)` when the task

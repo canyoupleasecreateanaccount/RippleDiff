@@ -1,0 +1,106 @@
+An object of the code compared with values from outside, and `dir()` of modules of Python.
+=== base hub.py
+class Hub:
+    known = {}
+
+    @classmethod
+    def register(cls, item):
+        if item.done:
+            raise ValueError("already registered")
+        item.done = True
+        if item.name in cls.known:
+            if item in cls.known[item.name]:
+                raise ValueError("already registered")
+            cls.known[item.name].append(item)
+        else:
+            cls.known[item.name] = [item]
+        return item
+
+
+class Item:
+    def __init__(self, name: str, call):
+        self.name = name
+        self.call = call
+        self.done = False
+
+
+Hub.register(Item("start", print))
+=== base m.py
+import builtins
+import operator
+
+from hub import Hub, Item
+
+
+def listen(name: str, call):
+    item = Hub.register(Item(name, call))
+    return item.name, 1
+
+
+def first(queue, item: Item):
+    if queue.last == item:
+        return 1
+    return len(queue.items) if item in queue.items else 0
+
+
+def callables():
+    return {n: getattr(operator, n) for n in dir(operator) if not n.startswith("_")}, 1
+
+
+def lower():
+    return [n for n in dir(builtins) if n[0].islower() and callable(getattr(builtins, n))], 1
+=== head hub.py
+class Hub:
+    known = {}
+
+    @classmethod
+    def register(cls, item):
+        if item.done:
+            raise ValueError("already registered")
+        item.done = True
+        if item.name in cls.known:
+            if item in cls.known[item.name]:
+                raise ValueError("already registered")
+            cls.known[item.name].append(item)
+        else:
+            cls.known[item.name] = [item]
+        return item
+
+
+class Item:
+    def __init__(self, name: str, call):
+        self.name = name
+        self.call = call
+        self.done = False
+
+
+Hub.register(Item("start", print))
+=== head m.py
+import builtins
+import operator
+
+from hub import Hub, Item
+
+
+def listen(name: str, call):
+    item = Hub.register(Item(name, call))
+    return item.name, 2
+
+
+def first(queue, item: Item):
+    if queue.last == item:
+        return 2
+    return len(queue.items) if item in queue.items else 0
+
+
+def callables():
+    return {n: getattr(operator, n) for n in dir(operator) if not n.startswith("_")}, 2
+
+
+def lower():
+    return [n for n in dir(builtins) if n[0].islower() and callable(getattr(builtins, n))], 2
+=== expect
+m.callables: output_changed
+m.first: same output_changed
+m.listen: output_changed
+m.lower: output_changed

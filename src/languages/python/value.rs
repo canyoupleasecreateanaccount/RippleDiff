@@ -221,6 +221,10 @@ pub struct GenState {
     /// Items already taken.
     pub pos: usize,
     pub end: GenEnd,
+    /// What the generator function returns at its end (`None`: not known).
+    pub returned: Option<Value>,
+    /// Whether its body uses what `send()` passes in (`x = yield`).
+    pub reads_sent: bool,
     /// A group of `itertools.groupby`: its groupby and the group's index.
     /// The groups share one iterator, so a group is empty once its groupby
     /// moved past it.
@@ -592,6 +596,12 @@ impl GenState {
         }
     }
 
+    /// What the generator returned, given once: a later `next()` raises a
+    /// `StopIteration` without it.
+    pub fn take_returned(&mut self) -> Option<Value> {
+        self.returned.replace(Value::None)
+    }
+
     /// Takes the remaining items; the generator is then past its end.
     pub fn take_rest(&mut self) -> Vec<Value> {
         watch::advance(self.serial);
@@ -880,6 +890,8 @@ impl Value {
             items,
             pos: 0,
             end,
+            returned: Some(Value::None),
+            reads_sent: false,
             owner: None,
             lazy: None,
             live: None,
@@ -927,6 +939,8 @@ impl Value {
             items: Vec::new(),
             pos: 0,
             end: GenEnd::Unknown(reason.into()),
+            returned: Some(Value::None),
+            reads_sent: false,
             owner: None,
             lazy: Some(lazy),
             live: None,
@@ -2860,6 +2874,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
         Value::DateTime(d) => dates::datetime_repr(*d),
         Value::TimeDelta(d) => dates::timedelta_repr(*d),
         Value::Class(c) if matches!(&**c, "Ellipsis" | "NotImplemented") => c.to_string(),
+        v if is_deleted(v) => DELETED.into(),
         Value::Class(c) => format!("<class '{c}'>"),
         Value::BigInt(b) => b.to_string(),
         Value::Func(f)
@@ -3180,7 +3195,7 @@ pub fn bitop(op: &str, a: &Value, b: &Value) -> Flow {
         return set_op(op, &x, &y, *frozen);
     }
     let int = |v: &Value| -> Option<BigInt> {
-        match v {
+        match as_index(v) {
             Value::Int(i) => Some(BigInt::from(*i)),
             Value::Bool(b) => Some(BigInt::from(*b as i64)),
             Value::BigInt(b) => Some((**b).clone()),
@@ -3999,6 +4014,23 @@ fn plain_item(name: &str) -> bool {
         || ["None]", "True]", "False]"].contains(&key)
 }
 
+/// What an outside object holds for an item the run took out of it.
+const DELETED: &str = "(deleted)";
+
+/// Notes that the run took the item `name` (`[key]`) out of `o`.
+pub fn delete_item(o: &Object, name: &str) {
+    o.set(name, Value::Class(DELETED.into()));
+}
+
+/// Whether the run took the item `name` out of `o`.
+pub fn item_deleted(o: &Object, name: &str) -> bool {
+    o.get(name).as_ref().is_some_and(is_deleted)
+}
+
+fn is_deleted(v: &Value) -> bool {
+    matches!(v, Value::Class(c) if &**c == DELETED)
+}
+
 /// Forgets the items of `o`, a dict from outside, that a write under
 /// `[text]` may have changed: those kept under a key from outside, and all
 /// of them when `text` is such a key (`outside`). What the code wrote stays
@@ -4701,9 +4733,18 @@ fn plain_exception(name: &str, args: Vec<Value>) -> Value {
     }))
 }
 
+/// What `v.__index__()` gives where it is an integer: a member of an
+/// `IntEnum` is its number.
+pub fn as_index(v: &Value) -> &Value {
+    match v.underlying() {
+        Ok(n @ (Value::Int(_) | Value::Bool(_) | Value::BigInt(_))) => n,
+        _ => v,
+    }
+}
+
 /// Integer view of int and bool (bool is a subclass of int in Python).
 fn as_int(v: &Value) -> Option<i64> {
-    match v {
+    match as_index(v) {
         Value::Int(i) => Some(*i),
         Value::Bool(b) => Some(*b as i64),
         _ => None,
@@ -8638,6 +8679,83 @@ fn special_compare(op: CmpOp, a: &Value, b: &Value) -> Option<Flow> {
 
 pub const UNSUPPORTED_CONVERSION: &str = "unsupported format character '";
 
+/// `"%*d" % (width, n)`: the format with the sizes that `*` takes from the
+/// arguments written in it, and the arguments that are left. `None`: it
+/// takes none.
+pub fn sizes_from_arguments(fmt: &str, args: &Value) -> Option<Result<(String, Value), Flow>> {
+    if !fmt.contains('*') || fmt.contains("%(") {
+        return None;
+    }
+    let given: Vec<Value> = match args {
+        Value::Tuple(items) => items.to_vec(),
+        other => vec![other.clone()],
+    };
+    let mut given = given.into_iter();
+    let size = |v: Option<Value>| match v {
+        None => Err(raise("TypeError", "not enough arguments for format string")),
+        Some(v) => match as_int(&v) {
+            Some(n) => Ok(n),
+            None if matches!(&v, Value::Object(o) if is_placeholder(&o.class)) => Err(unknown(
+                "a width from outside the analyzed code in %-formatting is not known",
+            )),
+            None => Err(raise("TypeError", "* wants int")),
+        },
+    };
+    let mut out = String::new();
+    let mut kept = Vec::new();
+    let mut found = false;
+    let mut chars = fmt.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c != '%' {
+            continue;
+        }
+        while let Some(f) = chars.next_if(|f| "-+ 0#".contains(*f)) {
+            out.push(f);
+        }
+        if chars.next_if_eq(&'*').is_some() {
+            found = true;
+            match size(given.next()) {
+                Ok(n) if n < 0 => out.push_str(&format!("-{}", n.unsigned_abs())),
+                Ok(n) => out.push_str(&n.to_string()),
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        while let Some(d) = chars.next_if(char::is_ascii_digit) {
+            out.push(d);
+        }
+        if let Some(dot) = chars.next_if_eq(&'.') {
+            out.push(dot);
+            if chars.next_if_eq(&'*').is_some() {
+                found = true;
+                match size(given.next()) {
+                    Ok(n) => out.push_str(&n.max(0).to_string()),
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        }
+        while let Some(l) = chars.next_if(|l| "0123456789hlL".contains(*l)) {
+            out.push(l);
+        }
+        if let Some(conv) = chars.next() {
+            out.push(conv);
+            if conv != '%' {
+                match given.next() {
+                    Some(v) => kept.push(v),
+                    None => {
+                        return Some(Err(raise(
+                            "TypeError",
+                            "not enough arguments for format string",
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    kept.extend(given);
+    found.then(|| Ok((out, Value::tuple(kept))))
+}
+
 /// `fmt % args` (printf-style) for the conversions d i u s r f F x X o %,
 /// with flags `-+ 0#`, width and precision.
 pub fn percent_format(fmt: &str, args: &Value) -> Flow {
@@ -8652,6 +8770,11 @@ pub fn percent_format(fmt: &str, args: &Value) -> Flow {
             }
         }
         out
+    }
+    match sizes_from_arguments(fmt, args) {
+        Some(Ok((fmt, args))) => return percent_format(&fmt, &args),
+        Some(Err(e)) => return e,
+        None => {}
     }
     if fmt.contains("%(") {
         // `"%(name)s" % mapping`: look the keys up, then format positionally.

@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use super::value::{Flow, MAX_STR_LEN, Value, raise, unknown};
+use super::value::{Flow, MAX_STR_LEN, Value, as_index, raise, unknown};
 
 /// Bytes Python treats as whitespace (`bytes.split()`, `strip()`).
 fn is_space(b: u8) -> bool {
@@ -454,7 +454,7 @@ pub fn construct(args: &[Value], kwargs: &[(String, Value)]) -> Flow {
 fn from_ints(items: &[Value]) -> Flow {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
-        match item {
+        match as_index(item) {
             Value::Int(n) if (0..256).contains(n) => out.push(*n as u8),
             Value::Bool(b) => out.push(*b as u8),
             Value::Int(_) | Value::BigInt(_) => {
@@ -653,7 +653,7 @@ fn trim<'a>(b: &'a [u8], chars: Option<&[u8]>, left: bool, right: bool) -> &'a [
 }
 
 fn int_arg(v: Option<&Value>, default: i64) -> Result<i64, Flow> {
-    match v {
+    match v.map(as_index) {
         None => Ok(default),
         Some(Value::Int(n)) => Ok(*n),
         Some(Value::Bool(b)) => Ok(*b as i64),

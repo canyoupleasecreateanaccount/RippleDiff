@@ -5498,6 +5498,10 @@ impl EnumIndex {
                 _ => def.body_names.extend(names_bound_in(stmt)),
             }
         }
+        // A class with an `__init__` of its own never gets a generated one.
+        if def.own_init() && def.opaque.as_deref() == Some("dataclass option init") {
+            def.opaque = None;
+        }
         // `__x` in a class body is mangled to `_Class__x`.
         if def
             .fields

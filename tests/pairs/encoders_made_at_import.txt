@@ -1,0 +1,95 @@
+Bound methods of encoders made at import time, called by name and through their module.
+=== base utils.py
+import httpx
+import msgspec
+
+CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(connect=10), http1=True)
+
+
+def typed(t: type | None) -> msgspec.json.Decoder:
+    return msgspec.json.Decoder(t) if (t is not None) else msgspec.json.Decoder()
+
+
+ENCODE = msgspec.json.Encoder(decimal_format="number", order="sorted").encode
+DECODE = typed(None).decode
+=== base m.py
+from utils import DECODE, ENCODE, typed
+import utils
+
+_base = {"a": 1}
+_text = ENCODE(_base).decode()
+
+
+def text(k: int, on: bool):
+    if on:
+        conf = _base | {"k": k}
+        out = ENCODE(conf).decode()
+    else:
+        out = _text
+    return out, 1
+
+
+def params(k: int):
+    return {"a": ENCODE([k]).decode(), "b": 1}
+
+
+def read(raw: str):
+    return DECODE(raw)["a"], 1
+
+
+def through(k: int):
+    return utils.ENCODE([k]), 1
+
+
+def made(raw: str):
+    return typed(dict).decode(raw), 1
+=== head utils.py
+import httpx
+import msgspec
+
+CLIENT = httpx.AsyncClient(timeout=httpx.Timeout(connect=10), http1=True)
+
+
+def typed(t: type | None) -> msgspec.json.Decoder:
+    return msgspec.json.Decoder(t) if (t is not None) else msgspec.json.Decoder()
+
+
+ENCODE = msgspec.json.Encoder(decimal_format="number", order="sorted").encode
+DECODE = typed(None).decode
+=== head m.py
+from utils import DECODE, ENCODE, typed
+import utils
+
+_base = {"a": 1}
+_text = ENCODE(_base).decode()
+
+
+def text(k: int, on: bool):
+    if on:
+        conf = _base | {"k": k}
+        out = ENCODE(conf).decode()
+    else:
+        out = _text
+    return out, 2
+
+
+def params(k: int):
+    return {"a": ENCODE([k]).decode(), "b": 2}
+
+
+def read(raw: str):
+    return DECODE(raw)["a"], 2
+
+
+def through(k: int):
+    return utils.ENCODE([k]), 2
+
+
+def made(raw: str):
+    return typed(dict).decode(raw), 2
+=== expect
+m.made: output_changed
+m.params: output_changed
+m.read: output_changed
+m.text: output_changed
+m.through: output_changed

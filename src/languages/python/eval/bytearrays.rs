@@ -25,9 +25,9 @@ fn thawed(v: Value) -> Value {
 
 /// An item a `bytearray` can hold.
 pub(super) fn byte(v: &Value) -> Result<Value, Abort> {
-    match v {
+    match value::as_index(v) {
         Value::Bool(b) => Ok(Value::Int((*b).into())),
-        Value::Int(n) if (0..256).contains(n) => Ok(v.clone()),
+        v @ Value::Int(n) if (0..256).contains(n) => Ok(v.clone()),
         Value::Int(_) | Value::BigInt(_) => Err(Abort::Raise {
             exc: "ValueError".into(),
             msg: "byte must be in range(0, 256)".into(),

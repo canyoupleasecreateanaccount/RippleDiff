@@ -1,0 +1,96 @@
+Attributes whose names come from outside, and complex numbers.
+=== base m.py
+from outside.config import Parser
+
+
+class Config:
+    def __init__(self, path: str):
+        parser = Parser()
+        parser.read(path)
+        for section in parser.sections():
+            setattr(self, section, dict())
+            for name, text in parser.items(section):
+                getattr(self, section)[name] = text
+
+
+class Sinks:
+    def __init__(self, conf: Config):
+        self.conf = conf
+
+    def named(self, sink: str):
+        meta = getattr(self.conf, sink)
+        return meta["name"], 1
+
+    def mode(self):
+        return self.conf.general.get("mode", 1)
+
+
+def rows(conf: Config, reader):
+    out = []
+    for key in reader.keys():
+        out.append(getattr(conf, key, None))
+    return out, 1
+
+
+def wave(x: float, k: float):
+    return x + 1j * k
+
+
+def phase(np, xs):
+    return np.exp(1j * xs) * 1
+
+
+def plain():
+    z = 3 + 4j
+    return abs(z), z == 3 + 4j, 1
+=== head m.py
+from outside.config import Parser
+
+
+class Config:
+    def __init__(self, path: str):
+        parser = Parser()
+        parser.read(path)
+        for section in parser.sections():
+            setattr(self, section, dict())
+            for name, text in parser.items(section):
+                getattr(self, section)[name] = text
+
+
+class Sinks:
+    def __init__(self, conf: Config):
+        self.conf = conf
+
+    def named(self, sink: str):
+        meta = getattr(self.conf, sink)
+        return meta["name"], 2
+
+    def mode(self):
+        return self.conf.general.get("mode", 2)
+
+
+def rows(conf: Config, reader):
+    out = []
+    for key in reader.keys():
+        out.append(getattr(conf, key, None))
+    return out, 2
+
+
+def wave(x: float, k: float):
+    return x + 2j * k
+
+
+def phase(np, xs):
+    return np.exp(1j * xs) * 2
+
+
+def plain():
+    z = 3 + 4j
+    return abs(z), z == 3 + 4j, 2
+=== expect
+m.Sinks.mode: outside_changed
+m.Sinks.named: output_changed
+m.phase: output_changed
+m.plain: output_changed
+m.rows: output_changed
+m.wave: outside_changed

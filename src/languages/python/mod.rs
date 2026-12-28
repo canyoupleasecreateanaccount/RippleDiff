@@ -28,6 +28,7 @@ pub mod flow;
 mod given_back;
 mod hooks;
 mod implicit;
+pub mod isoformat;
 mod kinds;
 #[cfg(feature = "cli")]
 pub mod layout;
@@ -50,6 +51,7 @@ pub mod sharing;
 pub mod stdlib_classes;
 pub mod stdlib_exceptions;
 pub mod stdlib_names;
+pub mod strptime;
 pub mod unicode;
 pub mod value;
 pub mod watch;

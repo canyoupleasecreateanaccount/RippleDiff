@@ -1,0 +1,128 @@
+Names a module only imports from outside and gives on.
+=== base errs.py
+import inspect
+import sys
+
+from outside.errors import (
+    Base,
+    NoError,
+    Late,
+)
+
+__all__ = ["Base", "NoError", "Late"]
+
+
+class Own(Base):
+    errno = 3
+
+
+def _all():
+    for name, obj in inspect.getmembers(sys.modules[__name__]):
+        if inspect.isclass(obj) and issubclass(obj, Base) and obj != Base:
+            yield obj
+
+
+table = dict([(x.errno, x) for x in _all()])
+
+
+def for_code(code):
+    return table.get(code, Base)
+=== base m.py
+import errs as Errors
+import errs
+from errs import NoError
+
+
+def a(kind, k: int):
+    if kind is Errors.NoError:
+        return k
+    return k + 1
+
+
+def b(code: int, k: int):
+    kind = Errors.for_code(code)
+    if kind is Errors.NoError:
+        return k
+    if kind in (Errors.Late, Errors.Own):
+        return -k
+    return k + 1
+
+
+def c(code: int, k: int):
+    kind = Errors.for_code(code)
+    if kind is not NoError:
+        return k
+    return k + 1
+
+
+def d(k: int):
+    try:
+        raise errs.Late(k)
+    except Errors.Late:
+        return k + 1
+=== head errs.py
+import inspect
+import sys
+
+from outside.errors import (
+    Base,
+    NoError,
+    Late,
+)
+
+__all__ = ["Base", "NoError", "Late"]
+
+
+class Own(Base):
+    errno = 3
+
+
+def _all():
+    for name, obj in inspect.getmembers(sys.modules[__name__]):
+        if inspect.isclass(obj) and issubclass(obj, Base) and obj != Base:
+            yield obj
+
+
+table = dict([(x.errno, x) for x in _all()])
+
+
+def for_code(code):
+    return table.get(code, Base)
+=== head m.py
+import errs as Errors
+import errs
+from errs import NoError
+
+
+def a(kind, k: int):
+    if kind is Errors.NoError:
+        return k
+    return k + 2
+
+
+def b(code: int, k: int):
+    kind = Errors.for_code(code)
+    if kind is Errors.NoError:
+        return k
+    if kind in (Errors.Late, Errors.Own):
+        return -k
+    return k + 2
+
+
+def c(code: int, k: int):
+    kind = Errors.for_code(code)
+    if kind is not NoError:
+        return k
+    return k + 2
+
+
+def d(k: int):
+    try:
+        raise errs.Late(k)
+    except Errors.Late:
+        return k + 2
+=== expect
+m.a: same output_changed
+m.b: same output_changed
+m.c: same output_changed
+m.d: output_changed

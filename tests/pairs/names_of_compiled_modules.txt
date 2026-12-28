@@ -1,0 +1,143 @@
+Names of a compiled module, given on by a package, and names a module does not have.
+=== base pkg/__init__.py
+from ._native import (
+    column_index as column_index,
+)
+from ._native import letters
+=== base pkg/sub/__init__.py
+=== base pkg/sub/dims.py
+from .. import letters
+
+
+def index(key: str):
+    from .. import column_index
+
+    return column_index(key) - 1
+
+
+def named(key: int):
+    return letters(key), 1
+
+
+def both(key: str):
+    import pkg
+
+    return pkg.letters(pkg.column_index(key)), 1
+
+
+def missing(key: str):
+    from .. import row_index
+
+    return row_index(key), 1
+
+
+def unsure(key: str):
+    from .. import _speed
+
+    return _speed.run(key), 1
+
+
+def from_a_module(key: int):
+    try:
+        from ..values import cells
+    except ImportError as e:
+        return str(e), 1
+    return cells(key), 1
+=== base pkg/values.py
+from ._native import (
+    column_index,
+    letters,
+)
+from . import _native
+
+
+def column(value):
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isalpha():
+        return column_index(value) + 1
+    raise ValueError("bad")
+
+
+def text(value: int):
+    return letters(column(value)), 1
+
+
+def cell(value: int):
+    return _native.cell(value), 1
+=== head pkg/__init__.py
+from ._native import (
+    column_index as column_index,
+)
+from ._native import letters
+=== head pkg/sub/__init__.py
+=== head pkg/sub/dims.py
+from .. import letters
+
+
+def index(key: str):
+    from .. import column_index
+
+    return column_index(key) - 2
+
+
+def named(key: int):
+    return letters(key), 2
+
+
+def both(key: str):
+    import pkg
+
+    return pkg.letters(pkg.column_index(key)), 2
+
+
+def missing(key: str):
+    from .. import row_index
+
+    return row_index(key), 2
+
+
+def unsure(key: str):
+    from .. import _speed
+
+    return _speed.run(key), 2
+
+
+def from_a_module(key: int):
+    try:
+        from ..values import cells
+    except ImportError as e:
+        return str(e), 2
+    return cells(key), 2
+=== head pkg/values.py
+from ._native import (
+    column_index,
+    letters,
+)
+from . import _native
+
+
+def column(value):
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.isalpha():
+        return column_index(value) + 2
+    raise ValueError("bad")
+
+
+def text(value: int):
+    return letters(column(value)), 2
+
+
+def cell(value: int):
+    return _native.cell(value), 2
+=== expect
+pkg.sub.dims.both: output_changed
+pkg.sub.dims.from_a_module: unknown
+pkg.sub.dims.index: output_changed
+pkg.sub.dims.missing: same_error
+pkg.sub.dims.named: output_changed
+pkg.sub.dims.unsure: output_changed
+pkg.values.cell: output_changed
+pkg.values.column: same same_error output_changed
+pkg.values.text: output_changed

@@ -239,7 +239,7 @@ m.by_mode: same output_changed
 m.one_of: output_changed
 m.none_then_mode: same output_changed
 m.function_or_class: same output_changed
-m.new_object: unknown
+m.new_object: output_changed
 m.in_nothing: output_changed
 m.in_rows: output_changed
 m.in_odd: output_changed

@@ -88,32 +88,34 @@ pub(super) fn built_objects(
     let module = env.module_of(&symbol).unwrap_or_default().to_owned();
     let p = &d.parameters;
     RECORD_DEPTH.with(|d| d.set(d.get() + 1));
-    let values_of = |x: &ast::ParameterWithDefault| {
-        let name = x.parameter.name.id.to_string();
-        let annotation = x.parameter.annotation.as_deref();
-        let ty = telling(annotation_type(env, &module, annotation));
-        let ty = match ty {
-            Some(t) if x.default.is_some() => {
-                t.strip_prefix("optional:").map(str::to_owned).or(Some(t))
+    let values_in =
+        |env: &dyn SimEnv, module: &str, d: &StmtFunctionDef, x: &ast::ParameterWithDefault| {
+            let name = x.parameter.name.id.to_string();
+            let annotation = x.parameter.annotation.as_deref();
+            let ty = telling(annotation_type(env, module, annotation));
+            let ty = match ty {
+                Some(t) if x.default.is_some() => {
+                    t.strip_prefix("optional:").map(str::to_owned).or(Some(t))
+                }
+                ty => ty,
+            };
+            let object = ty.is_none() && ctor_param_is_object(env, class, d, &name);
+            let ty = ty
+                .or_else(|| infer_from_usage(d, &name))
+                .or_else(|| ctor_param_usage(env, class, d, &name));
+            let mut values = match ty.as_deref() {
+                _ if object => vec![external_input(&name)],
+                Some(ty) => held_candidates(ty, lits, 3, envs)?,
+                None => named::candidates_named(None, &name, lits, 4, envs)?,
+            };
+            if let Some(shape) = lits.attributes.get(&name).filter(|_| !object) {
+                let ty = ty.as_deref();
+                values = nested::in_front(Some(values), shape, ty, ty, &name, lits, envs, 4)?;
+                values.truncate(4);
             }
-            ty => ty,
+            (!values.is_empty()).then_some((name, values))
         };
-        let object = ty.is_none() && ctor_param_is_object(env, class, d, &name);
-        let ty = ty
-            .or_else(|| infer_from_usage(d, &name))
-            .or_else(|| ctor_param_usage(env, class, d, &name));
-        let mut values = match ty.as_deref() {
-            _ if object => vec![external_input(&name)],
-            Some(ty) => held_candidates(ty, lits, 3, envs)?,
-            None => named::candidates_named(None, &name, lits, 4, envs)?,
-        };
-        if let Some(shape) = lits.attributes.get(&name).filter(|_| !object) {
-            let ty = ty.as_deref();
-            values = nested::in_front(Some(values), shape, ty, ty, &name, lits, envs, 4)?;
-            values.truncate(4);
-        }
-        (!values.is_empty()).then_some((name, values))
-    };
+    let values_of = |x: &ast::ParameterWithDefault| values_in(env, &module, d, x);
     let given: Option<Vec<(String, Vec<Value>)>> = (p.posonlyargs.iter().chain(&p.args).skip(1))
         .chain(&p.kwonlyargs)
         .filter(|x| x.default.is_none())
@@ -138,20 +140,35 @@ pub(super) fn built_objects(
             Some((name, one))
         })
         .collect();
+    // What only the other version's constructor needs goes to it alone.
+    let mut other = Vec::new();
+    for e in envs.iter().filter(|e| !std::ptr::addr_eq(**e, env)) {
+        for one in only_there(class, env, *e) {
+            let of = one.stands_for.as_ref();
+            let name = one.parameter.parameter.name.id.to_string();
+            let same = |all: &Vec<(String, Vec<Value>)>| {
+                let (_, values) = all.iter().find(|(n, _)| Some(n) == of)?;
+                values.first().cloned()
+            };
+            let value = match of {
+                Some(_) => given.as_ref().and_then(same),
+                None => values_in(*e, &one.module, one.def, one.parameter)
+                    .and_then(|(_, values)| values.into_iter().next()),
+            };
+            other.extend(value.map(|v| (name, of.cloned(), v)));
+        }
+    }
     RECORD_DEPTH.with(|d| d.set(d.get() - 1));
     let given = given?;
-    // A parameter only one version needs or takes.
-    let known = |n: &str| given.iter().any(|(g, _)| g == n);
-    let accepted = envs.iter().all(|e| {
-        given.iter().all(|(n, _)| constructor_accepts(*e, class, n))
-            && required_parameters(*e, class).iter().all(|n| known(n))
-    });
-    if !accepted {
+    let known =
+        |n: &String| given.iter().any(|(g, _)| g == n) || other.iter().any(|(g, ..)| g == n);
+    // Parameters that are neither the same nor renamed.
+    if !(envs.iter()).all(|e| required_parameters(*e, class).iter().all(known)) {
         return None;
     }
-    let base: Vec<(String, Value)> = given
-        .iter()
+    let base: Vec<(String, Value)> = (given.iter())
         .map(|(n, v)| (n.clone(), v[0].clone()))
+        .chain(other.iter().map(|(n, _, v)| (n.clone(), v.clone())))
         .collect();
     let mut out: Vec<Value> = (more.into_iter())
         .map(|one| make(base.iter().cloned().chain([one]).collect()))
@@ -165,6 +182,11 @@ pub(super) fn built_objects(
             }
             let mut args = base.clone();
             args[i].1 = v.clone();
+            for (k, (_, of, _)) in other.iter().enumerate() {
+                if of.as_ref() == Some(&given[i].0) {
+                    args[given.len() + k].1 = v.clone();
+                }
+            }
             out.push(make(args));
         }
     }
@@ -231,6 +253,71 @@ pub(super) fn derived_with(class: &str, reads: &[String], envs: &[&dyn SimEnv]) 
     }
     found.sort_by_key(|(left, _)| *left);
     found.into_iter().take(MOST).map(|(_, c)| c).collect()
+}
+
+/// A parameter only the constructor of one version needs.
+pub(super) struct OnlyThere<'e> {
+    pub module: String,
+    pub def: &'e StmtFunctionDef,
+    pub parameter: &'e ast::ParameterWithDefault,
+    /// The parameter of the other version it was before a renaming.
+    pub stands_for: Option<String>,
+}
+
+/// The parameters the constructor of `class` in `other` cannot be called
+/// without and the one in `first` does not take: none when `first` has such
+/// ones too and they are not the same ones under other names.
+pub(super) fn only_there<'e>(
+    class: &str,
+    first: &'e dyn SimEnv,
+    other: &'e dyn SimEnv,
+) -> Vec<OnlyThere<'e>> {
+    let lone = |e: &'e dyn SimEnv, against: &dyn SimEnv| -> Vec<OnlyThere<'e>> {
+        let init = e.enums().find_method(class, "__init__");
+        let Some((symbol, (def, _, _))) =
+            init.and_then(|(symbol, _)| Some((symbol.clone(), e.function(&symbol)?)))
+        else {
+            return Vec::new();
+        };
+        let p = &def.parameters;
+        (p.posonlyargs.iter().chain(&p.args).skip(1))
+            .chain(&p.kwonlyargs)
+            .filter(|x| x.default.is_none())
+            .filter(|x| !constructor_accepts(against, class, x.parameter.name.id.as_str()))
+            .map(|parameter| OnlyThere {
+                module: e.module_of(&symbol).unwrap_or_default().to_owned(),
+                def,
+                parameter,
+                stands_for: None,
+            })
+            .collect()
+    };
+    let mut there = lone(other, first);
+    let here = lone(first, other);
+    if here.is_empty() || there.is_empty() {
+        return there;
+    }
+    let kind = |e: &dyn SimEnv, x: &OnlyThere| {
+        let name = x.parameter.parameter.name.id.as_str();
+        telling(annotation_type(
+            e,
+            &x.module,
+            x.parameter.parameter.annotation.as_deref(),
+        ))
+        .or_else(|| infer_from_usage(x.def, name))
+        .or_else(|| ctor_param_usage(e, class, x.def, name))
+    };
+    let alike = |(x, y): (&OnlyThere, &OnlyThere)| match (kind(other, x), kind(first, y)) {
+        (Some(k), Some(l)) => k == l,
+        _ => true,
+    };
+    if here.len() != there.len() || !there.iter().zip(&here).all(alike) {
+        return Vec::new();
+    }
+    for (x, y) in there.iter_mut().zip(&here) {
+        x.stands_for = Some(y.parameter.parameter.name.id.to_string());
+    }
+    there
 }
 
 /// The parameters the constructor of `class` cannot be called without.

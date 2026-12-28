@@ -66,6 +66,8 @@ pub fn ends_in_call(name: &str) -> bool {
         // `f()#1[0]` is an item of what the call gave.
         call(p).is_some_and(|(_, _, n)| n[1..].bytes().all(|b| b.is_ascii_digit()))
             || p.starts_with("(await ")
+            // The constructor of a base class outside, which gives nothing.
+            || p.starts_with("__init__(")
     })
 }
 

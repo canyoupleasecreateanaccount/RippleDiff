@@ -444,6 +444,11 @@ impl Reader<'_> {
                 if is_text_method(attr) {
                     self.is_kind(&a.value, "str");
                 }
+                if let Some((read, texts)) = date_texts::of_call(c)
+                    && let Some(s) = self.note(read)
+                {
+                    s.compared.splice(0..0, texts);
+                }
                 if attr == "join"
                     && let Some(s) = args.first().and_then(|x| self.note(x))
                 {

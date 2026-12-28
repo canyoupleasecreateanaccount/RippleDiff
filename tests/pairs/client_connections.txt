@@ -1,0 +1,93 @@
+Coroutines that keep connections by a pair of keys.
+=== base m.py
+import asyncio
+
+
+class Client:
+    def __init__(self, hosts):
+        self.hosts = hosts
+        self._conns = {}
+        self._lock = asyncio.Lock()
+
+    async def _get(self, node, *, group=0):
+        key = (node, group)
+        if key in self._conns:
+            conn = self._conns[key]
+            if not conn.connected():
+                del self._conns[key]
+            else:
+                return conn
+        async with self._lock:
+            if key in self._conns:
+                return self._conns[key]
+            self._conns[key] = node
+        return self._conns[key]
+
+    async def ready(self, node):
+        conn = await self._get(node)
+        if conn is None:
+            return 0
+        return 1
+
+
+class User:
+    def __init__(self, client: Client, node):
+        self._client = client
+        self.node = node
+
+    async def go(self):
+        r = await self._client.ready(self.node)
+        return r
+
+
+async def direct(client, node):
+    r = await Client.ready(client, node)
+    return r
+=== head m.py
+import asyncio
+
+
+class Client:
+    def __init__(self, hosts):
+        self.hosts = hosts
+        self._conns = {}
+        self._lock = asyncio.Lock()
+
+    async def _get(self, node, *, group=0):
+        key = (node, group)
+        if key in self._conns:
+            conn = self._conns[key]
+            if not conn.connected():
+                del self._conns[key]
+            else:
+                return conn
+        async with self._lock:
+            if key in self._conns:
+                return self._conns[key]
+            self._conns[key] = node
+        return self._conns[key]
+
+    async def ready(self, node):
+        conn = await self._get(node)
+        if conn is None:
+            return 0
+        return 2
+
+
+class User:
+    def __init__(self, client: Client, node):
+        self._client = client
+        self.node = node
+
+    async def go(self):
+        r = await self._client.ready(self.node)
+        return r
+
+
+async def direct(client, node):
+    r = await Client.ready(client, node)
+    return r
+=== expect
+m.Client.ready: output_changed
+m.User.go: same output_changed
+m.direct: same_error output_changed

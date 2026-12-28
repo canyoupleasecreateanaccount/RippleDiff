@@ -382,7 +382,7 @@ pub fn timedelta_repr(td: TimeDelta) -> String {
     }
 }
 
-const DAYS: [&str; 7] = [
+pub const DAYS: [&str; 7] = [
     "Monday",
     "Tuesday",
     "Wednesday",
@@ -391,7 +391,7 @@ const DAYS: [&str; 7] = [
     "Saturday",
     "Sunday",
 ];
-const MONTHS: [&str; 12] = [
+pub const MONTHS: [&str; 12] = [
     "January",
     "February",
     "March",

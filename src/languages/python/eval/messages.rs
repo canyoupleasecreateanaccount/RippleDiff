@@ -25,6 +25,8 @@ const TEXTS: &[(&str, &[&str])] = &[
             "0.0 cannot be raised to a negative power",
         ],
     ),
+    // The end of an iterator.
+    ("StopIteration", &[""]),
     (
         "IndexError",
         &[
@@ -96,6 +98,7 @@ const TEXTS: &[(&str, &[&str])] = &[
             "time data '*' does not match format '*'",
             "unconverted data remains: *",
             "Invalid isoformat string: '*'",
+            "year * is out of range",
             "month must be in 1..12",
             "day is out of range for month",
             "hour must be in 0..23",
@@ -153,6 +156,8 @@ const TEXTS: &[(&str, &[&str])] = &[
             "'*' object does not support the context manager protocol",
             "'*' object does not support the asynchronous context manager protocol",
             "'*' object cannot be interpreted as an integer",
+            "* wants int",
+            "can't send non-None value to a just-started generator",
             "string indices must be integers, not '*'",
             "list indices must be integers or slices, not *",
             "tuple indices must be integers or slices, not *",

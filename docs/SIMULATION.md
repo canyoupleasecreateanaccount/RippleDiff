@@ -141,9 +141,20 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   errors; a text named by what it was made of when a value in it is from
   outside) and
   `json.loads` (errors are `JSONDecodeError`, a `ValueError`; UTF-8 bytes
-  too, and of a value from outside the analyzed code, such as
-  `resp.text`, it gives a value from outside).
-- `dataclasses.replace`, `asdict`, `astuple`, `is_dataclass`.
+  too; `object_hook`, `object_pairs_hook`, `parse_float`, `parse_int` and
+  `parse_constant` are called as CPython calls them; of a value from
+  outside the analyzed code, such as `resp.text`, it gives a value from
+  outside).
+- `dataclasses.replace`, `asdict`, `astuple`, `is_dataclass`, and `fields`
+  of a dataclass or an object of one (`name`, `repr`, `init`, `compare`
+  and `kw_only` are known; `type`, `default` and `metadata` stand for
+  values from outside).
+- `datetime.strptime` for a text and a format that are known, as CPython
+  reads them in the C locale, with its errors; a text with a time zone is
+  only refused where it does not fit, and else gives a value from outside.
+  Week numbers and the directives of a locale (`%c`, `%x`, `%X`) are not
+  followed. `strftime` with a format from outside gives a value from
+  outside.
 - `os.path` (`join`, `split`, `basename`, `dirname`, `splitext`,
   `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
   `os.linesep` and similar constants, with POSIX semantics: runs assume a
@@ -248,9 +259,10 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   `tell`, `truncate`, `close`, `with`), with CPython's errors.
 - asyncio primitives of a single task: `asyncio.Lock`, `Semaphore`,
   `BoundedSemaphore` (`async with`, `await acquire()`, `release`,
-  `locked`) and `Event` (`set`, `clear`, `is_set`, `await wait()` once
-  set). Waiting for another task (a held lock, an unset event) is
-  unknown. `async with` on an `@asynccontextmanager` function of the
+  `locked`) and `Event` (`set`, `clear`, `is_set`, `await wait()`). A
+  task that awaits an event nobody has set is taken to be woken by another
+  task: the run goes on with the event set, with the await as a call
+  outside and a note. Waiting for a held lock is unknown. `async with` on an `@asynccontextmanager` function of the
   analyzed code runs it up to its `yield`, as `with` runs a
   `@contextmanager`, also when the function is defined inside another one; on
   an object with `__aenter__` and `__aexit__` it
@@ -746,7 +758,11 @@ Enum classes (`Enum`, `IntEnum`, `StrEnum`, `Flag`, `IntFlag`, mixins, and
 the choices classes of Django) are read without running them where their
 members are plain, and else their body runs: `auto()`, `_missing_`,
 `_ignore_`, `_generate_next_value_`, `__new__` and `__init__` of members,
-aliases. A method an Enum class defines is that method, also on a member
+aliases. A member of an `IntEnum` is an integer wherever Python takes one,
+and so is an object with `__index__`: in `bytes([Command.BIND])`, `range`,
+an index or a slice, `"-" * member`, `hex`, `1 << member`, the widths of a
+format (`"%*d"`), and the arguments of `math`, `itertools`, `timedelta`,
+`date` and the methods of texts that want a number. A method an Enum class defines is that method, also on a member
 of a `str` Enum. Members of two versions are the same when their class,
 name and value are.
 
@@ -756,6 +772,9 @@ A decorator from outside that makes an attribute of a method
 `property`) does so here: reading the attribute runs the method, its
 callers are found, and a stored value is kept where the original keeps it.
 Any other name with that ending is taken to work the same way.
+A mark over other decorators (`@final`, `@override`, `@typing.final` over
+`@contextmanager` or `@property`) leaves them as they are, also when the
+module takes the mark from a branch on the Python version.
 
 The body of a class runs as a function's does when it holds more than
 methods and assignments (`if`, `for`, `with`, imports, `f = deco(f)`).
@@ -834,7 +853,11 @@ also through several calls. Where the declared class is a base class
 without the attributes the code reads (`node.op` of a `Node`), objects of
 the derived classes that have them are tried. A text the code gives to
 `json.loads` is a JSON text with the keys the code reads from it, `{}`,
-`[]`, or a text from outside.
+`[]`, or a text from outside. A text the code reads as a date
+(`date.fromisoformat(text)`, `datetime.strptime(text, "%d.%m.%Y")`) is one
+in that format, for a leap day and for the last second of a year, or one
+that does not fit. An input whose methods and attributes are those of
+dates (`day.replace(day=1).isoformat()`) is a date.
 
 When most cases fail for want of an attribute that other code sets first
 (`self.client` assigned in `connect()`), the round runs again with a value
@@ -848,7 +871,11 @@ which attributes were given one.
 `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`), with
 `NaN` and `Infinity`, the methods of the type, and all format specs but
 those with `#`.
-Dates are naive. The clock (`date.today()`, `datetime.now()`) is never
+Dates have no time zone: an aware one is a value from outside or UNKNOWN.
+`date.fromisoformat` and `datetime.fromisoformat` read the texts CPython 3.13
+does (`20240102T0304`, `2024-W05-3`), with its errors; a text with an offset
+gives an aware time, thus a value from outside. `fromordinal` gives a date.
+The clock (`date.today()`, `datetime.now()`) is never
 read: it is a stub. So are calls that query the machine: Explore tries
 values for `os.path.exists`/`isfile`/`isdir`/`islink`/`lexists`,
 `os.access`, `os.isatty` (False, True), `os.getcwd`, `os.getpid`,
@@ -1068,7 +1095,11 @@ state. Its call read whole right away (`list(gen())`, `tuple`, `set`,
 check, since no other code runs in between. A generator that
 does not finish within a step allowance is unknown. A generator that
 raises `StopIteration` (also from `next()` on an exhausted iterator)
-raises `RuntimeError: generator raised StopIteration` instead (PEP 479). Generator expressions
+raises `RuntimeError: generator raised StopIteration` instead (PEP 479).
+What a generator returns is the value of `yield from` and of the
+`StopIteration` at its end. `send(x)` is `next()` for a generator that does
+not use what it is sent; `send()` to one that does (`x = yield`), `throw()`,
+and `send()` to a coroutine end the run as UNKNOWN. Generator expressions
 held as values are evaluated the same way; `iter()` and `next()` work on
 them and on containers. `map`, `zip`, `enumerate`, `filter`, `reversed`
 and the iterators of `itertools` are iterators read once: `next()` and a
@@ -1238,6 +1269,19 @@ one outside call made from plain data (`diskcache.Cache()`) is not an
 object of the analyzed code: a method the call graph guessed for it in
 the analyzed code is not what runs, and the call goes outside.
 
+A module of the analyzed code can give on what it imports from outside
+(`from outside.errors import NoError` in `errors.py`, a compiled
+`from ._native import column_index` in `__init__.py`): read through that
+module, the name is the same outside value. An import inside a function of
+a name the module surely does not have raises `ImportError`; the text of
+that error is not known.
+
+An attribute whose name comes from outside (`setattr(self, section, {})`,
+`getattr(conf, section)` in a loop over a parser's sections) is the one
+stored under the same name in this run, and else a value from outside;
+`hasattr` with such a name is a question. A complex number (`1j`) is a
+value from outside named by the number.
+
 A run can carry an external value (assign it, pass it, store it, return
 it) and can
 
@@ -1246,6 +1290,10 @@ it) and can
   after its parent, the same one each time until the code assigns it;
 - call it or one of its methods, `await` it, or enter it in `with`:
   another external value;
+- delete an item (`del conns[key]`, `conns.pop(key)`, `seen.discard(x)`):
+  the key is not in it afterwards, until it is written again or the value
+  is given to other code; an item the run wrote is in it. What the object
+  gives as a whole (`conns.items()`) depends on the keys taken out;
 - write an item under such a key or slice (`profile["tags"] = [...]`,
   `a[1:3] = 0`): the item is kept on the value, as an assigned attribute
   is. Reading it back gives what was written for a plain dict, which
@@ -1618,8 +1666,13 @@ same one on every read, and it is the same in both versions only when
 the object's class is unchanged and its data is equal (the base may call
 back into methods the class overrides). A loop over such an object goes
 through the `__iter__` it inherits, so its items are values from outside.
-Another operation the analyzed classes do not define (`len(panel)`,
-`panel + 1`) may come from the base too: it is UNKNOWN, not a `TypeError`.
+So are `panel["title"]`, `"title" in panel`, `len(panel)` and items set and
+deleted, when the analyzed classes have no method for them. A call of an
+inherited method (`self.run_server(port=8000)`, `super().run(...)`, a name
+that holds the method) is a call outside, and so are the constructor's
+arguments: with other arguments in one version the case is
+`outside_changed`. Another operation the analyzed classes do not define
+(`panel + 1`) may come from the base too: it is UNKNOWN, not a `TypeError`.
 An
 attribute read on the class itself (`Model._meta`) is an external value
 that depends on the class. For the same reason `getattr()` with a default

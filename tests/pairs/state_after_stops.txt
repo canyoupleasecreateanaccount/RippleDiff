@@ -9,7 +9,7 @@ def limit():
 
 
 def stop(k):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         return 1
     return 2
 
@@ -30,7 +30,7 @@ class Base:
 
     def collect(self):
         out = []
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         for t in self.tools:
             out.append(t)
@@ -38,11 +38,11 @@ class Base:
 
     def locked(self):
         with self.lock:
-            if "%*d" % (5, self.k) > "3":
+            if format(self.k, "n") > "3":
                 return 5
 
     def save(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         with self.db:
             self.db.create([self.items, self])
@@ -52,42 +52,42 @@ class Base:
         yield cur
 
     def write(self, x):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         for cur in self.cursor():
             cur.execute(self, x)
 
     def rebind(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         c = self.tools
         self.tools = []
         c.append(1)
 
     def alias(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         for t in self.tools:
             t.n = 5
 
     def keep(self, x):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         self.last = x
         self.last.n = 5
 
     def give(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         ext.register(self.collect)
 
     def drop(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         del self.last
 
     def fresh_item(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         out = []
         out.append(self.tools[0])
@@ -97,7 +97,7 @@ class Base:
         return 1
 
     def runs(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         self.hook()
 
@@ -209,7 +209,7 @@ def k14(k: int):
 
 
 def grow(seen, k):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         return 5
     seen.add(k)
 
@@ -229,7 +229,7 @@ def limit():
 
 
 def stop(k):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         return 1
     return 2
 
@@ -250,7 +250,7 @@ class Base:
 
     def collect(self):
         out = []
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         for t in self.tools:
             out.append(t)
@@ -258,11 +258,11 @@ class Base:
 
     def locked(self):
         with self.lock:
-            if "%*d" % (5, self.k) > "3":
+            if format(self.k, "n") > "3":
                 return 5
 
     def save(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         with self.db:
             self.db.create([self.items, self])
@@ -272,42 +272,42 @@ class Base:
         yield cur
 
     def write(self, x):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         for cur in self.cursor():
             cur.execute(self, x)
 
     def rebind(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         c = self.tools
         self.tools = []
         c.append(1)
 
     def alias(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         for t in self.tools:
             t.n = 5
 
     def keep(self, x):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         self.last = x
         self.last.n = 5
 
     def give(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         ext.register(self.collect)
 
     def drop(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         del self.last
 
     def fresh_item(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         out = []
         out.append(self.tools[0])
@@ -317,7 +317,7 @@ class Base:
         return 1
 
     def runs(self):
-        if "%*d" % (5, self.k) > "3":
+        if format(self.k, "n") > "3":
             return 5
         self.hook()
 
@@ -429,7 +429,7 @@ def k14(k: int):
 
 
 def grow(seen, k):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         return 5
     seen.add(k)
 

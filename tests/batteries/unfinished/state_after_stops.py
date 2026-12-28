@@ -9,7 +9,7 @@ from collections import defaultdict, deque
 
 
 def hard(k):
-    return "%*d" % (5, k) > "3"
+    return format(k, "n") > "3"
 
 
 class Tool:

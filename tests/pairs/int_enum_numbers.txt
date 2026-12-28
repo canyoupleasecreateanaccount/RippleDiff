@@ -1,0 +1,167 @@
+Members of an IntEnum where Python takes an integer, a private context manager, and names of a base class from outside.
+=== base m.py
+import enum
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+
+import dash
+
+
+class Command(enum.IntEnum):
+    CONNECT = 1
+    BIND = 2
+
+
+class Request:
+    def __init__(self, host: str):
+        self.host = host
+        self.methods = bytearray([Command.CONNECT])
+
+    def dumps(self):
+        data = bytearray([4, Command.BIND])
+        data.append(Command.CONNECT)
+        self.methods.append(Command.BIND)
+        data += self.methods
+        data += bytes([Command.CONNECT, 7])
+        return bytes(data) + b"1"
+
+
+def packed(k: int):
+    return bytes([k % 5, Command.BIND]) + b"1", range(Command.BIND), "ab" * Command.BIND, [1, 2, 3][Command.CONNECT]
+
+
+class Scope:
+    def __init__(self):
+        self.__context = None
+
+    @contextmanager
+    def __set(self, context):
+        self.__context = context
+        yield
+        self.__context = None
+
+    def run(self, k: int):
+        with self.__set(k):
+            r = self.__context
+        return r + 1
+
+
+def node(name: str, title: bool = False):
+    root = ET.Element("markup")
+    child = ET.SubElement(root, "span", {"foreground": "red" if title else "blue"})
+    child.text = name + "1"
+    return ET.tostring(root).decode()
+
+
+class App(dash.Dash):
+    seen = {}
+
+    def __init__(self, name: str, **kwargs):
+        super(App, self).__init__(name=name, **kwargs)
+
+    def serve(self, port: int, **kwargs):
+        if hasattr(dash.Dash, "run"):
+            run = super(App, self).run
+        else:
+            run = super(App, self).run_server
+        run(port=port + 1)
+        return port
+
+    def note(self, k: str):
+        self.server.config[k] = 1
+        return k
+
+    @classmethod
+    def mark(cls, k: str):
+        cls.extra[k] = 1
+        return k
+
+
+
+
+
+=== head m.py
+import enum
+import xml.etree.ElementTree as ET
+from contextlib import contextmanager
+
+import dash
+
+
+class Command(enum.IntEnum):
+    CONNECT = 1
+    BIND = 2
+
+
+class Request:
+    def __init__(self, host: str):
+        self.host = host
+        self.methods = bytearray([Command.CONNECT])
+
+    def dumps(self):
+        data = bytearray([4, Command.BIND])
+        data.append(Command.CONNECT)
+        self.methods.append(Command.BIND)
+        data += self.methods
+        data += bytes([Command.CONNECT, 7])
+        return bytes(data) + b"2"
+
+
+def packed(k: int):
+    return bytes([k % 5, Command.BIND]) + b"2", range(Command.BIND), "ab" * Command.BIND, [1, 2, 3][Command.CONNECT]
+
+
+class Scope:
+    def __init__(self):
+        self.__context = None
+
+    @contextmanager
+    def __set(self, context):
+        self.__context = context
+        yield
+        self.__context = None
+
+    def run(self, k: int):
+        with self.__set(k):
+            r = self.__context
+        return r + 2
+
+
+def node(name: str, title: bool = False):
+    root = ET.Element("markup")
+    child = ET.SubElement(root, "span", {"foreground": "red" if title else "blue"})
+    child.text = name + "2"
+    return ET.tostring(root).decode()
+
+
+class App(dash.Dash):
+    seen = {}
+
+    def __init__(self, name: str, **kwargs):
+        super(App, self).__init__(name=name, **kwargs)
+
+    def serve(self, port: int, **kwargs):
+        if hasattr(dash.Dash, "run"):
+            run = super(App, self).run
+        else:
+            run = super(App, self).run_server
+        run(port=port + 2)
+        return port
+
+    def note(self, k: str):
+        self.server.config[k] = 2
+        return k
+
+    @classmethod
+    def mark(cls, k: str):
+        cls.extra[k] = 2
+        return k
+=== expect
+m.App.__init__: same
+m.App.mark: output_changed
+m.App.note: output_changed
+m.App.serve: outside_changed
+m.Request.dumps: output_changed
+m.Scope.run: output_changed
+m.node: outside_changed
+m.packed: output_changed

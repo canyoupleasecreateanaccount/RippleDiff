@@ -1,0 +1,200 @@
+Dates read from texts: the made-up texts follow the format the code reads; inputs whose methods are those of dates are dates.
+=== base m.py
+import datetime
+from datetime import datetime as dt, timedelta
+
+FORMAT = "%d.%m.%Y"
+
+
+class Report:
+    STAMP = "%Y%m%d-%H%M"
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def read(self, text):
+        return dt.strptime(text, self.STAMP).hour + 1
+
+
+def month(day):
+    first = day.replace(day=1)
+    return first.isoformat() + "1"
+
+
+def shown(text: str):
+    d = datetime.datetime.fromisoformat(text)
+    return d.strftime("%d.%m.%Y") + "1"
+
+
+def zulu(text: str):
+    d = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return d.year + 1
+
+
+def read(text):
+    d = datetime.datetime.strptime(text, "%Y/%m/%d %H:%M")
+    return d.year + 1
+
+
+def day_of(text: str):
+    d = datetime.date.fromisoformat(text)
+    return d.year + 1
+
+
+def timed(started: str, ended: str):
+    a = datetime.datetime.strptime(started, "%Y-%m-%dT%H:%M:%S.%f")
+    b = datetime.datetime.strptime(ended, "%Y-%m-%dT%H:%M:%S.%f")
+    return (b - a).total_seconds() + 1
+
+
+def named(text):
+    return dt.strptime(text.strip(), FORMAT).day + 1
+
+
+def zoned(text):
+    return dt.strptime(text, "%Y-%m-%d %z").day + 1
+
+
+def label(when):
+    return when.strftime("%d %b") + "1"
+
+
+def stamp(when):
+    return when.isoformat() + "1"
+
+
+def end_of(when):
+    return when.replace(hour=23, minute=59, second=1)
+
+
+def next_week(day):
+    return (day + timedelta(days=7)).weekday() + 1
+
+
+def weekday(day):
+    return day.weekday() + 1
+
+
+def year(day):
+    return day.year + 1
+
+
+def passed(raw):
+    return year(dt.strptime(raw["at"], "%Y-%m-%d"))
+
+
+def old(raw: dict):
+    return dt.fromisoformat(raw["at"]).year + 1
+
+
+def changed(text: str):
+    return dt.strptime(text, "%d/%m/%y").year
+=== head m.py
+import datetime
+from datetime import datetime as dt, timedelta
+
+FORMAT = "%d.%m.%Y"
+
+
+class Report:
+    STAMP = "%Y%m%d-%H%M"
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def read(self, text):
+        return dt.strptime(text, self.STAMP).hour + 2
+
+
+def month(day):
+    first = day.replace(day=1)
+    return first.isoformat() + "2"
+
+
+def shown(text: str):
+    d = datetime.datetime.fromisoformat(text)
+    return d.strftime("%d.%m.%Y") + "2"
+
+
+def zulu(text: str):
+    d = datetime.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return d.year + 2
+
+
+def read(text):
+    d = datetime.datetime.strptime(text, "%Y/%m/%d %H:%M")
+    return d.year + 2
+
+
+def day_of(text: str):
+    d = datetime.date.fromisoformat(text)
+    return d.year + 2
+
+
+def timed(started: str, ended: str):
+    a = datetime.datetime.strptime(started, "%Y-%m-%dT%H:%M:%S.%f")
+    b = datetime.datetime.strptime(ended, "%Y-%m-%dT%H:%M:%S.%f")
+    return (b - a).total_seconds() + 2
+
+
+def named(text):
+    return dt.strptime(text.strip(), FORMAT).day + 2
+
+
+def zoned(text):
+    return dt.strptime(text, "%Y-%m-%d %z").day + 2
+
+
+def label(when):
+    return when.strftime("%d %b") + "2"
+
+
+def stamp(when):
+    return when.isoformat() + "2"
+
+
+def end_of(when):
+    return when.replace(hour=23, minute=59, second=2)
+
+
+def next_week(day):
+    return (day + timedelta(days=7)).weekday() + 2
+
+
+def weekday(day):
+    return day.weekday() + 2
+
+
+def year(day):
+    return day.year + 2
+
+
+def passed(raw):
+    return year(dt.strptime(raw["at"], "%Y-%m-%d"))
+
+
+def old(raw: dict):
+    return dt.fromisoformat(raw["at"]).year + 2
+
+
+def changed(text: str):
+    return dt.strptime(text, "%d/%m/%Y").year
+=== expect
+m.Report.read: same_error output_changed
+m.changed: same_error branch_changed error_changed
+m.day_of: same_error output_changed
+m.end_of: output_changed
+m.label: output_changed
+m.month: output_changed
+m.named: same_error output_changed
+m.next_week: output_changed
+m.old: same_error output_changed
+m.passed: same_error output_changed
+m.read: same_error output_changed
+m.shown: same_error output_changed
+m.stamp: output_changed
+m.timed: same_error output_changed
+m.weekday: output_changed
+m.year: output_changed
+m.zoned: same_error output_changed
+m.zulu: same_error output_changed

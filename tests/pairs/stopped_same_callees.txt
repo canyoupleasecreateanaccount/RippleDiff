@@ -5,11 +5,11 @@ def limit():
 
 
 def pad(x):
-    return "%*d" % (5, x)
+    return format(x, "n")
 
 
 def pad_reads(x):
-    return ("%*d" % (5, x)) * limit()
+    return format(x, "n") * limit()
 
 
 MODE = {"width": 5}
@@ -17,7 +17,7 @@ NAMES = []
 
 
 def pad_mode(x):
-    return "%*d" % (MODE["width"], x)
+    return format(x * MODE["width"], "n")
 
 
 class Box:
@@ -29,19 +29,19 @@ class Box:
 
     def fill(self, v):
         self.seen.append(v)
-        n = "%*d" % (5, v)
+        n = format(v, "n")
         if n:
             self.n = n
         return n
 
     def broken(self, v):
-        self.seen = "%*d" % (5, v)
+        self.seen = format(v, "n")
 
     def other(self):
         return limit()
 
     def low(self, v):
-        if "%*d" % (self.size, v):
+        if format(v * self.size, "n"):
             return self.n
 
 
@@ -50,7 +50,7 @@ LAST = None
 
 def set_last(v):
     global LAST
-    LAST = "%*d" % (5, v)
+    LAST = format(v, "n")
 
 
 def h1(x: int):
@@ -175,11 +175,11 @@ def limit():
 
 
 def pad(x):
-    return "%*d" % (5, x)
+    return format(x, "n")
 
 
 def pad_reads(x):
-    return ("%*d" % (5, x)) * limit()
+    return format(x, "n") * limit()
 
 
 MODE = {"width": 5}
@@ -187,7 +187,7 @@ NAMES = []
 
 
 def pad_mode(x):
-    return "%*d" % (MODE["width"], x)
+    return format(x * MODE["width"], "n")
 
 
 class Box:
@@ -199,19 +199,19 @@ class Box:
 
     def fill(self, v):
         self.seen.append(v)
-        n = "%*d" % (5, v)
+        n = format(v, "n")
         if n:
             self.n = n
         return n
 
     def broken(self, v):
-        self.seen = "%*d" % (5, v)
+        self.seen = format(v, "n")
 
     def other(self):
         return limit()
 
     def low(self, v):
-        if "%*d" % (self.size, v):
+        if format(v * self.size, "n"):
             return self.n
 
 
@@ -220,7 +220,7 @@ LAST = None
 
 def set_last(v):
     global LAST
-    LAST = "%*d" % (5, v)
+    LAST = format(v, "n")
 
 
 def h1(x: int):

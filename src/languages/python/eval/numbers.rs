@@ -68,7 +68,7 @@ pub(super) fn to_bytes(
     if !fits(args, kwargs, 2, &["length", "byteorder", "signed"]) {
         return Ok(None);
     }
-    let length = match argument(args, kwargs, 0, "length") {
+    let length = match argument(args, kwargs, 0, "length").map(value::as_index) {
         None => 1,
         Some(Value::Int(n)) if *n < 0 => {
             return raise("ValueError", "length argument must be non-negative");

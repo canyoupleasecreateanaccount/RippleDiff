@@ -830,6 +830,21 @@ impl Layout {
         for side in &mut sides {
             side.read_imports();
         }
+        // A module that imports its own name (`faker.py` with `from faker
+        // import Faker`) means the library: so does the code next to it.
+        for side in &sides {
+            for import in side.imports.iter().filter(|i| i.level == 0) {
+                let file = side.files[import.file];
+                let (dir, name) = file.rsplit_once('/').unwrap_or(("", file));
+                let name = name.strip_suffix(".py").unwrap_or(name);
+                if import.module.split('.').next() == Some(name)
+                    && let Some(dirs) = below.get_mut(name)
+                {
+                    dirs.remove(dir);
+                }
+            }
+        }
+        below.retain(|_, dirs| !dirs.is_empty());
         struct Support {
             dirs: BTreeMap<String, usize>,
             /// The imports that count for one of them, or for several alike.
@@ -1332,6 +1347,19 @@ mod tests {
         assert_eq!(staged(&l, "lib/app/x.py"), "app/x.py");
         assert_eq!(l.missed.len(), 1);
         assert!(l.missed[0].leaves && l.missed[0].concerns("app.x.f"));
+    }
+
+    #[test]
+    fn a_module_that_imports_its_own_name_means_a_library() {
+        let l = layout(&[
+            ("app/gen/words.py", "from words import Words\nw = Words()\n"),
+            (
+                "app/gen/core.py",
+                "from words import Words\nfrom app.gen.words import w\n",
+            ),
+        ]);
+        assert_eq!(l.symbol("app.gen.words.w"), "app.gen.words.w");
+        assert_eq!(l.message(), None);
     }
 
     #[test]

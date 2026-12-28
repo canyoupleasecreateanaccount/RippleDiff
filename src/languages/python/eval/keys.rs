@@ -8,6 +8,7 @@ use super::*;
 /// Methods that put nothing into what they are called on.
 const READING: &[&str] = &[
     ".__contains__",
+    ".__delitem__",
     ".__getitem__",
     ".__len__",
     ".copy",
@@ -21,8 +22,48 @@ const READING: &[&str] = &[
 const KEPT: usize = 256;
 
 impl Interp<'_> {
+    /// The name of the item of `o`, a value from outside, under `key`, when
+    /// that is a text or a tuple: a key of a mapping.
+    pub(super) fn key_item(&self, o: &value::Object, key: &Value) -> Option<String> {
+        let named = matches!(key, Value::Str(_) | Value::Tuple(_)) || value::is_external_text(key);
+        if !named || !value::is_external(&o.class) {
+            return None;
+        }
+        let text = external_key_text(key).or_else(|| index_text(key).map(|(shown, _)| shown))?;
+        Some(format!("[{text}]"))
+    }
+
+    /// Whether the mapping `o` from outside has the key `key` for sure: the
+    /// run wrote it there (`true`), or deleted it (`false`), and called
+    /// nothing since that could change that. Only for a text or a tuple: a
+    /// number may be a place in a sequence.
+    pub(super) fn key_known(&self, o: &value::Object, key: &Value) -> Option<bool> {
+        let item = self.key_item(o, key)?;
+        if self.filled.contains(value::placeholder_label(&o.class)) {
+            return None;
+        }
+        let has = !value::item_deleted(o, &item);
+        if has {
+            let v = o.get(&item)?;
+            if value::is_grown(o, &item, &v) {
+                return None;
+            }
+        }
+        // Another key, from outside too, could be the same one.
+        let changed = value::assigned_attrs(o).iter().any(|(name, _)| {
+            *name != item
+                && name.starts_with('[')
+                && (name.contains('<') || item.contains('<'))
+                && value::item_deleted(o, name) == has
+        });
+        (!changed).then_some(has)
+    }
+
     /// Whether the mapping `o` from outside has no key `key` in this run.
     pub(super) fn key_missing(&mut self, o: &value::Object, key: &Value) -> bool {
+        if self.key_known(o, key) == Some(false) {
+            return true;
+        }
         let Value::Str(k) = key else { return false };
         let asked = format!("?{key} in {}", value::question_label(o));
         let family = format!("?* in {}", value::question_label(o));

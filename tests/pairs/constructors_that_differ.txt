@@ -1,0 +1,97 @@
+Constructors with other parameters or other results in the two versions.
+=== base m.py
+class Node:
+    def __init__(self, name: str, *, loop):
+        self.name = name
+        self._loop = loop
+
+    def label(self, k: int):
+        return f"{self.name}:{k + 1}"
+
+
+class Box:
+    def __init__(self, size: int):
+        self.size = size
+
+    def area(self, k: int):
+        return self.size * k + 1
+
+
+class Pair:
+    def __init__(self, left: int, right: str):
+        self.left = left
+        self.right = right
+
+    def sum(self, k: int):
+        return self.left + k + 1
+
+
+class Plain:
+    def __init__(self):
+        self.k = 1
+
+    def get(self, k: int):
+        return self.k + k + 1
+
+
+def show(node: Node, k: int):
+    return node.label(k) + "!"
+
+
+def total(boxes: list[Box]):
+    return sum(b.size for b in boxes) + 1
+
+
+def same(node: Node):
+    return node.name
+=== head m.py
+class Node:
+    def __init__(self, name: str):
+        self.name = name
+
+    def label(self, k: int):
+        return f"{self.name}:{k + 2}"
+
+
+class Box:
+    def __init__(self, length: int):
+        self.size = length
+
+    def area(self, k: int):
+        return self.size * k + 2
+
+
+class Pair:
+    def __init__(self, both: list[int]):
+        self.left = both[0]
+        self.right = 'x'
+
+    def sum(self, k: int):
+        return self.left + k + 2
+
+
+class Plain:
+    def __init__(self, k: int):
+        self.k = 1 if k > 3 else k
+
+    def get(self, k: int):
+        return self.k + k + 2
+
+
+def show(node: Node, k: int):
+    return node.label(k) + "!"
+
+
+def total(boxes: list[Box]):
+    return sum(b.size for b in boxes) + 2
+
+
+def same(node: Node):
+    return node.name
+=== expect
+m.Box.area: output_changed
+m.Node.label: output_changed
+m.Pair.sum: unknown
+m.Plain.get: same output_changed
+m.show: output_changed
+m.total: output_changed

@@ -20,6 +20,13 @@ are in [PILOT.md](PILOT.md).
 - Tornado's `@gen.coroutine` and Twisted's `inlineCallbacks`.
 - The static flow does not follow keywords a PyQt constructor hands on to
   the next class (Explore does).
+- A constructor that refuses its inputs in only one version (a new required
+  environment variable): its methods say that `self` cannot be built in that
+  version. The change shows at the constructor; the methods could name it.
+- Classes with their own `__getattribute__`; items of a `WeakValueDictionary`;
+  `eval` of a text; `json.dumps(cls=...)`; a class made by `type(name, ...)`
+  in a function.
+- `abs(obj)` of an object without `__abs__` should be a `TypeError`.
 
 ## From the work on partial reports
 
@@ -151,8 +158,7 @@ complete report still leaves out (changelog, 0.9.0):
   (`a, b = [int(x) for x in text.split(",")]`): the run ends with "not
   enough values to unpack" where the program would go on. 227 of 57,000
   cases on 16 pilot commits.
-- `dataclasses.fields(obj)`, `io.StringIO(text).readline` as a value,
-  `exec`, `reversed()` of a value from outside,
+- `io.StringIO(text).readline` as a value, `exec`, `reversed()` of a value from outside,
   `list.insert` with an index from outside.
 
 ## From the first rounds on UNKNOWN cases for 0.9.0

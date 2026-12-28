@@ -37,7 +37,17 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - Objects that hold themselves (`self.references = {self}`): comparing them, or containers with them, ended the run of the function with UNKNOWN.
   - Class attributes that a subclass in another module adds to (`__init_subclass__` that registers plugins), read while the classes in between are made.
   - A name that nothing defines, read in a method of a class inside a class: `NameError`.
+  - Classes that derive from a class outside the repository: a call of an inherited method (`self.run_server(port=8000)`, `super().run(...)`) and the constructor's arguments are calls outside, compared between the versions; `panel["title"]`, `len(panel)` and items set and deleted go to the base.
+  - Members of an `IntEnum` or `IntFlag`, and objects with `__index__`, wherever Python takes an integer: `bytes([Command.BIND])`, an index, `hex`, `range`, shifts, `math`, `itertools`, `timedelta`, `date`, `"a b".split(" ", n)`.
+  - The widths of a format that come from its arguments (`"%*d"`, `"%.*f"`); `math.isqrt`, `math.lcm`, `date.fromordinal`; functions of `math`, `os.path` and other modelled modules held in a value (`f = math.factorial`).
+  - `datetime.strptime` of known texts, with its errors, and every form of `date.fromisoformat` and `datetime.fromisoformat`.
+  - What a generator returns (`total = yield from count(rows)`, `StopIteration.value`), and `send()` to one that does not use what it is sent.
+  - `dataclasses.fields`, `@dataclass(init=False)`, and the hooks of `json.loads` (`object_hook`, `parse_float`, ...).
+  - `await event.wait()` of an event nobody has set: the run goes on as if another task had set it, with a note.
+  - Attributes named by a value from outside (`setattr(self, section, {})` in a loop over a parser's sections), and `conns.pop(key)` or `del conns[key]` of a mapping from outside: the key is gone afterwards.
+  - Decorators and marks over `@contextmanager` and `@property` (`@final`, `@override`), names that a module only gives on from outside (`from ._native import column_index`), and an import inside a function of a name the module does not have: `ImportError`.
 - An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
+- Texts that the code reads as dates (`datetime.strptime(text, "%d.%m.%Y")`) are dates in that format, one of them a leap day, or a text that does not fit. An input used as a date (`day.replace(day=1).isoformat()`) is one.
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
 
 ### Changed
@@ -47,6 +57,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - The schema of `analysis.json` is 1.0, and so is the version of scenario files (`"scenario_version": "1.0"`); files that say `0.1` are read as before.
 
 ### Fixed
+
+- `r = yield from gen()` gave `None` for a generator with a `return` value. `gen.send(x)` was taken for a call outside the repository, and what the generator did with `x` was missing; for a generator that uses it the case is UNKNOWN now.
+
+- `datetime.fromisoformat("2024-01-02T03:04:05+00:00")` and texts that end with `Z` gave a `ValueError` that Python does not raise, and `"2024-01-02T"` was read as a date. `hex(member)`, `math.gcd(member, 4)`, `timedelta(days=member)` and others gave a `TypeError` for a member of an `IntEnum`.
 
 - Classes and functions decorated by a function of the repository that keeps what it gets and gives it back (`@registry.register("name")`) stay apart. A call of one of them could count as a call of every other, which gave dozens of callers that are none, and on a large registry (pandera) the analysis did not end within 10 minutes.
 

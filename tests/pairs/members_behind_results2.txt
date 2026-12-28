@@ -28,13 +28,13 @@ class Cup:
 
 
 def first(xs, k: int):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         k += 1
     return xs[0]
 
 
 def table(xs, k: int):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         k += 1
     return {x.k: x for x in xs}
 
@@ -186,13 +186,13 @@ class Cup:
 
 
 def first(xs, k: int):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         k += 1
     return xs[0]
 
 
 def table(xs, k: int):
-    if "%*d" % (5, k) > "3":
+    if format(k, "n") > "3":
         k += 1
     return {x.k: x for x in xs}
 

@@ -89,6 +89,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "dataclasses.replace",
     "dataclasses.asdict",
     "dataclasses.astuple",
+    "dataclasses.fields",
     "dataclasses.is_dataclass",
 ];
 
@@ -233,6 +234,7 @@ impl Interp<'_> {
                 "allow_nan",
                 "default",
             ],
+            "json.loads" => &JSON_HOOKS,
             "dataclasses.replace" => &["*"],
             "urllib.parse.urlsplit" | "urllib.parse.urlparse" => &["scheme", "allow_fragments"],
             "urllib.parse.quote" | "urllib.parse.quote_plus" => &["safe", "encoding", "errors"],
@@ -1279,7 +1281,9 @@ impl Interp<'_> {
                     // `json.loads(resp.text)` on a value from outside the
                     // analyzed code: what it holds comes from outside too.
                     [v @ Value::Object(o)] if value::is_placeholder(&o.class) => {
-                        return Ok(self.external_call("json.loads", &[Some(v.clone())], &[]));
+                        let named: Vec<(String, Val)> =
+                            (kwargs.iter().map(|(k, v)| (k.clone(), Some(v.clone())))).collect();
+                        return Ok(self.external_call("json.loads", &[Some(v.clone())], &named));
                     }
                     [
                         v @ (Value::None
@@ -1302,9 +1306,30 @@ impl Interp<'_> {
                         ));
                     }
                 };
-                let s = text.as_str();
-                match JsonParser::new(s).document() {
+                let hooks = JSON_HOOKS.map(|k| kw(k).filter(|v| *v != Value::None));
+                let mut stopped = None;
+                let mut run = |hook: &Value, v: Value| match self.call_value(
+                    hook,
+                    vec![Some(v)],
+                    Vec::new(),
+                    depth + 1,
+                ) {
+                    Ok(Some(v)) => Some(v),
+                    r => {
+                        stopped = Some(r);
+                        None
+                    }
+                };
+                let read = JsonParser {
+                    s: &text,
+                    pos: 0,
+                    hooks: &hooks,
+                    run: &mut run,
+                }
+                .document();
+                match read {
                     Ok(v) => Ok(Some(v)),
+                    Err(_) if let Some(r) = stopped => r,
                     Err(msg) if msg.starts_with("a lone surrogate") => Ok(self.unknown(msg)),
                     Err(msg) => Err(Abort::Raise {
                         exc: "json.decoder.JSONDecodeError".into(),
@@ -1326,6 +1351,27 @@ impl Interp<'_> {
                         d.kind == super::super::enums::RecordKind::Dataclass && !d.attrs
                     })
                 }))))
+            }
+            "dataclasses.fields" => {
+                let [v] = args.as_slice() else {
+                    return Err(type_error("fields() takes 1 argument"));
+                };
+                let class = match v {
+                    Value::Object(o) if !value::is_placeholder(&o.class) => o.class.as_str(),
+                    Value::Class(c) => c,
+                    _ => {
+                        return Ok(self.unknown(
+                            "dataclasses.fields() with these arguments is outside the simulation subset",
+                        ));
+                    }
+                };
+                match self.fields_of(class) {
+                    Some(fields) => Ok(Some(Value::tuple(fields))),
+                    None => {
+                        let v = Some(v.clone());
+                        Ok(self.external_call("dataclasses.fields", &[v], &[]))
+                    }
+                }
             }
             "dataclasses.asdict" | "dataclasses.astuple" => {
                 let [v] = args.as_slice() else {
@@ -1441,6 +1487,48 @@ impl Interp<'_> {
             }
             _ => Ok(self.unknown(format!("{name}() is outside the simulation subset"))),
         }
+    }
+
+    /// The `Field` objects of a dataclass of the analyzed code: each knows
+    /// its name and what `field()` says of it; the rest is a value from
+    /// outside named by how the class body writes the field.
+    fn fields_of(&mut self, class: &str) -> Option<Vec<Value>> {
+        let snap = self.snap;
+        let def = snap.enums().record_def(class)?;
+        if def.kind != super::super::enums::RecordKind::Dataclass
+            || def.attrs
+            || def.opaque.is_some()
+        {
+            return None;
+        }
+        let line = snap.enums().line_of(class)?;
+        let mut out = Vec::with_capacity(def.fields.len());
+        for field in &def.fields {
+            let written = line.iter().find_map(|c| {
+                let (_, body) = self.class_body(c)?;
+                let module = snap.parsed_module(snap.module_of(c)?)?;
+                body.into_iter().find_map(|s| match s {
+                    Stmt::AnnAssign(a)
+                        if a.target
+                            .as_name_expr()
+                            .is_some_and(|n| *n.id == *field.name) =>
+                    {
+                        module.text.get(a.range().to_std_range())
+                    }
+                    _ => None,
+                })
+            })?;
+            let made = self.external(&format!("dataclasses.fields({class})[{written}]"))?;
+            if let Value::Object(o) = &made {
+                o.set("name", Value::str(&field.name));
+                o.set("init", Value::Bool(!field.no_init));
+                o.set("repr", Value::Bool(!field.no_repr));
+                o.set("compare", Value::Bool(!field.no_compare));
+                o.set("kw_only", Value::Bool(field.kw_only));
+            }
+            out.push(made);
+        }
+        Some(out)
     }
 
     /// Field names of a dataclass instance.
@@ -1915,14 +2003,51 @@ fn json_encode_at(
 
 /// A JSON parser with `json.loads` results (errors carry a message like
 /// CPython's, without its position details guaranteed).
+/// The functions `json.loads` calls for what it reads.
+const JSON_HOOKS: [&str; 5] = [
+    "object_pairs_hook",
+    "object_hook",
+    "parse_float",
+    "parse_int",
+    "parse_constant",
+];
+
 struct JsonParser<'a> {
     s: &'a str,
     pos: usize,
+    /// In the order of [`JSON_HOOKS`].
+    hooks: &'a [Option<Value>; 5],
+    /// Calls one of them; `None` when it did not return a value.
+    run: &'a mut dyn FnMut(&Value, Value) -> Option<Value>,
 }
 
-impl<'a> JsonParser<'a> {
-    fn new(s: &'a str) -> Self {
-        JsonParser { s, pos: 0 }
+impl JsonParser<'_> {
+    /// `v`, or what the hook `n` gives for `given`.
+    fn hooked(&mut self, n: usize, given: Value, v: Value) -> Result<Value, String> {
+        match &self.hooks[n] {
+            Some(hook) => (self.run)(hook, given).ok_or_else(String::new),
+            None => Ok(v),
+        }
+    }
+
+    fn object(&mut self, pairs: Vec<(Value, Value)>) -> Result<Value, String> {
+        if self.hooks[0].is_some() {
+            let given = pairs.into_iter().map(|(k, v)| Value::tuple(vec![k, v]));
+            return self.hooked(0, Value::list(given.collect()), Value::None);
+        }
+        let mut items: Vec<(Value, Value)> = Vec::new();
+        for (k, v) in pairs {
+            match items.iter_mut().find(|(x, _)| x.same(&k)) {
+                Some(slot) => slot.1 = v,
+                None => items.push((k, v)),
+            }
+        }
+        let read = Value::dict(items);
+        self.hooked(1, read.clone(), read)
+    }
+
+    fn constant(&mut self, name: &str, v: f64) -> Result<Value, String> {
+        self.hooked(4, Value::str(name), Value::Float(v))
     }
 
     fn err(&self, what: &str) -> String {
@@ -1988,7 +2113,7 @@ impl<'a> JsonParser<'a> {
                 let mut pairs: Vec<(Value, Value)> = Vec::new();
                 self.ws();
                 if self.eat("}") {
-                    return Ok(Value::dict(pairs));
+                    return self.object(pairs);
                 }
                 loop {
                     self.ws();
@@ -2002,13 +2127,10 @@ impl<'a> JsonParser<'a> {
                     }
                     self.ws();
                     let v = self.value(depth + 1)?;
-                    match pairs.iter_mut().find(|(x, _)| x.same(&k)) {
-                        Some(slot) => slot.1 = v,
-                        None => pairs.push((k, v)),
-                    }
+                    pairs.push((k, v));
                     self.ws();
                     if self.eat("}") {
-                        return Ok(Value::dict(pairs));
+                        return self.object(pairs);
                     }
                     if !self.eat(",") {
                         return Err(self.err("Expecting ',' delimiter"));
@@ -2040,9 +2162,9 @@ impl<'a> JsonParser<'a> {
             _ if self.eat("true") => Ok(Value::Bool(true)),
             _ if self.eat("false") => Ok(Value::Bool(false)),
             _ if self.eat("null") => Ok(Value::None),
-            _ if self.eat("NaN") => Ok(Value::Float(f64::NAN)),
-            _ if self.eat("Infinity") => Ok(Value::Float(f64::INFINITY)),
-            _ if self.eat("-Infinity") => Ok(Value::Float(f64::NEG_INFINITY)),
+            _ if self.eat("NaN") => self.constant("NaN", f64::NAN),
+            _ if self.eat("Infinity") => self.constant("Infinity", f64::INFINITY),
+            _ if self.eat("-Infinity") => self.constant("-Infinity", f64::NEG_INFINITY),
             '-' | '0'..='9' => self.number(),
             _ => Err(self.err("Expecting value")),
         }
@@ -2087,19 +2209,20 @@ impl<'a> JsonParser<'a> {
         }
         self.pos = i;
         let text = &self.s[start..i];
-        if float {
-            text.parse::<f64>()
-                .map(Value::Float)
-                .map_err(|_| self.err("Expecting value"))
+        let read = if float {
+            text.parse::<f64>().ok().map(Value::Float)
         } else {
             match text.parse::<i64>() {
-                Ok(n) => Ok(Value::Int(n)),
+                Ok(n) => Some(Value::Int(n)),
                 Err(_) => text
                     .parse::<num_bigint::BigInt>()
-                    .map(value::int_value)
-                    .map_err(|_| self.err("Expecting value")),
+                    .ok()
+                    .map(value::int_value),
             }
-        }
+        };
+        let text = Value::str(text);
+        let v = read.ok_or_else(|| self.err("Expecting value"))?;
+        self.hooked(if float { 2 } else { 3 }, text, v)
     }
 
     fn hex4(&mut self) -> Result<u32, String> {

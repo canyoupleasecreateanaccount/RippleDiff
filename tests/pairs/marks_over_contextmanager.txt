@@ -1,0 +1,110 @@
+`final` over other decorators, from `typing` and from a branch on the Python version.
+=== base m.py
+import sys
+from contextlib import contextmanager
+from typing import final as last
+
+if sys.version_info >= (3, 8):
+    from typing import final
+else:
+    def final(x):
+        return x
+
+
+class A:
+    def __init__(self):
+        self.k = 0
+
+    @last
+    @contextmanager
+    def one(self, k):
+        self.k = k
+        yield
+        self.k = 0
+
+    @final
+    @contextmanager
+    def two(self, k):
+        self.k = k
+        yield
+        self.k = 0
+
+    @final
+    def three(self, k):
+        return k
+
+    @final
+    @property
+    def four(self):
+        return 4
+
+    def use_one(self, k: int):
+        with self.one(k):
+            return self.k + 1
+
+    def use_two(self, k: int):
+        with self.two(k):
+            return self.k + 1
+
+    def use_three(self, k: int):
+        return self.three(k) + 1
+
+    def use_four(self, k: int):
+        return self.four + k + 1
+=== head m.py
+import sys
+from contextlib import contextmanager
+from typing import final as last
+
+if sys.version_info >= (3, 8):
+    from typing import final
+else:
+    def final(x):
+        return x
+
+
+class A:
+    def __init__(self):
+        self.k = 0
+
+    @last
+    @contextmanager
+    def one(self, k):
+        self.k = k
+        yield
+        self.k = 0
+
+    @final
+    @contextmanager
+    def two(self, k):
+        self.k = k
+        yield
+        self.k = 0
+
+    @final
+    def three(self, k):
+        return k
+
+    @final
+    @property
+    def four(self):
+        return 4
+
+    def use_one(self, k: int):
+        with self.one(k):
+            return self.k + 2
+
+    def use_two(self, k: int):
+        with self.two(k):
+            return self.k + 2
+
+    def use_three(self, k: int):
+        return self.three(k) + 2
+
+    def use_four(self, k: int):
+        return self.four + k + 2
+=== expect
+m.A.use_four: output_changed
+m.A.use_one: output_changed
+m.A.use_three: output_changed
+m.A.use_two: output_changed

@@ -51,6 +51,7 @@ mod sampling;
 mod sided;
 use sampling::combinations;
 
+mod date_texts;
 mod json_texts;
 mod lookups;
 mod named;
@@ -3176,6 +3177,8 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
         list: u32,
         /// Arithmetic with numbers (`p ** 2`, `p - 1`, `range(p)`, `p > 0`).
         num: u32,
+        /// Methods only dates have (`p.strftime(f)`, `p.replace(day=1)`).
+        date: u32,
         /// Names its items are bound to (`for x in p`, `[f(x) for x in p]`).
         items: Vec<String>,
         /// Types `isinstance(p, ...)` checks for, as type tags.
@@ -3380,7 +3383,33 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                     if let Expr::Attribute(a) = c.func.as_ref()
                         && is_param(&a.value)
                     {
+                        let keywords = &c.arguments.keywords;
+                        let of_date = |k: &ast::Keyword| {
+                            k.arg.as_ref().is_some_and(|k| {
+                                matches!(
+                                    k.id.as_str(),
+                                    "year"
+                                        | "month"
+                                        | "day"
+                                        | "hour"
+                                        | "minute"
+                                        | "second"
+                                        | "microsecond"
+                                        | "tzinfo"
+                                )
+                            })
+                        };
                         match a.attr.id.as_str() {
+                            "strftime" | "isoweekday" | "isocalendar" | "toordinal"
+                            | "timetuple" | "utctimetuple" | "astimezone" => self.date += 2,
+                            "weekday" | "isoformat" | "timestamp" | "date"
+                                if c.arguments.args.is_empty() =>
+                            {
+                                self.date += 1
+                            }
+                            "replace" if !keywords.is_empty() && keywords.iter().all(of_date) => {
+                                self.date += 2
+                            }
                             "split" | "rsplit" | "strip" | "lstrip" | "rstrip" | "lower"
                             | "upper" | "startswith" | "endswith" | "find" | "rfind"
                             | "replace" | "partition" | "rpartition" | "isdigit" | "isalpha"
@@ -3588,6 +3617,7 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
         dict: 0,
         list: 0,
         num: 0,
+        date: 0,
         items: Vec::new(),
         checked: Vec::new(),
         guarded: 0,
@@ -3599,6 +3629,9 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
         _ => return Some(format!("union:{}", serde_json::to_string(&v.checked).ok()?)),
     }
     let best = v.str_.max(v.dict).max(v.list);
+    if v.date > 0 && v.date >= best.max(v.num).max(v.bytes_) {
+        return Some("datetime".into());
+    }
     // Items used in a way that says their kind (`for c in p: x, y = c`).
     let items = || {
         let item = (depth < 2)
@@ -6213,17 +6246,26 @@ fn explore_round(
                     let (d, _, _) = e.function(&symbol)?;
                     Some((*e, symbol, d))
                 });
+                let mut renamed: Vec<objects::OnlyThere> = Vec::new();
+                let (mut given, mut shared) = (Vec::new(), 0);
                 if let Some((env, symbol, d)) = ctor {
                     let module = env.module_of(&symbol).unwrap_or_default().to_owned();
-                    lits.visit_body(&d.body);
                     let p = &d.parameters;
-                    for pd in p
-                        .posonlyargs
-                        .iter()
-                        .chain(p.args.iter())
-                        .skip(1)
-                        .chain(p.kwonlyargs.iter())
-                    {
+                    let all = (p.posonlyargs.iter().chain(&p.args).skip(1)).chain(&p.kwonlyargs);
+                    given.extend(all.map(|pd| (env, module.clone(), d, pd)));
+                    shared = given.len();
+                    // What the constructor of the other version cannot do
+                    // without (`loop` before the change).
+                    for one in objects::only_there(class, env, before) {
+                        match one.stands_for {
+                            Some(_) => renamed.push(one),
+                            None => given.push((before, one.module, one.def, one.parameter)),
+                        }
+                    }
+                }
+                if !given.is_empty() {
+                    for (at, (env, module, d, pd)) in given.into_iter().enumerate() {
+                        lits.visit_body(&d.body);
                         let pname = pd.parameter.name.id.to_string();
                         // A parameter only one version's constructor takes:
                         // with a default it keeps that default, so both
@@ -6314,9 +6356,22 @@ fn explore_round(
                             values.insert(0, dv);
                             values.truncate(4);
                         }
+                        if at >= shared {
+                            // Read by one version alone: one value will do.
+                            values.truncate(1);
+                        }
                         args.push((pname.clone(), dims.len()));
                         dims.push((format!("{self_name}.{pname}"), "field", values));
                     }
+                }
+                // A renamed parameter gets the same value under both names.
+                for one in &renamed {
+                    let of = args
+                        .iter()
+                        .find(|(n, _)| Some(n) == one.stands_for.as_ref())
+                        .map(|(_, at)| *at);
+                    let name = one.parameter.parameter.name.id.to_string();
+                    args.extend(of.map(|at| (name, at)));
                 }
                 if unavailable.is_some() || args.is_empty() {
                     if let Some(mut samples) =
@@ -6666,7 +6721,7 @@ fn explore_round(
             };
             generated = nested::in_front(generated, &shape, ty, declared, name, &lits, &envs, most);
         }
-        // `text: str` read as JSON.
+        // `text: str` read as JSON or as a date.
         if let Some(all) = &mut generated
             && all.iter().any(|v| matches!(v, Value::Str(_)))
         {
@@ -6675,6 +6730,18 @@ fn explore_round(
             if !texts.is_empty() && texts.len() <= 2 {
                 texts.insert(0, external_input(name));
             }
+            // `when: str` read as a date: any other text is refused.
+            let module = after.module_of(entry).or_else(|| before.module_of(entry));
+            let module = module.unwrap_or_default();
+            let dates = date_texts::texts(&users, module, &[after, before]);
+            if !dates.is_empty() {
+                let mut others = 0;
+                all.retain(|v| {
+                    others += usize::from(matches!(v, Value::Str(_)));
+                    !matches!(v, Value::Str(_)) || others <= date_texts::OTHERS
+                });
+            }
+            texts.extend(dates);
             for t in texts.into_iter().rev() {
                 all.retain(|v| !v.same(&t));
                 all.insert(0, t);

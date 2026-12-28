@@ -1,0 +1,153 @@
+`dataclasses.fields`, a class attribute set on a class of the standard library, and date formats from outside.
+=== base m.py
+import dataclasses
+import http.client as httplib
+from datetime import date, datetime
+
+
+@dataclasses.dataclass(frozen=True)
+class Checked:
+    def __post_init__(self):
+        for field in dataclasses.fields(self):
+            if method := getattr(self, f"check_{field.name}", None):
+                object.__setattr__(self, field.name, method())
+
+
+@dataclasses.dataclass(frozen=True)
+class Place(Checked):
+    name: str
+    size: int = 3
+    tags: list = dataclasses.field(default_factory=list, repr=False)
+
+    def check_size(self):
+        return self.size + 1
+
+
+def made(n: int):
+    return Place("x", n).size
+
+
+def names(k: int):
+    return [f.name for f in dataclasses.fields(Place)][1:]
+
+
+def shown(k: int):
+    return [f.name for f in dataclasses.fields(Place("a")) if f.repr], 1
+
+
+def kind(k: int):
+    return dataclasses.fields(Place)[1].type, k
+
+
+class Config:
+    def __init__(self, debug: bool):
+        self.debug = debug
+
+    @property
+    def debug(self):
+        return self.__debug
+
+    @debug.setter
+    def debug(self, value):
+        self.__debug = value
+        if value:
+            httplib.HTTPConnection.debuglevel = 1
+        else:
+            httplib.HTTPConnection.debuglevel = 0
+
+    def level(self):
+        return httplib.HTTPConnection.debuglevel
+
+
+def told(day: date, settings):
+    return day.strftime(settings.date_format), 1
+
+
+def told_at(at: datetime, settings, k: int):
+    text = at.strftime(settings.formats["1"])
+    return text
+
+
+def moved(day: datetime, settings):
+    return day.replace(hour=settings.hour), 1
+=== head m.py
+import dataclasses
+import http.client as httplib
+from datetime import date, datetime
+
+
+@dataclasses.dataclass(frozen=True)
+class Checked:
+    def __post_init__(self):
+        for field in dataclasses.fields(self):
+            if method := getattr(self, f"check_{field.name}", None):
+                object.__setattr__(self, field.name, method())
+
+
+@dataclasses.dataclass(frozen=True)
+class Place(Checked):
+    name: str
+    size: int = 4
+    tags: list = dataclasses.field(default_factory=list, repr=False)
+
+    def check_size(self):
+        return self.size + 2
+
+
+def made(n: int):
+    return Place("x", n).size
+
+
+def names(k: int):
+    return [f.name for f in dataclasses.fields(Place)][2:]
+
+
+def shown(k: int):
+    return [f.name for f in dataclasses.fields(Place("a")) if f.repr], 2
+
+
+def kind(k: int):
+    return dataclasses.fields(Place)[1].type, k
+
+
+class Config:
+    def __init__(self, debug: bool):
+        self.debug = debug
+
+    @property
+    def debug(self):
+        return self.__debug
+
+    @debug.setter
+    def debug(self, value):
+        self.__debug = value
+        if value:
+            httplib.HTTPConnection.debuglevel = 2
+        else:
+            httplib.HTTPConnection.debuglevel = 0
+
+    def level(self):
+        return httplib.HTTPConnection.debuglevel
+
+
+def told(day: date, settings):
+    return day.strftime(settings.date_format), 2
+
+
+def told_at(at: datetime, settings, k: int):
+    text = at.strftime(settings.formats["2"])
+    return text
+
+
+def moved(day: datetime, settings):
+    return day.replace(hour=settings.hour), 2
+=== expect
+m.Config.debug#2: same output_changed
+m.Place.check_size: output_changed
+m.kind: outside_changed
+m.made: output_changed
+m.moved: same_error output_changed
+m.names: output_changed
+m.shown: output_changed
+m.told: output_changed
+m.told_at: same_error output_changed branch_changed error_changed

@@ -1,0 +1,101 @@
+Constructors of base classes from outside, with arguments that changed.
+=== base m.py
+import threading
+
+import dash
+
+
+class App(dash.Dash):
+    def __init__(self, name: str):
+        super().__init__(name=name, port=1)
+        self.name = name
+
+    def run(self, port: int):
+        self.serve_on(port)
+        return port
+
+    def label(self, k: int):
+        return k
+
+
+class Worker(threading.Thread):
+    def __init__(self, n: int):
+        super().__init__(daemon=True)
+        self.n = n
+
+    def go(self, k: int):
+        self.join(timeout=k + 1)
+        return k
+
+    def same(self, k: int):
+        self.join(timeout=k)
+        return k + 0 * 1
+
+
+def start(k: int):
+    w = Worker(k)
+    w.start()
+    return k * 1
+
+
+def named(k: int):
+    App("x%d" % (k + 1))
+    return k
+
+
+def daemon(k: int):
+    threading.Thread(name="a", daemon=True).join(k + 1)
+    return k
+=== head m.py
+import threading
+
+import dash
+
+
+class App(dash.Dash):
+    def __init__(self, name: str):
+        super().__init__(name=name, port=2)
+        self.name = name
+
+    def run(self, port: int):
+        self.serve_on(port)
+        return port
+
+    def label(self, k: int):
+        return k
+
+
+class Worker(threading.Thread):
+    def __init__(self, n: int):
+        super().__init__(daemon=True)
+        self.n = n
+
+    def go(self, k: int):
+        self.join(timeout=k + 2)
+        return k
+
+    def same(self, k: int):
+        self.join(timeout=k)
+        return k + 0 * 2
+
+
+def start(k: int):
+    w = Worker(k)
+    w.start()
+    return k * 1
+
+
+def named(k: int):
+    App("x%d" % (k + 2))
+    return k
+
+
+def daemon(k: int):
+    threading.Thread(name="a", daemon=True).join(k + 2)
+    return k
+=== expect
+m.App.__init__: output_changed
+m.Worker.go: outside_changed
+m.Worker.same: same
+m.daemon: outside_changed
+m.named: outside_changed

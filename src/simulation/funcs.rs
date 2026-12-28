@@ -742,6 +742,15 @@ fn changes_outside(v: &Value) -> bool {
     if name.starts_with("(await ") {
         return true;
     }
+    // The constructor of a base class outside may do anything
+    // (`Thread.__init__`), but one of an exception or of a model of data
+    // only keeps what it is given.
+    if let Some(class) = name.strip_suffix(".__init__()") {
+        let kept = ["Error", "Exception", "Warning"];
+        return !(kept.iter().any(|e| class.ends_with(e))
+            || class.starts_with("pydantic.")
+            || class.starts_with("msgspec."));
+    }
     let Some(head) = name
         .rsplit_once('#')
         .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))

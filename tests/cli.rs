@@ -6572,7 +6572,11 @@ def inherited_method(n):
 
 
 def inherited_protocol(n):
-    return [n + 1, len(Other(n))]
+    return [n + 1, len(Other(n)), Other(n)["title"]]
+
+
+def inherited_operator(n):
+    return [n + 1, Other(n) + 1]
 
 
 def base_arguments(n):
@@ -7201,12 +7205,13 @@ fn objects_inherit_from_a_base_class_outside_the_code() {
         "built_by_the_base",
         "inherited_attribute",
         "inherited_method",
-        "inherited_protocol",
+        "inherited_operator",
         "base_arguments",
         "same_object",
         "other_object",
         "has_inherited",
         "truth",
+        "inherited_protocol",
     ];
     let files: Vec<PathBuf> = entries
         .iter()
@@ -7254,6 +7259,12 @@ fn objects_inherit_from_a_base_class_outside_the_code() {
     assert_eq!(
         repr(3, "after"),
         "[4, <external m.Other object.render('x.html')#1>]"
+    );
+
+    // Its length and items are the base's.
+    assert_eq!(
+        repr(10, "after"),
+        "[4, <external len(<external m.Other object>)>, <external m.Other object['title']>]"
     );
 
     // An operation the analyzed class does not define may come from the

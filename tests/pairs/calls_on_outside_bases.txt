@@ -1,0 +1,109 @@
+Calls of methods a base class from outside gives, with arguments that changed.
+=== base m.py
+import requests
+import dash
+
+
+class App(dash.Dash):
+    def one(self, port: int):
+        self.run_server(port=port + 1)
+        return port
+
+    def two(self, port: int):
+        super().run_server(port=port + 1)
+        return port
+
+    def three(self, port: int):
+        run = super().run_server
+        run(port=port + 1)
+        return port
+
+    def four(self, port: int):
+        run = self.run_server
+        run(port=port + 1)
+        return port
+
+    def five(self, port: int):
+        return super().run_server(port=port + 1)
+
+
+def six(k: int):
+    requests.post("x", k + 1)
+    return k
+
+
+def seven(k: int, s):
+    s.post("x", k + 1)
+    return k
+
+
+def eight(k: int):
+    s = requests.Session()
+    s.post("x", k + 1)
+    return k
+
+
+def nine(k: int):
+    s = requests.Session()
+    p = s.post
+    p("x", k + 1)
+    return k
+=== head m.py
+import requests
+import dash
+
+
+class App(dash.Dash):
+    def one(self, port: int):
+        self.run_server(port=port + 2)
+        return port
+
+    def two(self, port: int):
+        super().run_server(port=port + 2)
+        return port
+
+    def three(self, port: int):
+        run = super().run_server
+        run(port=port + 2)
+        return port
+
+    def four(self, port: int):
+        run = self.run_server
+        run(port=port + 2)
+        return port
+
+    def five(self, port: int):
+        return super().run_server(port=port + 2)
+
+
+def six(k: int):
+    requests.post("x", k + 2)
+    return k
+
+
+def seven(k: int, s):
+    s.post("x", k + 2)
+    return k
+
+
+def eight(k: int):
+    s = requests.Session()
+    s.post("x", k + 2)
+    return k
+
+
+def nine(k: int):
+    s = requests.Session()
+    p = s.post
+    p("x", k + 2)
+    return k
+=== expect
+m.App.five: outside_changed
+m.App.four: outside_changed
+m.App.one: outside_changed
+m.App.three: outside_changed
+m.App.two: outside_changed
+m.eight: outside_changed
+m.nine: outside_changed
+m.seven: outside_changed
+m.six: outside_changed

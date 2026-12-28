@@ -1,0 +1,223 @@
+Items of objects whose base class is outside, a dataclass with its own constructor, and values read at import time.
+=== base util.py
+import msgpack.json
+
+ENCODE = msgpack.json.Encoder(order="sorted").encode
+DECODE = msgpack.json.Decoder().decode
+LIMIT = msgpack.json.Encoder(order="sorted").limit
+=== base m.py
+import struct
+from dataclasses import dataclass
+
+from outside.usage import Options
+
+from util import DECODE, ENCODE
+import util
+
+
+class Rewrite(Options):
+    names = ["tag"]
+
+
+def text(k: int):
+    return ENCODE({"k": k}).decode(), 1
+
+
+def read(raw: str):
+    return DECODE(raw)["a"], 1
+
+
+def through(k: int):
+    return util.ENCODE([k]), 1
+
+
+def options(argv: list):
+    o = Rewrite()
+    o.parseOptions(argv)
+    if o["tag"] is not None:
+        return o["tag"], 1
+    o["tag"] = 1
+    return o["tag"]
+
+
+def title(name: str, on: bool):
+    label = "both" if on else name.title
+    return label if on else 1
+
+
+@dataclass(frozen=False, slots=True, init=False)
+class Tag:
+    key: str
+    values: list
+
+    def __init__(self, key: str, value: str):
+        self.key = key
+        self.values = value.split(";", maxsplit=1)
+
+
+def tag(key: str, value: str):
+    return Tag(key, value).values
+
+
+def packed(sock, k: int):
+    data = bytearray()
+    while len(data) < 3:
+        chunk = sock.recv(4)
+        if not chunk:
+            break
+        data.extend(chunk)
+    return data, 1
+
+
+def hexed(conf):
+    raw = bytes.fromhex(conf.key)
+    return len(raw), 1
+
+
+def packs(conf, k: int):
+    data = bytearray(b"ab")
+    data.extend(struct.pack("<I", conf.size))
+    return bytes(data), 1
+
+
+class Failure(Exception):
+    pass
+
+
+def failed(k: int):
+    try:
+        return Failure(k)[0]
+    except TypeError as e:
+        return str(e), 1
+
+
+def holds(argv: list):
+    o = Rewrite()
+    o.parseOptions(argv)
+    if "tag" in o:
+        return len(o), o[1:3], 1
+    del o["x"]
+    return list(o), "x" in o, 1
+
+
+def named(entry, zones: list):
+    label = "all" if len(zones) > 1 else entry.title
+    return f"{label} zone"
+=== head util.py
+import msgpack.json
+
+ENCODE = msgpack.json.Encoder(order="sorted").encode
+DECODE = msgpack.json.Decoder().decode
+LIMIT = msgpack.json.Encoder(order="sorted").limit
+=== head m.py
+import struct
+from dataclasses import dataclass
+
+from outside.usage import Options
+
+from util import DECODE, ENCODE
+import util
+
+
+class Rewrite(Options):
+    names = ["tag"]
+
+
+def text(k: int):
+    return ENCODE({"k": k}).decode(), 2
+
+
+def read(raw: str):
+    return DECODE(raw)["a"], 2
+
+
+def through(k: int):
+    return util.ENCODE([k]), 2
+
+
+def options(argv: list):
+    o = Rewrite()
+    o.parseOptions(argv)
+    if o["tag"] is not None:
+        return o["tag"], 2
+    o["tag"] = 2
+    return o["tag"]
+
+
+def title(name: str, on: bool):
+    label = "both" if on else name.title
+    return label if on else 2
+
+
+@dataclass(frozen=False, slots=True, init=False)
+class Tag:
+    key: str
+    values: list
+
+    def __init__(self, key: str, value: str):
+        self.key = key
+        self.values = value.split(";", maxsplit=2)
+
+
+def tag(key: str, value: str):
+    return Tag(key, value).values
+
+
+def packed(sock, k: int):
+    data = bytearray()
+    while len(data) < 3:
+        chunk = sock.recv(4)
+        if not chunk:
+            break
+        data.extend(chunk)
+    return data, 2
+
+
+def hexed(conf):
+    raw = bytes.fromhex(conf.key)
+    return len(raw), 2
+
+
+def packs(conf, k: int):
+    data = bytearray(b"ab")
+    data.extend(struct.pack("<I", conf.size))
+    return bytes(data), 2
+
+
+class Failure(Exception):
+    pass
+
+
+def failed(k: int):
+    try:
+        return Failure(k)[0]
+    except TypeError as e:
+        return str(e), 2
+
+
+def holds(argv: list):
+    o = Rewrite()
+    o.parseOptions(argv)
+    if "tag" in o:
+        return len(o), o[1:3], 2
+    del o["x"]
+    return list(o), "x" in o, 2
+
+
+def named(entry, zones: list):
+    label = "all" if len(zones) > 2 else entry.title
+    return f"{label} zone"
+=== expect
+m.Tag.__init__: same
+m.failed: output_changed
+m.hexed: output_changed
+m.holds: output_changed
+m.named: same output_changed
+m.options: outside_changed output_changed
+m.packed: output_changed unknown
+m.packs: unknown
+m.read: output_changed
+m.tag: same
+m.text: output_changed
+m.through: output_changed
+m.title: same output_changed

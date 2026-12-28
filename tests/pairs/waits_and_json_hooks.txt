@@ -1,0 +1,81 @@
+Awaiting an event of asyncio, and hooks of `json.loads`.
+=== base m.py
+import asyncio
+import json
+from collections import OrderedDict
+from decimal import Decimal
+
+
+class Consumer:
+    def __init__(self, client):
+        self.client = client
+        self.ready = asyncio.Event()
+        self.wanted = []
+
+    async def rows(self, name: str):
+        if not self.ready.is_set():
+            self.wanted.append(name)
+            await self.ready.wait()
+        return self.ready.is_set(), self.wanted, 1
+
+    async def started(self):
+        self.ready.set()
+        await self.ready.wait()
+        return 1
+
+
+def ordered(k: int):
+    d = json.loads('{"b": 1.5, "a": [%d]}' % k, object_pairs_hook=OrderedDict, parse_float=Decimal)
+    return list(d), d["b"] * 1
+
+
+def tagged(k: int):
+    d = json.loads('{"kind": "x", "in": {"n": 1}}', object_hook=lambda d: {**d, "k": k + 1})
+    return d
+
+
+def from_outside(resp):
+    return json.loads(resp.text, object_pairs_hook=OrderedDict)["a"], 1
+=== head m.py
+import asyncio
+import json
+from collections import OrderedDict
+from decimal import Decimal
+
+
+class Consumer:
+    def __init__(self, client):
+        self.client = client
+        self.ready = asyncio.Event()
+        self.wanted = []
+
+    async def rows(self, name: str):
+        if not self.ready.is_set():
+            self.wanted.append(name)
+            await self.ready.wait()
+        return self.ready.is_set(), self.wanted, 2
+
+    async def started(self):
+        self.ready.set()
+        await self.ready.wait()
+        return 2
+
+
+def ordered(k: int):
+    d = json.loads('{"b": 1.5, "a": [%d]}' % k, object_pairs_hook=OrderedDict, parse_float=Decimal)
+    return list(d), d["b"] * 2
+
+
+def tagged(k: int):
+    d = json.loads('{"kind": "x", "in": {"n": 1}}', object_hook=lambda d: {**d, "k": k + 2})
+    return d
+
+
+def from_outside(resp):
+    return json.loads(resp.text, object_pairs_hook=OrderedDict)["a"], 2
+=== expect
+m.Consumer.rows: output_changed
+m.Consumer.started: output_changed
+m.from_outside: output_changed
+m.ordered: output_changed
+m.tagged: output_changed

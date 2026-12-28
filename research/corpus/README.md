@@ -14,6 +14,7 @@ Python, so that a field with few stars is measured too.
 | [`choose.py`](choose.py) | One part of the corpus, spread over size of the change, size of the repository, year, annotations, `asyncio` and layout |
 | [`part1.tsv`](part1.tsv) | The first part: 2,000 pull requests of 1,592 repositories, 115 of them known regressions |
 | [`part1-findings.tsv`](part1-findings.tsv) | 100 findings of the first run of part 1, five per field, checked by hand |
+| [`part2-findings.tsv`](part2-findings.tsv) | 100 findings of the run of part 2, five per field, checked by hand |
 | [`part2.tsv`](part2.tsv) | The second part: 1,750 repositories, 98 known regressions |
 | [`part3.tsv`](part3.tsv) | The third part: 1,776 repositories, 129 known regressions |
 | [`part4.tsv`](part4.tsv) | The fourth part: 1,814 repositories, 101 known regressions |
@@ -146,3 +147,8 @@ Six runs did not finish: four were stopped for lack of memory
 (sysmlpy, Drivora; both take under 180 s since). In every field at least
 80% of the reports are complete and at most 10% of the cases are UNKNOWN.
 What misses its goal is the time of the slowest tenth of the runs.
+
+Of 100 other changed cases of high or medium confidence, five per field
+([`part2-findings.tsv`](part2-findings.tsv)), 95 are real changes of the
+commit. Three are errors of the simulation, fixed since, and two rest on
+made-up values that no caller gives.

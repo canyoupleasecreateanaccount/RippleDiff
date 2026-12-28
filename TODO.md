@@ -90,7 +90,7 @@ cases are UNKNOWN, half of the runs take 8 s and 90% 70 s; 88 of 100
 findings checked by hand are real. Per field:
 [`research/corpus`](research/corpus/README.md). Part 2, with the fixes from
 part 1: 99.7% finish, 88.0% complete, 6.0% UNKNOWN, half within 6.5 s and
-90% within 67 s.
+90% within 67 s; 95 of 100 findings checked by hand are real.
 
 - [ ] At least 99% of the runs finish within 600 s and 12 GB, and none
       ends with a crash.

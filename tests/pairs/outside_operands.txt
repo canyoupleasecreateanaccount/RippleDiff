@@ -402,7 +402,7 @@ m.a06: output_changed
 m.a07: output_changed
 m.a08: unknown
 m.a09: output_changed
-m.a10: unknown
+m.a10: output_changed
 m.a11: output_changed
 m.a12: output_changed
 m.a13: output_changed

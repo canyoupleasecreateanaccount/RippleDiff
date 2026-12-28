@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Wrong result, crash or confusing output
+about: Crash, error or confusing output
 labels: bug
 ---
 

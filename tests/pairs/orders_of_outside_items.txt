@@ -1,0 +1,169 @@
+A loop over a value from outside has one item, which stands for all of them: another order, another end of it or another key is no "same", though that one item is the same.
+=== base m.py
+import ext
+
+
+def loop(k: int):
+    out = []
+    for r in ext.rows(k):
+        out.append(r)
+    return out
+
+
+def given(k: int):
+    return sorted(ext.rows(k))
+
+
+def turned(k: int):
+    return sorted(ext.rows(k))
+
+
+def keyed(k: int):
+    return sorted(ext.rows(k), key=lambda r: r.name)
+
+
+def in_place(k: int):
+    rows = [r.name for r in ext.rows(k)]
+    rows.sort()
+    return rows
+
+
+def largest(k: int):
+    return max(r.size for r in ext.rows(k))
+
+
+def largest_by(k: int):
+    return max(ext.rows(k), key=lambda r: r.size)
+
+
+def end(k: int):
+    return list(ext.rows(k))[0]
+
+
+def back(k: int):
+    return [r for r in ext.rows(k)]
+
+
+def base(k: str):
+    return int(ext.rows(k), 16)
+
+
+def same_order(k: int):
+    return sorted(ext.rows(k), key=lambda r: r.name, reverse=True)
+
+
+def same_reversed(k: int):
+    return [r for r in reversed(ext.rows(k))]
+
+
+def same_end(k: int):
+    rows = list(ext.rows(k))
+    return rows[-1]
+
+
+def same_base(k: str):
+    return int(ext.rows(k), 16) + 1
+
+
+def known(k: int):
+    return sorted([k, 3, 1])
+
+
+def no_order(k: int):
+    return reversed({k, 1})
+=== head m.py
+import ext
+
+
+def loop(k: int):
+    out = []
+    for r in sorted(ext.rows(k)):
+        out.append(r)
+    return out
+
+
+def given(k: int):
+    return list(ext.rows(k))
+
+
+def turned(k: int):
+    return sorted(ext.rows(k), reverse=True)
+
+
+def keyed(k: int):
+    return sorted(ext.rows(k), key=lambda r: r.size)
+
+
+def in_place(k: int):
+    rows = [r.name for r in ext.rows(k)]
+    rows.sort(reverse=True)
+    return rows
+
+
+def largest(k: int):
+    return min(r.size for r in ext.rows(k))
+
+
+def largest_by(k: int):
+    return max(ext.rows(k), key=lambda r: r.age)
+
+
+def end(k: int):
+    return list(ext.rows(k))[-1]
+
+
+def back(k: int):
+    return [r for r in reversed(ext.rows(k))]
+
+
+def base(k: str):
+    return int(ext.rows(k), 8)
+
+
+def by_name(r):
+    return r.name
+
+
+def same_order(k: int):
+    return sorted(ext.rows(k), key=by_name, reverse=True)
+
+
+def same_reversed(k: int):
+    rows = ext.rows(k)
+    return [r for r in reversed(rows)]
+
+
+def same_end(k: int):
+    rows = list(ext.rows(k))
+    last = rows[-1]
+    return last if rows[0] is not None else last
+
+
+def same_base(k: str):
+    text = ext.rows(k)
+    return int(text, 16) + 1
+
+
+def known(k: int):
+    return sorted([3, k, 1])
+
+
+def no_order(k: int):
+    return reversed({1, k})
+=== expect
+m.loop: same outside_changed
+m.given: same outside_changed
+m.turned: same outside_changed
+m.keyed: same outside_changed
+m.in_place: same outside_changed
+m.largest: same_error outside_changed
+m.largest_by: same_error outside_changed
+m.end: same_error outside_changed
+m.back: same outside_changed
+m.base: outside_changed
+m.same_order: same
+m.same_reversed: same
+m.same_end: same same_error
+m.same_base: same
+m.known: same
+m.no_order: same_error

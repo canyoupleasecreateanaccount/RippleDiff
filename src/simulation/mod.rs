@@ -758,6 +758,8 @@ struct SideOutcome {
     result: Option<Result<Val, String>>,
     /// See [`eval::RunResult::external_log`].
     external_log: Option<Vec<Value>>,
+    /// See [`eval::RunResult::orders`].
+    orders: Vec<eval::orders::Order>,
     /// See [`eval::RunResult::outside_sets`].
     outside_sets: BTreeMap<String, Val>,
     /// See [`eval::RunResult::stopped`].
@@ -903,6 +905,7 @@ impl SideOutcome {
             built_cells: 0,
             result: Some(Ok(None)),
             external_log: None,
+            orders: Vec::new(),
             outside_sets: BTreeMap::new(),
             stopped: Vec::new(),
             given_unknown: BTreeMap::new(),
@@ -1042,6 +1045,7 @@ fn run_side_unguarded(
             built_cells: 0,
             result: None,
             external_log: None,
+            orders: Vec::new(),
             outside_sets: BTreeMap::new(),
             stopped: Vec::new(),
             given_unknown: BTreeMap::new(),
@@ -1497,6 +1501,7 @@ fn run_side_unguarded(
         built_cells,
         result: Some(raw_result),
         external_log: out.external_log,
+        orders: out.orders,
         outside_sets: out.outside_sets,
         stopped: out.stopped,
         given_unknown: out.given_unknown,
@@ -2771,6 +2776,7 @@ fn paired(
                 (before, after),
                 states,
             )
+            .or_else(|| funcs::orders_differ(&b.orders, &a.orders, before, after, states))
         })
         .flatten();
     if rc == Comparison3::Same

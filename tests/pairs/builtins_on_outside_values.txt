@@ -1,0 +1,104 @@
+Builtin functions on values from outside, on time zones and on code texts.
+=== base m.py
+import datetime
+
+import ext
+
+
+class Repo:
+    keys = ext.keys()
+
+    def filled(self, item):
+        return [k for k in self.keys if getattr(item, k) is not None]
+
+
+def zone(d: datetime.datetime):
+    return d if d.tzinfo else d.replace(year=2000)
+
+
+def number(n: int):
+    try:
+        return int(n, 16)
+    except TypeError:
+        return 0
+
+
+def parsed(text: str):
+    try:
+        compile("x = 1", "<x>", "exec")
+        compile("x = = 1", "<x>", "exec")
+    except SyntaxError:
+        return text
+    return 0
+
+
+def column(row, k: int):
+    return getattr(row, ext.column(k))
+
+
+def asked(k: int):
+    return input(ext.prompt(k))
+
+
+def turned(k: int):
+    return list(reversed(ext.rows(k)))
+
+
+def no_turn(k: int):
+    return reversed({k})
+=== head m.py
+import datetime
+
+import ext
+
+
+class Repo:
+    keys = ext.keys()
+
+    def filled(self, item):
+        return [k for k in self.keys if getattr(item, k) is None]
+
+
+def zone(d: datetime.datetime):
+    return d.replace(year=2000) if d.tzinfo is None else d
+
+
+def number(n: int):
+    try:
+        return int(n, 16)
+    except TypeError:
+        return 1
+
+
+def parsed(text: str):
+    try:
+        compile("x = 1", "<x>", "exec")
+        compile("x = = 1", "<x>", "exec")
+    except SyntaxError:
+        return text + "!"
+    return 0
+
+
+def column(row, k: int):
+    return getattr(row, ext.column(k + 1))
+
+
+def asked(k: int):
+    return input(ext.prompt(k + 1))
+
+
+def turned(k: int):
+    return list(ext.rows(k))
+
+
+def no_turn(k: int):
+    return list({k})
+=== expect
+m.Repo.filled: same output_changed
+m.zone: same
+m.number: output_changed
+m.parsed: output_changed
+m.column: outside_changed
+m.asked: outside_changed
+m.turned: same outside_changed
+m.no_turn: branch_changed error_changed

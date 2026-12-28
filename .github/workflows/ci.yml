@@ -34,7 +34,7 @@ jobs:
       - name: Playwright for the browser test
         run: |
           npm install -g playwright@1.65.2
-          npx playwright install --with-deps chromium
+          npx playwright install --with-deps chromium firefox
           echo "NODE_PATH=$(npm root -g)" >> "$GITHUB_ENV"
 
       - name: Format and lint
@@ -44,6 +44,9 @@ jobs:
           cargo clippy --lib --no-default-features --locked -- -D warnings
 
       - name: Tests
+        env:
+          # The browser test fails, and is not skipped, without these.
+          RIPPLEDIFF_BROWSERS: chromium,firefox
         run: cargo test --locked
 
       - name: Dependency licenses and sources

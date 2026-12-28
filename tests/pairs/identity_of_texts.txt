@@ -1,0 +1,47 @@
+Whether two names hold the same text: the same object does, equal ones may not.
+=== base m.py
+def last(rows: list[str]):
+    return [r for r in rows if r is not rows[-1]]
+
+
+def pick(rows: list[str]):
+    out = []
+    for r in rows:
+        if not any(r is o for o in out):
+            out.append(r)
+    return out
+
+
+def made(a: str, b: str):
+    return (a + b) is (a + b), 1
+
+
+def same(a: str):
+    b = a
+    return a is b
+=== head m.py
+def last(rows: list[str]):
+    return [r for r in rows if r is not rows[0]]
+
+
+def pick(rows: list[str]):
+    out = []
+    for r in rows:
+        if any(r is o for o in out):
+            continue
+        out.append(r)
+    return out
+
+
+def made(a: str, b: str):
+    return (a + b) is (a + b), 2
+
+
+def same(a: str):
+    b = [a][0]
+    return a is b
+=== expect
+m.last: same output_changed
+m.pick: same branch_changed
+m.made: output_changed unknown
+m.same: same

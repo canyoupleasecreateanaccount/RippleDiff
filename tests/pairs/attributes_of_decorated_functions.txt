@@ -1,0 +1,146 @@
+Attributes of a function that decorators from outside made something of.
+=== base m.py
+import click
+from celery import shared_task
+from discord.ext import tasks
+
+
+@shared_task
+def send(n: int):
+    return n
+
+
+@shared_task(bind=True, max_retries=3)
+def retry(self, n: int):
+    return n
+
+
+@tasks.loop(minutes=5)
+async def poll():
+    return 1
+
+
+@click.command()
+@click.option("--n")
+def cli(n):
+    return n
+
+
+def delay(n: int):
+    send.delay(n)
+    return n
+
+
+def delay_other(n: int):
+    send.delay(n)
+    return n
+
+
+def queue(n: int):
+    return retry.apply_async(args=[n], countdown=5)
+
+
+def begin(n: int):
+    if not poll.is_running():
+        poll.start()
+    return n
+
+
+def named(n: int):
+    return cli.name
+
+
+def same(n: int):
+    send.delay(n)
+    poll.start()
+    return n + 1
+
+
+def asked(n: int):
+    return n if hasattr(poll, "cancel") else 0
+
+
+def called(n: int):
+    return poll.interval
+
+
+def poll_interval(n: int):
+    return n
+=== head m.py
+import click
+from celery import shared_task
+from discord.ext import tasks
+
+
+@shared_task
+def send(n: int):
+    return n
+
+
+@shared_task(bind=True, max_retries=3)
+def retry(self, n: int):
+    return n
+
+
+@tasks.loop(minutes=5)
+async def poll():
+    return 1
+
+
+@click.command()
+@click.option("--n")
+def cli(n):
+    return n
+
+
+def delay(n: int):
+    if n > 0:
+        send.delay(n)
+    return n
+
+
+def delay_other(n: int):
+    send.delay(n + 1)
+    return n
+
+
+def queue(n: int):
+    return retry.apply_async(args=[n], countdown=10)
+
+
+def begin(n: int):
+    if poll.is_running():
+        poll.start()
+    return n
+
+
+def named(n: int):
+    return cli.help
+
+
+def same(n: int):
+    send.delay(n)
+    poll.start()
+    return 1 + n
+
+
+def asked(n: int):
+    return n if hasattr(poll, "cancel") else 1
+
+
+def called(n: int):
+    return getattr(poll, "interval", None)
+
+
+def poll_interval(n: int):
+    return n + 0
+=== expect
+m.delay: same branch_changed
+m.delay_other: outside_changed
+m.queue: outside_changed
+m.begin: branch_changed
+m.named: outside_changed
+m.same: same
+m.asked: same output_changed
+m.called: same
+m.poll_interval: same

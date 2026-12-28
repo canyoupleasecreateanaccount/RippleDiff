@@ -119,17 +119,21 @@ From the final rerun for 0.9.0 (docs/BACKLOG.md has the details):
 
 ## 4. A stable interface
 
-- [ ] Schema 1.0 of `analysis.json`: go through every field, drop what
+- [x] Schema 1.0 of `analysis.json`: go through every field, drop what
       nothing uses, then only add fields until 2.0. A test compares the
-      schema with the released one.
-- [ ] The same for the options, the exit codes, the scenario files and the
+      schema with the released one (`tests/interface.rs`,
+      `docs/schema/1.0`).
+- [x] The same for the options, the exit codes, the scenario files and the
       diagnostic codes (`RD...`): list them in one document with what may
-      change in a minor version.
-- [ ] Decide what `summary.md` and `--strict` do with findings of low
-      confidence (of 3,147 functions with findings 651 have only such). They
-      are shown and marked now.
-- [ ] The acceptance list A01 to A13 of the design document, each with the
-      test that shows it. A09 also in Firefox.
-- [ ] `Development Status :: 5 - Production/Stable` in `pyproject.toml`, the
+      change in a minor version ([docs/INTERFACE.md](docs/INTERFACE.md)).
+- [x] Decide what `summary.md` and `--strict` do with findings of low
+      confidence (of 3,147 functions with findings 651 have only such).
+      They stay in every file, after the others and marked: two in five
+      are real. `--strict` looks at `completeness` alone.
+- [x] The acceptance list A01 to A13 of the design document, each with the
+      test that shows it ([docs/TEST_PLAN.md](docs/TEST_PLAN.md)). A09 also
+      in Firefox.
+- [x] `Development Status :: 5 - Production/Stable` in `pyproject.toml`, the
       status line of the README, and what "supported" means (which versions
-      get fixes, how to report a wrong result).
+      get fixes: [SECURITY.md](SECURITY.md); how to report a wrong result:
+      an issue template).

@@ -1,0 +1,84 @@
+Names a function binds through `globals()`.
+=== base m.py
+LABEL = "old"
+table = {"a": 1}
+
+
+def store(k: str):
+    globals()["LABEL"] = k
+    return 0
+
+
+def read(k: str):
+    store(k)
+    return LABEL
+
+
+def fresh(k: str):
+    globals()["made"] = k
+    return made
+
+
+def through(k: str):
+    globals()["table"] = {"b": k}
+    return globals()["table"], table
+
+
+def named(k: str):
+    globals()[k] = 1
+    return globals().get(k), 1
+
+
+def same(k: str):
+    globals()["LABEL"] = k + "x"
+    return LABEL
+
+
+def ask(k: str):
+    return input(k)
+=== head m.py
+LABEL = "old"
+table = {"a": 1}
+
+
+def store(k: str):
+    globals()["LABEL"] = k + "!"
+    return 0
+
+
+def read(k: str):
+    store(k)
+    return LABEL
+
+
+def fresh(k: str):
+    globals()["made"] = k + "2"
+    return made
+
+
+def through(k: str):
+    globals()["table"] = {"b": k}
+    return globals()["table"], len(table)
+
+
+def named(k: str):
+    globals()[k] = 1
+    return globals().get(k), 2
+
+
+def same(k: str):
+    global LABEL
+    LABEL = k + "x"
+    return LABEL
+
+
+def ask(k: str):
+    return input(k + ": ")
+=== expect
+m.store: output_changed
+m.read: output_changed
+m.fresh: output_changed
+m.through: output_changed
+m.named: output_changed
+m.same: same
+m.ask: outside_changed

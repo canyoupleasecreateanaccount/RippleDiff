@@ -2146,8 +2146,18 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                 }
                 // No builtin value has a `__dict__`.
                 Expr::Call(c)
-                    if matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "vars")
+                    if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "vars" | "dir"))
                         && matches!(&*c.arguments.args, [a] if is_param(a)) =>
+                {
+                    self.out.called = true;
+                }
+                // `getattr(p, name)`: which attribute of a builtin value a
+                // computed name means is hardly what the code is for.
+                Expr::Call(c)
+                    if matches!(c.func.as_ref(), Expr::Name(n)
+                        if matches!(n.id.as_str(), "getattr" | "hasattr" | "setattr" | "delattr"))
+                        && matches!(&*c.arguments.args, [a, name, ..]
+                            if is_param(a) && !matches!(name, Expr::StringLiteral(_))) =>
                 {
                     self.out.called = true;
                 }

@@ -1667,6 +1667,21 @@ does not. The same rule names the values two results hold: attributes set
 to a changed function on an object from outside are `sets ... to code that
 changed`.
 
+A loop over an outside value runs for no items or for one, `rows[*]`,
+which stands for every item. A list made of them (`list(rows)`,
+`[r.name for r in rows]`) has that one item too, so another order, another
+end or another key would not show in the results. What orders such an item
+or picks it by its place is therefore kept and compared: `sorted()` and
+`.sort()` with their `key` and `reverse`, `min()` and `max()`,
+`reversed()`, and an index (`rows[0]` and `rows[-1]`). A difference is
+`outside_changed` (`orders items by ...`).
+
+What decorators from outside made of a function (`@shared_task`,
+`@tasks.loop(...)`, `@click.command()`) is an outside value named as the
+function, for what is read from it: `send.delay(n)` and `poll.start()` are
+calls outside. A call of the function itself runs it as written (see
+"Calls and classes").
+
 When one version ends with an error and the other does not, or with
 another one, the case is a changed error also after different outside
 calls, as long as the error is of the analyzed code: a `raise` it runs

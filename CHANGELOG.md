@@ -17,8 +17,11 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - More of Python is run, each compared with CPython 3.13:
   - `super().method()` of a mixin, and of a class whose base is outside the repository: Explore asks what comes next and names it. Keywords that a PyQt constructor hands on to the next class are handed on.
   - `shlex.split`, `shlex.join` and `shlex.quote`; `pow` with three arguments; `timedelta` with fractions, and its errors; `isinstance` and `issubclass` with something that is no type.
-  - `globals()["NAME"]`, `globals().get("NAME")` and `"NAME" in globals()`.
+  - `globals()["NAME"]`, `globals().get("NAME")`, `"NAME" in globals()` and `globals()["NAME"] = value`.
+  - Attributes of a function that a decorator from outside made something of (`send.delay(n)` of a Celery task, `poll.start()` of a discord.py loop): calls outside, no longer UNKNOWN.
+  - `reversed()`, `int(text, 16)` and `getattr(obj, name)` with values from outside, `compile()`, `d.tzinfo`, and `is` between names that hold the same text.
   - `os.path.abspath` and `os.path.join` with a working directory from outside or a value that is no path; the `TypeError` of `super()` outside a method and of `sort(cmp=...)`.
+- An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
 
 ### Changed
@@ -30,6 +33,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 ### Fixed
 
 - Classes and functions decorated by a function of the repository that keeps what it gets and gives it back (`@registry.register("name")`) stay apart. A call of one of them could count as a call of every other, which gave dozens of callers that are none, and on a large registry (pandera) the analysis did not end within 10 minutes.
+
+- `rows` against `sorted(rows)`, `max()` against `min()`, `rows[0]` against `rows[-1]` and another `key` or `reverse` are no longer "same" when the items come from outside the repository. Such a loop runs for one item that stands for all, so the results were equal; now the case is `outside_changed`.
+
+- Comparing two functions of a large repository is faster: whether a name is one of its own is looked up, not searched.
 
 - `itertools.combinations` of most of a long list (38 of 40) takes no longer than of few.
 

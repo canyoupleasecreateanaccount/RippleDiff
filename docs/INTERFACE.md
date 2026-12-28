@@ -47,6 +47,8 @@ The same version gives the same result for the same two commits when `--explore-
 
 A default that is a limit (`64`, `100`, `60`, `auto`) can be raised in a minor version; give the option to keep it.
 
+`--strict` looks at `completeness` only, never at what was found: a difference is what a pull request is for, and which one is a mistake is a question for a person. A job that wants to stop on some of them reads `explorations[].cases[]` in `analysis.json`, where every changed output or error has a `confidence`. Cases of `low` confidence are written to every file and listed after the others: in the set checked by hand ([`research/findings-check`](../research/findings-check/README.md)) 39% of the functions that had only such cases did change, against 100% for `high`.
+
 ## Exit codes
 
 | Code | Meaning |

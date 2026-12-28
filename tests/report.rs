@@ -214,22 +214,31 @@ fn report_html_end_to_end_in_a_browser() {
     let hostile = injection_report(dir.path());
     let sets = change_sets_report(dir.path());
     let orders = orders_report(dir.path());
-    let res = Command::new("node")
-        .arg(root().join("tests/e2e/report.e2e.mjs"))
-        .arg(checkout.join("report.html"))
-        .arg(checkout.join("analysis.json"))
-        .arg(hostile.join("report.html"))
-        .arg(dir.path())
-        .arg(sets.join("report.html"))
-        .arg(orders.join("report.html"))
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&res.stdout);
-    let stderr = String::from_utf8_lossy(&res.stderr);
-    if res.status.code() == Some(77) {
-        eprintln!("playwright not available; skipping browser test");
-        return;
+    // Browsers that have to be there (CI sets both); the others are used
+    // when they are installed.
+    let wanted = std::env::var("RIPPLEDIFF_BROWSERS").unwrap_or_default();
+    for browser in ["chromium", "firefox"] {
+        let res = Command::new("node")
+            .env("BROWSER", browser)
+            .arg(root().join("tests/e2e/report.e2e.mjs"))
+            .arg(checkout.join("report.html"))
+            .arg(checkout.join("analysis.json"))
+            .arg(hostile.join("report.html"))
+            .arg(dir.path())
+            .arg(sets.join("report.html"))
+            .arg(orders.join("report.html"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        if res.status.code() == Some(77) && !wanted.split(',').any(|w| w == browser) {
+            eprintln!("{browser}: {}; skipping the browser test", stdout.trim());
+            continue;
+        }
+        assert!(
+            res.status.success(),
+            "E2E failed in {browser}:\n{stdout}\n{stderr}"
+        );
+        assert!(stdout.contains("E2E PASS"), "{browser}: {stdout}");
     }
-    assert!(res.status.success(), "E2E failed:\n{stdout}\n{stderr}");
-    assert!(stdout.contains("E2E PASS"), "{stdout}");
 }

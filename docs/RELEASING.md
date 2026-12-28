@@ -41,8 +41,7 @@ gh attestation verify ripplediff-*.whl --repo canyoupleasecreateanaccount/Ripple
    `0.6.0`), run `cargo build` (updates `Cargo.lock`), `cd wasm && cargo
    update -p ripplediff`, and `scripts/build-report-assets.sh`.
 2. Give the changelog section the version as its heading (`## 0.6.0`),
-   update the status line in `README.md` and the pinned version in
-   `examples/ci/`. Merge this into `main`.
+   and update the pinned version in `examples/ci/`. Merge this into `main`.
 3. Tag and push:
 
    ```bash
@@ -62,6 +61,18 @@ gh attestation verify ripplediff-*.whl --repo canyoupleasecreateanaccount/Ripple
 A failed run can be rerun from the Actions page; PyPI never accepts the
 same version twice, so a published version is fixed by releasing the next
 one.
+
+## Which number the next version gets
+
+[INTERFACE.md](INTERFACE.md) says what programs can rely on through 1.x.
+
+- **Patch** (`1.0.1`): fixes only. The schemas do not change.
+- **Minor** (`1.1.0`): new options, diagnostics or optional fields. A
+  schema that got fields gets the new number in `schema_version`, and
+  its file is copied to `docs/schema/1.1/` in the release change.
+  `tests/interface.rs` compares the schemas with `docs/schema/1.0/`, which
+  is never edited: that is what 1.0 promised.
+- **Major** (`2.0.0`): anything that INTERFACE.md does not allow.
 
 ## The package
 

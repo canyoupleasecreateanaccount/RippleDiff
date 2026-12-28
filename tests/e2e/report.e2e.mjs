@@ -1,22 +1,29 @@
-// End-to-end test of report.html in Chromium, offline, from file://.
+// End-to-end test of report.html, offline, from file://, in the browser that
+// the environment variable BROWSER names (chromium, firefox).
 // Usage: node report.e2e.mjs <checkout report.html> <checkout analysis.json> <injection report.html> <work dir> <change-sets report.html> <orders report.html>
-// Exit 77 when Playwright is not available (the Rust test treats it as skipped).
+// Exit 77 when Playwright or the browser is not installed (the Rust test
+// treats it as skipped, unless RIPPLEDIFF_BROWSERS asks for the browser).
 import { createRequire } from 'node:module';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import assert from 'node:assert/strict';
 
-let chromium;
+const name = process.env.BROWSER || 'chromium';
+let kind;
 try {
-  ({ chromium } = createRequire(import.meta.url)('playwright'));
+  kind = createRequire(import.meta.url)('playwright')[name];
 } catch {
   console.log('playwright not available');
+  process.exit(77);
+}
+if (name !== 'chromium' && !existsSync(kind.executablePath())) {
+  console.log(`${name} not installed`);
   process.exit(77);
 }
 
 const [checkoutHtml, analysisJson, injectionHtml, work, setsHtml, ordersHtml] = process.argv.slice(2);
 const native = JSON.parse(readFileSync(analysisJson, 'utf8'));
-const browser = await chromium.launch();
+const browser = await kind.launch();
 
 async function open(file) {
   const ctx = await browser.newContext({ viewport: { width: 1500, height: 1100 }, acceptDownloads: true });

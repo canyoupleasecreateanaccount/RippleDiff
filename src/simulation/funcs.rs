@@ -14,6 +14,7 @@ use ruff_python_ast::{Expr, Stmt};
 use ruff_text_size::Ranged;
 
 use super::outside;
+use crate::languages::python::eval::orders::Order;
 use facts::{Facts, Target};
 
 mod code;
@@ -275,6 +276,65 @@ pub fn other_deeds(
             }
             None
         })
+}
+
+/// How only one of two runs with the same result put the items of outside
+/// values in an order (`sorted(rows)`), or each in another one: with one
+/// item that stands for all of them, the results do not show it.
+pub fn orders_differ(
+    b: &[Order],
+    a: &[Order],
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    states: (&State, &State),
+) -> Option<String> {
+    if b.is_empty() && a.is_empty() {
+        return None;
+    }
+    // Not known to be the same: other names tell other values.
+    let alike = |x: &Value, y: &Value| match Cx::new(before, after, states).same(x, y, 0) {
+        Some(same) => same,
+        None => x.to_string() == y.to_string(),
+    };
+    let may_be_same = |x: &Order, y: &Order| {
+        x.how == y.how
+            && x.reverse == y.reverse
+            && alike(&x.item, &y.item)
+            && match (&x.key, &y.key) {
+                (None, None) => true,
+                (Some(k), Some(l)) => alike(k, l),
+                _ => false,
+            }
+    };
+    let only_b = b.iter().find(|x| !a.iter().any(|y| may_be_same(x, y)));
+    let only_a = a.iter().find(|y| !b.iter().any(|x| may_be_same(x, y)));
+    let index = |o: &Order| o.how.starts_with('[');
+    let shown = |o: &Order| {
+        let items = outside::fit(&o.item.to_string()).replace("[*]", "");
+        if index(o) {
+            return format!("{items}{}", o.how);
+        }
+        let key = o.key.as_ref().map(|k| {
+            let k = outside::fit(&k.to_string());
+            format!(", key: {k}")
+        });
+        let reverse = if o.reverse { ", reverse=True" } else { "" };
+        format!("{}({items}{}{reverse})", o.how, key.unwrap_or_default())
+    };
+    match (only_b, only_a) {
+        (Some(x), Some(y)) if index(x) == index(y) => {
+            Some(outside::sides("orders items by", &shown(x), &shown(y)))
+        }
+        (Some(x), _) if !index(x) => Some(format!(
+            "orders items by {} only before the change",
+            shown(x)
+        )),
+        (_, Some(y)) if !index(y) => Some(format!(
+            "orders items by {} only after the change",
+            shown(y)
+        )),
+        _ => None,
+    }
 }
 
 /// What a run did outside the analyzed code: see [`other_deeds`].
@@ -1850,7 +1910,7 @@ impl Cx<'_> {
     fn receiver_same(&mut self, o: &value::Object, p: &value::Object, depth: usize) -> bool {
         let b = self.before.enums();
         let known = |env: &dyn SimEnv, class: &str| env.enums().record_def(class).is_some();
-        let defined_same = |class: &str| same_definition(self.before, self.after, class);
+        let defined_same = |class: &str| self.same_definition(class);
         // A base outside the analyzed code is the same in both versions.
         let base_same = |class: &String| {
             defined_same(class) || !known(self.before, class) && !known(self.after, class)
@@ -2298,11 +2358,7 @@ impl Cx<'_> {
                 if b.modules.contains(full) || a.modules.contains(full) {
                     Name::Ok
                 } else if full.contains('.')
-                    && full.split('.').next().is_some_and(|top| {
-                        b.modules
-                            .iter()
-                            .any(|m| m == top || m.starts_with(&format!("{top}.")))
-                    })
+                    && full.split('.').next().is_some_and(|top| b.has_package(top))
                 {
                     // A name of the analyzed code the index does not know.
                     match self.missing(full) || self.given_by_module(full) {
@@ -2760,9 +2816,15 @@ impl Cx<'_> {
         class.contains('.')
             && [self.before, self.after].iter().all(|env| {
                 let e = env.enums();
-                !e.classes.contains_key(class)
-                    && !e.modules.iter().any(|m| m.split('.').next() == Some(top))
+                !e.classes.contains_key(class) && !e.has_package(top)
             })
+    }
+
+    /// See [`same_definition`].
+    fn same_definition(&self, class: &str) -> bool {
+        (self.facts.defined).get(class.to_owned(), |c| {
+            same_definition(self.before, self.after, c)
+        })
     }
 
     fn class_methods_unchanged(
@@ -2782,7 +2844,7 @@ impl Cx<'_> {
             )));
             return false;
         };
-        if !same_definition(self.before, self.after, class) {
+        if !self.same_definition(class) {
             self.cause = Some(Cause::Changed(format!("the class {class}")));
             return false;
         }

@@ -5254,6 +5254,10 @@ pub fn identical(a: &Value, b: &Value) -> Flow {
         (x, y) if std::mem::discriminant(x) != std::mem::discriminant(y) => {
             Flow::Value(Value::Bool(false))
         }
+        // The same object, whatever names or containers hold it.
+        (Value::Str(x), Value::Str(y)) if Rc::ptr_eq(x, y) => Flow::Value(Value::Bool(true)),
+        (Value::Bytes(x), Value::Bytes(y)) if Rc::ptr_eq(x, y) => Flow::Value(Value::Bool(true)),
+        (Value::Tuple(x), Value::Tuple(y)) if Rc::ptr_eq(x, y) => Flow::Value(Value::Bool(true)),
         // CPython keeps one object for each of these.
         (Value::Int(x), Value::Int(y)) if x == y && (-5..=256).contains(x) => {
             Flow::Value(Value::Bool(true))

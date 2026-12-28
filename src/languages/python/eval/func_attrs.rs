@@ -224,6 +224,27 @@ impl<'s> Interp<'s> {
                     Err(_) if matches!(name, "__name__" | "__qualname__" | "__doc__") => {
                         self.reason = reason;
                     }
+                    // `send.delay` of a task (`@shared_task`), `poll.start` of a
+                    // loop: an attribute of what the outside code made.
+                    Err(text)
+                        if !name.starts_with("__") && self.outside_decorator(&f.symbol, &text) =>
+                    {
+                        self.reason = reason;
+                        let got = match self.made_outside(f) {
+                            Some(Value::Object(o)) => o.grow(name),
+                            _ => return Ok(Some(None)),
+                        };
+                        return Ok(Some(match got {
+                            Some(v) => {
+                                self.external_seen(&v);
+                                Some(v)
+                            }
+                            None => self.unknown(format!(
+                                "attribute .{name} of the function {} is not known",
+                                f.symbol
+                            )),
+                        }));
+                    }
                     Err(_) => kept = false,
                 }
             }
@@ -348,6 +369,58 @@ impl<'s> Interp<'s> {
                 .map(|(k, v)| (Value::str(&k), v))
                 .collect(),
         )))
+    }
+
+    /// [`Interp::made_outside`] of a function such decorators replace, when
+    /// no code sets `name` on it.
+    pub(super) fn asked_outside(&mut self, f: &FuncVal, name: &str, depth: usize) -> R<Val> {
+        if name.starts_with("__")
+            || f.attrs_unknown()
+            || f.attr(name).is_some()
+            || !self.one_function(f)
+            || !self.made_by_others(f)
+            || self.stored_in(&f.symbol, name, None).is_some()
+        {
+            return Ok(None);
+        }
+        let reason = self.reason.clone();
+        let made = self.decorated(&f.symbol, depth)?;
+        self.reason = reason;
+        Ok(match made {
+            Err(text) if self.outside_decorator(&f.symbol, &text) => self.made_outside(f),
+            _ => None,
+        })
+    }
+
+    /// What decorators from outside the analyzed code made of the function
+    /// `f`: an outside value named as the function, which keeps the
+    /// function and the text of its decorators for comparison.
+    fn made_outside(&mut self, f: &FuncVal) -> Val {
+        if let Some(v) = self.external_names.get(&f.symbol) {
+            return Some(v.clone());
+        }
+        let v = self.external(&f.symbol)?;
+        let mut kept = vec![Value::Func(std::rc::Rc::new(FuncVal {
+            symbol: f.symbol.clone(),
+            captured: Vec::new(),
+            bound: None,
+            raw: true,
+            lambda: None,
+            partial: Vec::new(),
+            partial_kwargs: Vec::new(),
+            attrs: Default::default(),
+        }))];
+        if let Some((def, _, module)) = self.snap.function(&f.symbol) {
+            let texts = def.decorator_list.iter().map(|d| &module.text[d.range()]);
+            kept.push(Value::str(&texts.collect::<Vec<_>>().join(" ")));
+        }
+        value::set_opaque_args(&v, kept);
+        self.external_names.insert(f.symbol.clone(), v.clone());
+        self.notes.insert(format!(
+            "what decorators from outside the analyzed code made of {} was taken as a value from outside",
+            f.symbol
+        ));
+        Some(v)
     }
 
     /// Whether decorators make something of the function (or of the method

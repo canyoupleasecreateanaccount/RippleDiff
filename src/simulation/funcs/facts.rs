@@ -45,6 +45,8 @@ pub(super) struct Facts {
     pub(super) aliases: Table<String, bool>,
     /// See [`Cx::bound_from`].
     pub(super) bindings: Table<String, Option<Rc<BothBindings>>>,
+    /// See [`super::same_definition`]: by class.
+    pub(super) defined: Table<String, bool>,
     /// The names a lambda reads in each version, by its container and text.
     pub(super) lambdas: Table<(String, String), Option<Rc<ModuleNames>>>,
 }

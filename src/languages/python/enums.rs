@@ -2514,11 +2514,7 @@ fn environment_bindings(
             let Some(target) = aliases.get(parts[0]) else {
                 return false;
             };
-            !modules.iter().any(|m| {
-                target == m
-                    || target.starts_with(&format!("{m}."))
-                    || m.starts_with(&format!("{target}."))
-            })
+            !is_ours(modules, target)
         };
         match e {
             Expr::NoneLiteral(_)
@@ -3317,6 +3313,21 @@ fn is_auto(expr: &Expr) -> bool {
     }
 }
 
+/// Whether the package `name` has modules in it.
+fn has_inside(modules: &std::collections::BTreeSet<String>, name: &str) -> bool {
+    let inside = format!("{name}.");
+    (modules.range(inside.clone()..).next()).is_some_and(|m| m.starts_with(&inside))
+}
+
+/// Whether `full` is a module, a package with modules in it, or a name in a
+/// module.
+fn is_ours(modules: &std::collections::BTreeSet<String>, full: &str) -> bool {
+    let ends = full.match_indices('.').map(|(at, _)| at);
+    ends.chain([full.len()])
+        .any(|end| modules.contains(&full[..end]))
+        || has_inside(modules, full)
+}
+
 impl EnumIndex {
     /// The digest of the code that gives the module-level name or class
     /// attribute `full` its value at import.
@@ -3772,12 +3783,7 @@ impl EnumIndex {
             })
             .collect();
         for (name, base) in &stars {
-            let inside = index.modules.iter().any(|m| {
-                m == base
-                    || m.starts_with(&format!("{base}."))
-                    || base.starts_with(&format!("{m}."))
-            });
-            if !inside {
+            if !is_ours(&index.modules, base) {
                 index
                     .star_outside
                     .entry(name.clone())
@@ -5820,6 +5826,11 @@ impl EnumIndex {
             found = Some(v);
         }
         found
+    }
+
+    /// Whether the analyzed code has the top-level module or package `top`.
+    pub fn has_package(&self, top: &str) -> bool {
+        self.modules.contains(top) || has_inside(&self.modules, top)
     }
 
     /// The symbol of method `name` for instances of `class` (own class

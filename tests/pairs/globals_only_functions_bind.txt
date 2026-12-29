@@ -1,0 +1,73 @@
+Module names that only functions set.
+=== base m.py
+_c = None
+
+
+def get():
+    global _c
+    if _c is None:
+        _c = {}
+    return _c
+
+
+def put(n: int):
+    get()["a"] = n + 1
+    return get()
+
+
+def late():
+    global _late
+    _late = {}
+
+
+def has(n: int):
+    if "_late" not in globals():
+        late()
+    _late["a"] = n + 1
+    return _late
+
+
+def tried(n: int):
+    try:
+        x = _late
+    except NameError:
+        x = 0
+    return x, n + 1
+=== head m.py
+_c = None
+
+
+def get():
+    global _c
+    if _c is None:
+        _c = {}
+    return _c
+
+
+def put(n: int):
+    get()["a"] = n + 2
+    return get()
+
+
+def late():
+    global _late
+    _late = {}
+
+
+def has(n: int):
+    if "_late" not in globals():
+        late()
+    _late["a"] = n + 2
+    return _late
+
+
+def tried(n: int):
+    try:
+        x = _late
+    except NameError:
+        x = 0
+    return x, n + 2
+=== expect
+m.has: outside_changed output_changed
+m.put: output_changed
+m.tried: output_changed

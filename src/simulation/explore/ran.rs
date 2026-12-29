@@ -23,6 +23,7 @@ pub(super) struct Statements<'a> {
     functions: BTreeSet<&'a str>,
     /// Their numbers, of the old version and of the new one.
     numbers: [BTreeSet<u32>; 2],
+    code: [&'a ChangedCode; 2],
 }
 
 impl<'a> Statements<'a> {
@@ -53,11 +54,17 @@ impl<'a> Statements<'a> {
             own,
             functions,
             numbers,
+            code: [old, new],
         })
     }
 
     pub(super) fn len(&self) -> usize {
         self.numbers.iter().map(BTreeSet::len).sum()
+    }
+
+    /// Whether the statement with this address is number `n` of a version.
+    pub(super) fn is_at(&self, version: usize, n: u32, address: usize) -> bool {
+        self.code[version].number_at(address) == Some(n)
     }
 
     /// Those no case of `cases` with a known outcome came to. Of an entry

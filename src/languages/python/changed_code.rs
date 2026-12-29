@@ -41,14 +41,18 @@ pub struct ChangedCode {
     pub handled: BTreeSet<u32>,
 }
 
-fn address<T>(node: &T) -> usize {
+pub(super) fn address<T>(node: &T) -> usize {
     std::ptr::from_ref(node) as usize
 }
 
 impl ChangedCode {
     /// The number of `node` (a statement or a clause) if it changed.
     pub fn number<T>(&self, node: &T) -> Option<u32> {
-        self.at.get(&address(node)).copied()
+        self.number_at(address(node))
+    }
+
+    pub fn number_at(&self, address: usize) -> Option<u32> {
+        self.at.get(&address).copied()
     }
 
     pub fn is_empty(&self) -> bool {

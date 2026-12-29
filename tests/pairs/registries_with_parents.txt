@@ -1,0 +1,138 @@
+Registries of classes with a parent, used by several modules
+=== base shop/__init__.py
+=== base shop/registry.py
+class Registry:
+    """Shapes and steps by name; a registry tells its parent."""
+
+    def __init__(self, title, above=None):
+        self.title = title if above is None else f"{above.title}/{title}"
+        self.above = above
+        self.known = {}
+
+    def register(self, key=None, needs=()):
+        needs = list(needs)
+
+        def keep(cls):
+            if not isinstance(cls, type):
+                raise TypeError(f"not a class: {cls}")
+            cls.key = key or cls.__name__.lower()
+            setattr(cls, "__needs__", needs)
+            if cls.key in self.known:
+                raise KeyError(cls.key)
+            self.known[cls.key] = cls
+            if self.above is not None:
+                self.above.register(key, needs)(cls)
+            return cls
+
+        return keep
+
+
+ALL = Registry("all")
+=== base shop/steps/__init__.py
+from shop.registry import ALL, Registry
+
+STEPS = Registry("steps", above=ALL)
+=== base shop/steps/discount.py
+from . import STEPS
+
+
+@STEPS.register("discount", needs=["price"])
+class Discount:
+    def __init__(self, rate=10):
+        self.rate = rate
+
+    def apply(self, price):
+        return price - self.rate + 1
+
+    def label(self, text):
+        return text.upper() if self.key == "discount" else text
+
+
+def needs(step: Discount):
+    return len(step.__needs__) + 1
+=== base shop/steps/tax.py
+from shop.steps import STEPS
+
+
+@STEPS.register()
+class Tax:
+    def apply(self, price):
+        return price * 2 + 1
+=== base shop/shapes.py
+from shop.registry import ALL
+
+
+@ALL.register("box")
+class Box:
+    pass
+=== head shop/__init__.py
+=== head shop/registry.py
+class Registry:
+    """Shapes and steps by name; a registry tells its parent."""
+
+    def __init__(self, title, above=None):
+        self.title = title if above is None else f"{above.title}/{title}"
+        self.above = above
+        self.known = {}
+
+    def register(self, key=None, needs=()):
+        needs = list(needs)
+
+        def keep(cls):
+            if not isinstance(cls, type):
+                raise TypeError(f"not a class: {cls}")
+            cls.key = key or cls.__name__.lower()
+            setattr(cls, "__needs__", needs)
+            if cls.key in self.known:
+                raise KeyError(cls.key)
+            self.known[cls.key] = cls
+            if self.above is not None:
+                self.above.register(key, needs)(cls)
+            return cls
+
+        return keep
+
+
+ALL = Registry("all")
+=== head shop/steps/__init__.py
+from shop.registry import ALL, Registry
+
+STEPS = Registry("steps", above=ALL)
+=== head shop/steps/discount.py
+from . import STEPS
+
+
+@STEPS.register("discount", needs=["price"])
+class Discount:
+    def __init__(self, rate=10):
+        self.rate = rate
+
+    def apply(self, price):
+        return price - self.rate + 2
+
+    def label(self, text):
+        return text.lower() if self.key == "discount" else text
+
+
+def needs(step: Discount):
+    return len(step.__needs__) + 2
+=== head shop/steps/tax.py
+from shop.steps import STEPS
+
+
+@STEPS.register()
+class Tax:
+    def apply(self, price):
+        return price * 2 + 2
+=== head shop/shapes.py
+from shop.registry import ALL
+
+
+@ALL.register("box")
+class Box:
+    pass
+=== expect
+shop.steps.discount.Discount.apply: output_changed
+shop.steps.discount.Discount.label: same output_changed
+shop.steps.discount.needs: output_changed
+shop.steps.tax.Tax.apply: output_changed

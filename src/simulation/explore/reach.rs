@@ -7,18 +7,22 @@
 //! depends on what one is, the case answers the question itself.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use anyhow::Result;
 
 use super::ran::{Statements, fails_alike, is_known};
+use super::towards::{Answers, Towards};
 use super::{
     Exploration, ExploreOptions, SPENT, SimEnv, counts_of, explore_rounds, extend_share,
     past_deadline, share_used_up,
 };
-use super::{MethodKind, method_kind, objects, places};
+use super::{MethodKind, beside_share, explore_round, method_kind, objects, places};
+use crate::languages::python::eval::endless::is_interrupt;
 use crate::languages::python::eval::raising::raised_by;
 use crate::languages::python::eval::{HAS_ITEMS, SECOND_ITEM, SET_BEFORE, environ, second_item};
 use crate::languages::python::value::Value;
+use crate::languages::python::way::{Following, Way};
 use crate::model::ExploreCase;
 
 /// Cases added at most, and of them for one statement.
@@ -26,19 +30,24 @@ const ADDED: usize = 24;
 const EACH: usize = 6;
 
 /// Whether Explore tries all values of the type anyway.
-pub(super) fn finite(ty: Option<&str>) -> bool {
+pub(super) fn finite(ty: Option<&str>, towards: Option<&Towards>) -> bool {
     ty.is_some_and(|t| {
         let t = t.strip_prefix("optional:").unwrap_or(t);
+        let is = |kinds: [&str; 2]| kinds.iter().any(|k| t.starts_with(k));
         t == "bool"
-            || ["enum:", "literal:", "object:", "record:"]
-                .iter()
-                .any(|p| t.starts_with(p))
+            || is(["enum:", "literal:"])
+            || is(["object:", "record:"]) && towards.is_none_or(Towards::builds_objects)
     })
 }
 
 /// The work left for the cases of this module when the function used up its
 /// share before (see [`super::set_share`]).
 const FOR_THE_CHANGE: u64 = 100_000;
+
+/// Statements Explore looks for a way to in one turn, and the work a turn may
+/// take.
+const WAYS: usize = 6;
+const FOR_A_WAY: u64 = 50_000;
 
 /// Cases of a round that is there for the few of them that come to a line
 /// no other did.
@@ -56,7 +65,7 @@ pub(super) fn makes_raise(question: &str) -> bool {
 
 /// Whether `question` is one only a stub answers: a run does not ask it.
 pub(super) fn is_given(question: &str) -> bool {
-    makes_raise(question) || question.ends_with(SECOND_ITEM)
+    makes_raise(question) || is_interrupt(question) || question.ends_with(SECOND_ITEM)
 }
 
 /// Rounds that set more variables of the environment, and variables set one
@@ -125,7 +134,8 @@ pub(super) fn the_change(
         }
     };
     note(&best.cases, false, false);
-    let left = with_variables(before, after, best, options, &statements, left)?;
+    with_variables(before, after, best, options, &statements, left)?;
+    let left = statements.left_by(&best.cases);
     if left.iter().chain(&failing).all(BTreeSet::is_empty) {
         return Ok(());
     }
@@ -159,13 +169,7 @@ pub(super) fn the_change(
             wanted.extend(failing);
         }
         let mut came = these(ended, &wanted, EACH);
-        let mut missing = left.clone();
-        for case in &came {
-            for (missing, ran) in missing.iter_mut().zip(&case.changed_ran) {
-                missing.retain(|n| !ran.contains(n));
-            }
-        }
-        came.extend(these(failed, &missing, EACH));
+        came.extend(these(failed, &still_left(&left, &came), EACH));
         if came.is_empty() {
             continue;
         }
@@ -194,11 +198,141 @@ pub(super) fn the_change(
         best.counts = counts_of(&best.cases);
         break;
     }
+    with_a_way(before, after, best, options, &statements)?;
     with_heirs(before, after, best, options, &statements)?;
     with_state(before, after, best, options, &statements)?;
     with_two_items(before, after, best, options, &statements, looped)?;
     raised(before, after, best, options, &statements, raises)?;
     told_apart(before, after, best, options, &statements, followed)
+}
+
+/// The statements in `left` that no case of `came` ran.
+fn still_left(left: &[BTreeSet<u32>; 2], came: &[ExploreCase]) -> [BTreeSet<u32>; 2] {
+    let mut left = left.clone();
+    for case in came {
+        for (left, ran) in left.iter_mut().zip(&case.changed_ran) {
+            left.retain(|n| !ran.contains(n));
+        }
+    }
+    left
+}
+
+/// Looks for answers to the questions about values from outside that lead
+/// to the statements no case came to, one statement after the other (see
+/// [`Towards`]), and adds the cases that came there.
+fn with_a_way(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+    statements: &Statements<'_>,
+) -> Result<()> {
+    let entry = best.entry.clone();
+    let method = before.is_method(&entry) || after.is_method(&entry);
+    let mut known = Answers::new();
+    let (mut added, mut set) = (0, BTreeSet::new());
+    // What a constructor and the modules leave, what other code has set for
+    // the function itself, and for what it calls.
+    let state = |own| places::state(&entry, &[after, before], own);
+    let mut last = BTreeSet::from([String::new()]);
+    // Then once more with inputs of the classes of the analyzed code that
+    // stand for any value too.
+    let mut classes = false;
+    for (own, build) in [
+        (None, true),
+        (None, false),
+        (Some(true), true),
+        (Some(false), true),
+        (Some(false), false),
+    ] {
+        let places = own.map(state).unwrap_or_default();
+        if own.is_some() && places.is_empty() || build && places == last || !build && !classes {
+            continue;
+        }
+        let mut tried: BTreeSet<(usize, u32)> = BTreeSet::new();
+        // Statements no run came to the end of the way over.
+        let mut stuck: BTreeSet<usize> = BTreeSet::new();
+        beside_share(FOR_A_WAY, || {
+            while tried.len() < WAYS && !past_deadline() && !share_used_up() {
+                let left = statements.left_by(&best.cases);
+                let next = [(1, after), (0, before)].into_iter().find_map(|(v, env)| {
+                    let (def, ..) = env.function(&entry)?;
+                    left[v].iter().find_map(|&n| {
+                        let way = (!tried.contains(&(v, n)))
+                            .then(|| Way::to(def, &|node| statements.is_at(v, n, node)))??;
+                        (!stuck.iter().any(|&s| way.passes(s))).then_some((v, n, way))
+                    })
+                });
+                let Some((version, n, way)) = next else {
+                    break;
+                };
+                tried.insert((version, n));
+                let way = Rc::new(way);
+                for unfinished in [false, true] {
+                    if unfinished && !method {
+                        break;
+                    }
+                    SPENT.with(|s| s.set(0));
+                    let towards = Towards::new(way.clone(), version, known.clone(), build);
+                    let there = ExploreOptions {
+                        any_inputs: true,
+                        untyped_as_objects: true,
+                        unfinished,
+                        preferred: &[],
+                        towards: Some(&towards),
+                        places: own.map(|_| &places).or(options.places),
+                        ..*options
+                    };
+                    let next = {
+                        let _following = Following::new(way.clone());
+                        let (mut found, mut held) = (Vec::new(), Vec::new());
+                        let none = BTreeSet::new();
+                        explore_round(
+                            before,
+                            after,
+                            &entry,
+                            &there,
+                            &none,
+                            &[],
+                            &mut found,
+                            &mut held,
+                        )?
+                    };
+                    classes |= towards.has_objects();
+                    let (failed, ended): (Vec<_>, Vec<_>) =
+                        next.cases.into_iter().partition(fails_alike);
+                    let mut came = these(ended, &left, EACH);
+                    came.extend(these(failed, &still_left(&left, &came), EACH));
+                    if !came.is_empty() {
+                        known = towards.found();
+                        added += came.len();
+                        let given = came.iter().flat_map(|c| c.stubs.keys());
+                        set.extend(
+                            given.filter_map(|k| Some(k.strip_suffix(SET_BEFORE)?.to_owned())),
+                        );
+                        best.cases.extend(came);
+                        break;
+                    }
+                    // The constructor of `self` failed, or not.
+                    if towards.furthest() > 0 {
+                        stuck.extend(towards.stuck_at());
+                        break;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })?;
+        last = places;
+    }
+    if added > 0 {
+        let set = Vec::from_iter(set).join(", ");
+        best.notes.push(format!(
+            "a changed line lies behind conditions on values from outside the analyzed code{}; {added} case(s) with the answers that lead there were added",
+            if set.is_empty() { set } else { format!(" and on what other code has set ({set})") }
+        ));
+        best.counts = counts_of(&best.cases);
+    }
+    Ok(())
 }
 
 /// The outside values the code loops over, and `cases` gave an item.

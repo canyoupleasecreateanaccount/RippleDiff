@@ -278,6 +278,8 @@ impl<'s> Interp<'s> {
         };
         let msg = String::new();
         self.user_raise = Some((class.to_owned(), msg.clone(), Some(object)));
+        // What the runs did until then is compared.
+        self.code_raise = Some((class.to_owned(), msg.clone()));
         Abort::Raise {
             exc: class.to_owned(),
             msg,

@@ -920,7 +920,9 @@ impl SideOutcome {
                 lookups: Vec::new(),
                 none_place: None,
                 changed_ran: Default::default(),
+                on_way: Default::default(),
                 may_raise: Default::default(),
+                interrupted: Default::default(),
                 not_set: Default::default(),
                 followed: false,
                 facts: Vec::new(),
@@ -963,6 +965,10 @@ const ANSWER_REST: &str = "?";
 /// The stub that has a run ask about each of the first few calls at one
 /// place apart (see `Interp::answer_apart`). Of Explore, too.
 const ASK_APART: &str = "?#";
+
+/// The stub that has a run interrupt every loop that ends only from outside
+/// (see `eval::endless`). Of Explore, too.
+const INTERRUPT_LOOPS: &str = "?while";
 
 /// One version's run. A panic inside the evaluator costs this side only:
 /// everything the run built is dropped by the unwinding, and the next run
@@ -1058,6 +1064,7 @@ fn run_side_unguarded(
         _ => None,
     };
     let apart = stubs_map.remove(ASK_APART).is_some();
+    let interrupt = stubs_map.remove(INTERRUPT_LOOPS).is_some();
     let mut diagnostics = Vec::new();
     let mut stubs: HashMap<String, Value> = HashMap::default();
     for (k, v) in stubs_map {
@@ -1085,7 +1092,9 @@ fn run_side_unguarded(
                 lookups: Vec::new(),
                 none_place: None,
                 changed_ran: Default::default(),
+                on_way: Default::default(),
                 may_raise: Default::default(),
+                interrupted: Default::default(),
                 not_set: Default::default(),
                 followed: false,
                 facts: Vec::new(),
@@ -1161,11 +1170,11 @@ fn run_side_unguarded(
                     )
                 }
                 None => {
-                    diagnostics.push(format!("no input for required parameter '{name}'"));
+                    diagnostics.push(format!("{} '{name}'", eval::NO_INPUT));
                     (
                         None,
                         eval::Provenance::Input,
-                        Some(format!("no input for required parameter '{name}'")),
+                        Some(format!("{} '{name}'", eval::NO_INPUT)),
                     )
                 }
             },
@@ -1268,6 +1277,9 @@ fn run_side_unguarded(
     }
     if apart {
         interp.answer_apart();
+    }
+    if interrupt {
+        interp.interrupt_loops();
     }
     if let Some((same, keep)) = unchanged {
         interp = interp.unchanged(std::rc::Rc::new(same), keep);
@@ -1555,7 +1567,9 @@ fn run_side_unguarded(
             lookups: out.lookups.clone(),
             none_place: out.none_place.clone(),
             changed_ran: std::mem::take(&mut out.changed_ran),
+            on_way: std::mem::take(&mut out.on_way),
             may_raise: std::mem::take(&mut out.may_raise),
+            interrupted: std::mem::take(&mut out.interrupted),
             not_set: std::mem::take(&mut out.not_set),
             followed: out.followed,
             facts: out.facts.clone(),

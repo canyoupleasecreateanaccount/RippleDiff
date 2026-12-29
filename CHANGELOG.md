@@ -41,6 +41,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - `Model.model_validate(d)` and `Model.parse_obj(d)` of pydantic models of the repository.
   - The `TypeError` of `str` and `datetime` methods called with an argument of a wrong kind or with too many, and the `LookupError` of an unknown encoding.
   - Objects that hold themselves (`self.references = {self}`): comparing them, or containers with them, ended the run of the function with UNKNOWN.
+  - Classes registered by an object of another module (`@MODELS.register("resnet")` with `MODELS = Registry("models", parent=ALL)`), also when what the registry holds then is not known: only the attributes its decorator sets are values from outside. Every method of such classes was UNKNOWN.
   - Class attributes that a subclass in another module adds to (`__init_subclass__` that registers plugins), read while the classes in between are made.
   - A name that nothing defines, read in a method of a class inside a class: `NameError`.
   - Classes that derive from a class outside the repository: a call of an inherited method (`self.run_server(port=8000)`, `super().run(...)`) and the constructor's arguments are calls outside, compared between the versions; `panel["title"]`, `len(panel)` and items set and deleted go to the base.
@@ -78,7 +79,8 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - Texts that the code reads as dates (`datetime.strptime(text, "%d.%m.%Y")`) are dates in that format, one of them a leap day, or a text that does not fit. An input used as a date (`day.replace(day=1).isoformat()`) is one.
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
 - More changed lines are reached. Explore now also:
-  - gives attributes and module names that other code sets later (`self._session = None`, `HANDLERS = {}`) a value that stands for any (`"app.db.Pool._session (set before)"` in a scenario);
+  - looks for the way to a line behind many conditions on outside values: it follows how far a run comes and gives another answer to the question that turned it away;
+  - gives attributes and module names that other code sets later (`self._session = None`, `HANDLERS = {}`, `self.session.cookie` of an object the constructor made) a value that stands for any (`"app.db.Pool._session (set before)"` in a scenario);
   - gives a loop over outside rows a second item, when the changed line needs an earlier one (`"?db.rows()#1 has a second item": true`);
   - runs a method on objects of derived classes when its own class leaves a hook empty;
   - makes the body of a `with` raise what a changed `except` of the context manager catches (`"?with app.db.session() raises ValueError": true`);
@@ -87,6 +89,9 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ### Changed
 
+  - gives `None` to inputs and fields that the code compares with `None`, whatever their annotation says;
+  - leaves out an argument that a decorator of the repository gives (`func(connect(), *args, **kwargs)`): such functions failed with `got multiple values for argument` in every case.
+- Loops that only something outside stops (`while True:` around `time.sleep(5)`, `while self.running:`) are run: Explore interrupts them in their third pass and compares what both versions did until then. They were UNKNOWN after using up the steps of a run, and took the longest. A scenario does the same with the stub `"?while in app.monitor is interrupted": true`.
 - Packages installed in the repository (`site-packages`, `dist-packages`, `node_modules`, a directory with a `pyvenv.cfg`) are not analyzed: they are not the project's code. The report names them (RD002), and is partial when a file in them changed. `--source-root` with a directory in them analyzes it. On a repository with a committed virtual environment a run went from 197 s to under a second.
 
 - The schema of `analysis.json` is 1.0, and so is the version of scenario files (`"scenario_version": "1.0"`); files that say `0.1` are read as before.

@@ -1,0 +1,190 @@
+x
+=== base m.py
+import asyncio
+import queue
+import time
+import requests
+
+
+def monitor(log, limit):
+    while True:
+        used = requests.get("http://localhost/load").json()
+        if used > limit:
+            log.warning("high")
+        time.sleep(5)
+
+
+async def handle(socket, seen):
+    while True:
+        try:
+            topic, body = await socket.recv_multipart()
+            if topic == b"block":
+                seen.append(body)
+        except asyncio.CancelledError:
+            socket.close()
+            raise
+        except Exception as error:
+            print(error)
+
+
+class Worker:
+    def __init__(self, jobs):
+        self.jobs = jobs
+        self.running = True
+        self.done = 0
+
+    def run(self):
+        while self.running:
+            try:
+                job = self.jobs.get(timeout=1)
+            except queue.Empty:
+                continue
+            if job.skipped:
+                continue
+            job.start()
+            self.done += 1
+
+    def stop(self):
+        self.running = False
+
+
+def until_interrupted(client):
+    sent = 0
+    try:
+        while True:
+            client.send(sent)
+            sent += 1
+    except KeyboardInterrupt:
+        client.close()
+    return sent
+
+
+def waits(path, once):
+    while True:
+        if once:
+            break
+        time.sleep(1)
+    return path
+
+
+def poll(client, name):
+    while True:
+        state = client.state(name)
+        if state == "ready":
+            return state
+        if state == "failed":
+            raise RuntimeError(name)
+        time.sleep(1)
+
+
+def only_named(log):
+    while True:
+        line = log.readline()
+        print(line)
+
+
+def digits(n):
+    out = []
+    while n:
+        out.append(n % 10)
+        n = n // 10
+    return out
+=== head m.py
+import asyncio
+import queue
+import time
+import requests
+
+
+def monitor(log, limit):
+    while True:
+        used = requests.get("http://localhost/load").json()
+        if used > limit:
+            log.error("high")
+        time.sleep(5)
+
+
+async def handle(socket, seen):
+    while True:
+        try:
+            topic, body = await socket.recv_multipart()
+            if topic == b"block":
+                seen.insert(0, body)
+        except asyncio.CancelledError:
+            socket.close()
+            raise
+        except Exception as error:
+            print(error)
+
+
+class Worker:
+    def __init__(self, jobs):
+        self.jobs = jobs
+        self.running = True
+        self.done = 0
+
+    def run(self):
+        while self.running:
+            try:
+                job = self.jobs.get(timeout=1)
+            except queue.Empty:
+                continue
+            if job.skipped:
+                continue
+            job.start(now=True)
+            self.done += 1
+
+    def stop(self):
+        self.running = False
+
+
+def until_interrupted(client):
+    sent = 0
+    try:
+        while True:
+            client.send(sent)
+            sent += 1
+    except KeyboardInterrupt:
+        client.close()
+    return sent + 1
+
+
+def waits(path, once):
+    while True:
+        if once:
+            break
+        time.sleep(2)
+    return path
+
+
+def poll(client, name):
+    while True:
+        state = client.state(name)
+        if state == "ready":
+            return state
+        if state == "failed":
+            return None
+        time.sleep(1)
+
+
+def only_named(log):
+    while True:
+        line = log.readline()
+        print(line, end="")
+
+
+def digits(n):
+    out = []
+    while n:
+        out.append(n % 10)
+        n = n // 10
+    return out[::-1]
+=== expect
+m.Worker.run: same_error outside_changed
+m.digits: same output_changed unknown
+m.handle: same_error output_changed
+m.monitor: same_error outside_changed
+m.only_named: same_error
+m.poll: same error_changed
+m.until_interrupted: output_changed
+m.waits: same same_error

@@ -633,12 +633,19 @@ pub struct SideRun {
     /// `changed_code::ChangedCode`.
     #[serde(skip)]
     pub changed_ran: std::collections::BTreeSet<u32>,
+    /// How far the run came on the way to a statement Explore looks for.
+    #[serde(skip)]
+    pub on_way: crate::languages::python::way::Progress,
     /// Outside calls made where a changed `except` clause catches what they
     /// raise, as the questions that make them raise it
     /// (`?requests.get()#1 raises requests.Timeout`), in the order of the
     /// calls.
     #[serde(skip)]
     pub may_raise: Vec<String>,
+    /// Stubs of the loops without an end the run interrupted (only when
+    /// exploration asks for it).
+    #[serde(skip)]
+    pub interrupted: std::collections::BTreeSet<String>,
     /// Variables of the environment the run read and did not find.
     #[serde(skip)]
     pub not_set: Vec<String>,

@@ -105,7 +105,9 @@ finish, 89.2% complete, 4.2% UNKNOWN, half within 6.6 s and 90% within
       found is fixed or named in the limitations.
 - [ ] In every field, not only on average: at least 60% of the reports
       complete and at most 15% of the cases UNKNOWN.
-- [ ] Half of the runs take at most 10 s, 90% at most 60 s.
+- [x] Half of the runs take at most 10 s, 90% at most 60 s: on a quiet
+      machine half take 2.1 s and 90% 22 s (150 pull requests of part 4;
+      with three runs at once and builds next to them 6.6 s and 70 s).
 - [ ] The fuzzers find nothing: 1,000 seeds of `scripts/fuzz/gen.py` and
       20,000 programs of `scripts/fuzz/flows.py`.
 

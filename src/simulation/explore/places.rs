@@ -6,7 +6,7 @@
 //! what the code stores there is tried instead.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprContext, Stmt, StmtFunctionDef};
@@ -151,14 +151,14 @@ pub(super) fn state(entry: &str, envs: &[&dyn SimEnv], own: bool) -> BTreeSet<St
             continue;
         };
         if let Some(MethodKind::Instance(class)) = method_kind(*env, entry) {
-            let read = match own {
-                true => (receiver::field_accesses(def, ExprContext::Load).unwrap_or_default())
-                    .into_keys()
-                    .collect(),
-                false => READS.with(|r| r.borrow().clone()),
-            };
-            let places = read.into_iter().map(|name| format!("{class}.{name}"));
-            out.extend(places.filter(|place| changes(*env, place)));
+            if own {
+                let read = receiver::field_accesses(def, ExprContext::Load);
+                let read = read.unwrap_or_default().into_keys();
+                let places = read.map(|name| format!("{class}.{name}"));
+                out.extend(places.filter(|place| changes(*env, place)));
+            } else {
+                out.extend(read_of(*env, &class, &reached(*env, entry)));
+            }
         }
         let functions = match own {
             true => vec![entry.to_owned()],
@@ -193,6 +193,163 @@ pub(super) fn state(entry: &str, envs: &[&dyn SimEnv], own: bool) -> BTreeSet<St
     places
 }
 
+/// The attributes that `functions` read of an object of `class`, or of one
+/// its constructor makes for it (`self.session = Session()`), and that need
+/// not hold what the constructors leave there.
+fn read_of(env: &dyn SimEnv, class: &str, functions: &[String]) -> Vec<String> {
+    let index = env.enums();
+    let of = |function: &String| match method_kind(env, function) {
+        Some(MethodKind::Instance(owner)) => Some(owner),
+        _ => None,
+    };
+    let is = |class: &str, owner: &str| {
+        class == owner || (index.line_of(class)).is_some_and(|line| line.contains(&owner))
+    };
+    // The class of the object an attribute of `class` holds.
+    let mut held: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut out: Vec<String> = Vec::new();
+    let mut later: Vec<(String, String)> = Vec::new();
+    for function in functions {
+        let Some((owner, (def, ..))) = of(function).zip(env.function(function)) else {
+            continue;
+        };
+        if !is(class, &owner) {
+            later.push((owner, function.clone()));
+            continue;
+        }
+        for chain in Chains::of(def) {
+            let place = format!("{class}.{}", chain[0]);
+            if changes(env, &place) {
+                out.push(place);
+                continue;
+            }
+            let of_held = (held.entry(chain[0].clone())).or_insert_with(|| made_for(env, &place));
+            let (Some(of_held), Some(name)) = (of_held, chain.get(1)) else {
+                continue;
+            };
+            match index.find_method(of_held, name) {
+                // A property, or a method the call graph has.
+                Some((method, _)) => later.push((of_held.clone(), method)),
+                None => out.extend(set_by_others(env, function, of_held, name)),
+            }
+        }
+    }
+    for (owner, function) in later {
+        let holds = held.values().flatten().find(|held| is(held, &owner));
+        if let (Some(held), Some((def, ..))) = (holds, env.function(&function)) {
+            for chain in Chains::of(def) {
+                out.extend(set_by_others(env, &function, held, &chain[0]));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    out.retain(|place| seen.insert(place.clone()));
+    out
+}
+
+/// The attribute `name` of an object of `class`, when code sets it after
+/// the constructor: a method of the class, or the module `function` or the
+/// class is in.
+fn set_by_others(env: &dyn SimEnv, function: &str, class: &str, name: &str) -> Option<String> {
+    let place = format!("{class}.{name}");
+    let index = env.enums();
+    if name.starts_with("__") || index.find_method(class, name).is_some() {
+        return None;
+    }
+    let of_class = index.record_def(class).map(|r| r.module.as_str());
+    let is_set = |module: Option<&str>| {
+        module.and_then(|m| env.parsed_module(m)).is_some_and(|m| {
+            let set = m.names.attributes_set.get_or_init(|| {
+                let mut found = AttributesSet::default();
+                found.visit_body(&m.ast.body);
+                found.0
+            });
+            set.contains(name)
+        })
+    };
+    (changes(env, &place) || is_set(of_class) || is_set(env.module_of(function))).then_some(place)
+}
+
+/// The class of the object that a constructor makes for the attribute
+/// `place`, or takes from a module: `self.session = Session()`,
+/// `= Session.load()`, `= the_session`.
+fn made_for(env: &dyn SimEnv, place: &str) -> Option<String> {
+    let index = env.enums();
+    let mut classes = stores(env, place).into_iter().map(|s| {
+        let value = s.value?;
+        let Expr::Call(call) = value else {
+            let name = dotted(value)?;
+            let full = index.resolve(&s.module, &name);
+            let full = full.unwrap_or_else(|| format!("{}.{}", s.module, name.join(".")));
+            return Some(index.module_objects.get(&full)?.class.to_string());
+        };
+        let full = index.resolve(&s.module, &dotted(&call.func)?)?;
+        if index.record_def(&full).is_some() {
+            return Some(full);
+        }
+        let (class, name) = full.rsplit_once('.')?;
+        (index.record_def(class).is_some() && index.find_method(class, name).is_some())
+            .then(|| class.to_owned())
+    });
+    let first = classes.next()??;
+    classes.all(|c| c.as_ref() == Some(&first)).then_some(first)
+}
+
+/// The attributes statements set on objects, but for `self.x = ...`.
+#[derive(Default)]
+struct AttributesSet(crate::fast::HashSet<String>);
+
+impl<'e> Visitor<'e> for AttributesSet {
+    fn visit_expr(&mut self, expr: &'e Expr) {
+        if let Expr::Attribute(a) = expr
+            && a.ctx == ExprContext::Store
+            && !matches!(&*a.value, Expr::Name(n) if n.id.as_str() == "self")
+        {
+            self.0.insert(a.attr.id.to_string());
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// What a method reads of its object: `["session", "user"]` for
+/// `self.session.user.name`, in order.
+struct Chains<'e> {
+    receiver: &'e str,
+    found: Vec<Vec<String>>,
+}
+
+impl<'e> Chains<'e> {
+    fn of(def: &'e StmtFunctionDef) -> Vec<Vec<String>> {
+        let p = &def.parameters;
+        let Some(me) = p.posonlyargs.iter().chain(&p.args).next() else {
+            return Vec::new();
+        };
+        let mut chains = Chains {
+            receiver: me.parameter.name.id.as_str(),
+            found: Vec::new(),
+        };
+        chains.visit_body(&def.body);
+        chains.found
+    }
+}
+
+impl<'e> Visitor<'e> for Chains<'e> {
+    fn visit_expr(&mut self, expr: &'e Expr) {
+        if let Some(parts) = dotted(expr)
+            && let [me, names @ ..] = parts.as_slice()
+            && *me == self.receiver
+            && !names.is_empty()
+        {
+            let names = names.iter().take(2).map(|n| (*n).to_owned()).collect();
+            if !self.found.contains(&names) {
+                self.found.push(names);
+            }
+            return;
+        }
+        walk_expr(self, expr);
+    }
+}
+
 /// `entry` and the functions it calls, nearest first.
 fn reached(env: &dyn SimEnv, entry: &str) -> Vec<String> {
     const LOOKED_AT: usize = 40;
@@ -216,13 +373,26 @@ fn reached(env: &dyn SimEnv, entry: &str) -> Vec<String> {
 
 /// The attributes the constructor of `class` leaves to other code to fill.
 fn filled_by_others(env: &dyn SimEnv, class: &str) -> Vec<String> {
-    let init = env.enums().find_method(class, "__init__");
-    let def = init.and_then(|(symbol, _)| env.function(&symbol));
-    let set = def.and_then(|(def, ..)| receiver::field_accesses(def, ExprContext::Store));
-    (set.unwrap_or_default().into_keys())
-        .map(|name| format!("{class}.{name}"))
-        .filter(|place| changes(env, place))
-        .collect()
+    // Those of the objects it makes or takes from a module too.
+    const DEEP: usize = 3;
+    let mut out = Vec::new();
+    let mut classes = vec![class.to_owned()];
+    let mut at = 0;
+    while let Some(class) = classes.get(at).filter(|_| at < DEEP).cloned() {
+        at += 1;
+        let init = env.enums().find_method(&class, "__init__");
+        let def = init.and_then(|(symbol, _)| env.function(&symbol));
+        let set = def.and_then(|(def, ..)| receiver::field_accesses(def, ExprContext::Store));
+        for name in set.unwrap_or_default().into_keys() {
+            let place = format!("{class}.{name}");
+            if changes(env, &place) {
+                out.push(place);
+            } else if let Some(held) = made_for(env, &place).filter(|c| !classes.contains(c)) {
+                classes.push(held);
+            }
+        }
+    }
+    out
 }
 
 /// Whether the attribute `place` may hold something else by the time
@@ -248,7 +418,9 @@ fn changes(env: &dyn SimEnv, place: &str) -> bool {
             // The entry too: it may have been called before.
             false => true,
         }
-    })
+    }) || all
+        .iter()
+        .all(|s| s.value.is_some_and(Expr::is_none_literal_expr))
 }
 
 /// The same of the name `full` of a module.

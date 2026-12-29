@@ -40,5 +40,5 @@ def drain(queue, size: int, mode: str):
         if mode == "none" and size > 4:
             return out + 1
 === expect
-m.drain: output_changed unknown
+m.drain: same_error output_changed branch_changed error_changed
 m.wait: output_changed

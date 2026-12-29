@@ -1,0 +1,112 @@
+Parameters that a decorator of the code gives: callers leave them out.
+=== base m.py
+import functools
+import db
+def with_session(func):
+    @functools.wraps(func)
+    def inner(*args, **kwargs):
+        with db.session() as session:
+            return func(session, *args, **kwargs)
+    return inner
+def with_table(func):
+    def make(self, *args, **kwargs):
+        env = None
+        if not self.db.exists(self.name):
+            env = self.db.create(self.name)
+        return func(self, env=env, *args, **kwargs)
+    return make
+@with_session
+def rename(session, key, name):
+    row = session.get(key)
+    if row is None:
+        return False
+    row.name = name
+    return True
+class Store:
+    def __init__(self, db, name):
+        self.db = db
+        self.name = name
+    @with_table
+    def write(self, doc, check=True, env=None):
+        env = env or self.db.open()
+        env.put(doc["id"], doc)
+        return doc["id"]
+def count(session, table):
+    return session.count(table)
+def positional(func):
+    def inner(*args):
+        return func(db.current(), *args)
+    return inner
+@positional
+def total(user, rows, limit):
+    if user.blocked:
+        return 0
+    return sum(rows[:limit])
+def keyword_only(func):
+    def inner(*args, **kwargs):
+        return func(*args, now=db.now(), **kwargs)
+    return inner
+@keyword_only
+def age(born, *, now):
+    if born is None:
+        return None
+    return now.year - born.year
+=== head m.py
+import functools
+import db
+def with_session(func):
+    @functools.wraps(func)
+    def inner(*args, **kwargs):
+        with db.session() as session:
+            return func(session, *args, **kwargs)
+    return inner
+def with_table(func):
+    def make(self, *args, **kwargs):
+        env = None
+        if not self.db.exists(self.name):
+            env = self.db.create(self.name)
+        return func(self, env=env, *args, **kwargs)
+    return make
+@with_session
+def rename(session, key, name):
+    row = session.get(key)
+    if row is None:
+        return False
+    row.name = name.strip()
+    return True
+class Store:
+    def __init__(self, db, name):
+        self.db = db
+        self.name = name
+    @with_table
+    def write(self, doc, check=True, env=None):
+        env = env or self.db.open()
+        env.put(doc["id"], doc, check)
+        return doc["id"]
+@with_session
+def count(session, table):
+    return session.count(table)
+def positional(func):
+    def inner(*args):
+        return func(db.current(), *args)
+    return inner
+@positional
+def total(user, rows, limit):
+    if user.blocked:
+        return -1
+    return sum(rows[:limit])
+def keyword_only(func):
+    def inner(*args, **kwargs):
+        return func(*args, now=db.now(), **kwargs)
+    return inner
+@keyword_only
+def age(born, *, now):
+    if born is None:
+        return None
+    return now.year - born.year + 1
+=== expect
+m.Store.write: same_error outside_changed
+m.age: same output_changed
+m.count: branch_changed error_changed
+m.rename: same outside_changed
+m.total: same same_error output_changed

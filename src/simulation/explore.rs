@@ -51,13 +51,16 @@ type Parameter = (String, Option<String>, Option<Value>);
 
 mod sampling;
 mod sided;
+use nones::Nones;
 use sampling::combinations;
 
 mod date_texts;
+mod handed;
 mod json_texts;
 mod lookups;
 mod named;
 mod nested;
+mod nones;
 pub(super) mod objects;
 mod places;
 pub mod ran;
@@ -66,6 +69,7 @@ mod receiver;
 mod regex_texts;
 pub mod samples;
 mod tables;
+mod towards;
 mod unbuilt;
 
 pub const DEFAULT_MAX_CASES: usize = 64;
@@ -1902,6 +1906,26 @@ fn record_candidates(
 /// A synthesized input: parameter, label, attribute dimensions, and for
 /// `=None` parameters the dimension choosing between None and the object.
 type Synthesized = (String, String, Vec<(String, usize)>, Option<usize>);
+
+/// The dimension that chooses between the object `name` and None.
+fn none_or_object(dims: &mut Vec<(String, &'static str, Vec<Value>)>, name: &str) -> usize {
+    let values = vec![Value::str("object"), Value::None];
+    dims.push((name.to_owned(), "field", values));
+    dims.len() - 1
+}
+
+/// Makes None the second of the values made up for one input.
+fn with_none(values: &mut Vec<Value>, most: usize) {
+    if !values.iter().any(|v| matches!(v, Value::None)) {
+        values.insert(values.len().min(1), Value::None);
+        values.truncate(most);
+    }
+}
+
+/// Whether the dimension `name` (`order.status`) belongs to the input `of`.
+fn is_field_of(name: &str, of: &str) -> bool {
+    name.split_once('.').is_some_and(|(owner, _)| owner == of)
+}
 
 /// Most attributes of a synthesized input; a function reading more is
 /// skipped rather than given a partial object.
@@ -3890,6 +3914,8 @@ fn explore_unguarded(
         places: None,
         refused: None,
         apart: false,
+        towards: None,
+        handed: None,
     };
     SPENT.with(|s| s.set(0));
     // A method of a base class that only a subclass gives changed code to.
@@ -3923,6 +3949,16 @@ fn explore_unguarded(
             explore_rounds(before, after, entry, &options)?
         }
     };
+    // Callers leave out what a decorator gives.
+    let handed = handed::parameters(&best, [before, after]);
+    let options = ExploreOptions {
+        handed: Some(&handed),
+        ..options
+    };
+    if !handed.is_empty() {
+        SPENT.with(|s| s.set(0));
+        best = explore_rounds(before, after, entry, &options)?;
+    }
     reach::the_change(before, after, &mut best, &options)?;
     call_returned_functions(before, after, &mut best, &options)?;
     name_outside_changes(&mut best);
@@ -4109,6 +4145,8 @@ fn call_returned_functions(
                 places: options.places,
                 refused: None,
                 apart: false,
+                towards: None,
+                handed: None,
             };
             let explored = explore_rounds(before, after, &function, &nested)?;
             if explored.skipped.is_some() || explored.cases.is_empty() {
@@ -5133,12 +5171,23 @@ fn carry_changed(best: &mut Exploration, earlier: Vec<ExploreCase>) {
     }
 }
 
+/// Whether the case ends where a loop without an end was interrupted.
+fn is_interrupted(c: &ExploreCase) -> bool {
+    use crate::languages::python::eval::endless::is_interrupt;
+    let raised = c.after.reason.as_deref().unwrap_or_default();
+    (raised.starts_with("KeyboardInterrupt") || raised.starts_with("asyncio.CancelledError"))
+        && c.stubs.keys().any(|k| is_interrupt(k))
+}
+
 /// What new code does on the generated inputs: how often it returns and
 /// which exceptions it raises, each with the inputs of its first case.
 fn new_code_notes(e: &Exploration) -> Vec<String> {
     let mut raised: BTreeMap<String, (u32, String)> = BTreeMap::new();
     let mut unbuilt = 0;
-    for c in e.cases.iter().filter(|c| c.same_error) {
+    let (interrupted, failed): (Vec<_>, Vec<_>) = (e.cases.iter())
+        .filter(|c| c.same_error)
+        .partition(|c| is_interrupted(c));
+    for c in failed {
         let failure = build_failure(&c.after);
         unbuilt += u32::from(failure.is_some());
         let reason = c.after.reason.as_deref().unwrap_or("an exception");
@@ -5177,13 +5226,19 @@ fn new_code_notes(e: &Exploration) -> Vec<String> {
         "new code, run alone on {} generated case(s): returns a value in {}, raises in {}, unknown in {}{}",
         e.cases.len(),
         e.counts.same,
-        e.counts.same_error - unbuilt,
+        e.counts.same_error - unbuilt - interrupted.len() as u32,
         e.counts.unknown,
         match unbuilt {
             0 => String::new(),
             n => format!(", does not run in {n} whose input cannot be built"),
         }
     )];
+    if !interrupted.is_empty() {
+        notes.push(format!(
+            "goes on until something outside stops it in {} case(s)",
+            interrupted.len()
+        ));
+    }
     for (kind, (count, example)) in raised {
         let example: String = example.chars().take(300).collect();
         notes.push(format!(
@@ -5346,6 +5401,17 @@ fn extend_share(more: u64) {
     SHARE_ENDS.with(|d| d.set(d.get().map(|end| end.max(work() + more))));
 }
 
+/// Runs `f` with `most` work of its own, which does not count for the
+/// function's share.
+fn beside_share<T>(most: u64, f: impl FnOnce() -> T) -> T {
+    let (end, began) = (SHARE_ENDS.with(|d| d.get()), work());
+    SHARE_ENDS.with(|d| d.set(end.map(|_| began + most)));
+    let out = f();
+    let spent = work() - began;
+    SHARE_ENDS.with(|d| d.set(end.map(|end| end + spent)));
+    out
+}
+
 /// Whether the function's share allows `n` more rounds that take `one`.
 fn share_for_rounds(n: u64, one: u64) -> bool {
     SHARE_ENDS
@@ -5400,6 +5466,37 @@ fn machine_value(name: &str) -> Option<Value> {
     values.into_iter().next()
 }
 
+/// Runs `asked` with answers the runs give themselves (see
+/// `Interp::answer_rest`) where no stub does. What they read of the clock or
+/// the machine goes into `asked` and `machine`.
+fn answers_itself(
+    asked: &mut ScenarioSpec,
+    machine: &mut BTreeMap<String, Value>,
+    (before, after): (&dyn SimEnv, &dyn SimEnv),
+    seed: u64,
+) -> Result<super::ScenarioRun> {
+    let seed = json(&Value::Int(seed as i64));
+    asked.stubs.insert(super::ANSWER_REST.into(), seed);
+    loop {
+        let r = super::run_summary(asked, before, after)?;
+        SPENT.with(|s| s.set(s.get() + r.before.steps + r.after.steps));
+        // The clock, read where no round saw it.
+        let reads: Vec<(String, Value)> = [&r.before, &r.after]
+            .iter()
+            .flat_map(|r| &r.unknown_calls)
+            .filter(|n| reads_machine(n) && !asked.stubs.contains_key(*n))
+            .filter_map(|n| Some((n.clone(), machine_value(n)?)))
+            .collect();
+        if reads.is_empty() {
+            return Ok(r);
+        }
+        for (name, v) in reads {
+            asked.stubs.insert(name.clone(), json(&v));
+            machine.insert(name, v);
+        }
+    }
+}
+
 /// When a question holds up a case of the last round, the runs answer it and
 /// those after it themselves, both versions alike, and the answers become
 /// stubs of the case (see `ExploreOptions::answer_rest`): the first way of
@@ -5421,27 +5518,8 @@ fn answer_questions(
     let mut machine: BTreeMap<String, Value> = BTreeMap::new();
     for turn in 0..ANSWER_TURNS {
         let mut asked = current.clone();
-        let seed = Value::Int((case + turn * 1_000) as i64);
-        asked.stubs.insert(super::ANSWER_REST.into(), json(&seed));
-        let mut r;
-        loop {
-            r = super::run_summary(&asked, before, after)?;
-            SPENT.with(|s| s.set(s.get() + r.before.steps + r.after.steps));
-            // The clock, read where no round saw it.
-            let reads: Vec<(String, Value)> = [&r.before, &r.after]
-                .iter()
-                .flat_map(|r| &r.unknown_calls)
-                .filter(|n| reads_machine(n) && !asked.stubs.contains_key(*n))
-                .filter_map(|n| Some((n.clone(), machine_value(n)?)))
-                .collect();
-            if reads.is_empty() {
-                break;
-            }
-            for (name, v) in reads {
-                asked.stubs.insert(name.clone(), json(&v));
-                machine.insert(name, v);
-            }
-        }
+        let seed = case + turn * 1_000;
+        let r = answers_itself(&mut asked, &mut machine, (before, after), seed)?;
         let done = ended(&r.before) && ended(&r.after) && !incomparable(&r);
         if done || turn == 0 {
             answers = r
@@ -6013,6 +6091,10 @@ struct ExploreOptions<'a> {
     /// Whether the first few outside calls at one place each have answers of
     /// their own (see `Interp::answer_apart`).
     apart: bool,
+    /// The changed statement the cases go to.
+    towards: Option<&'a towards::Towards>,
+    /// Parameters the decorators of the function give (see `handed`).
+    handed: Option<&'a BTreeSet<String>>,
 }
 
 fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
@@ -6145,6 +6227,10 @@ fn follow_vectors(dims: &[Dimension], earlier: &[Held], limit: usize) -> Vec<Vec
     out
 }
 
+/// A record parameter tried field by field: its name, its class, the inputs
+/// of its fields, and the one that says whether it is there at all.
+type FieldByField = (String, String, RecordDef, Vec<usize>, Option<usize>);
+
 #[allow(clippy::too_many_arguments)]
 fn explore_round(
     before: &dyn SimEnv,
@@ -6173,6 +6259,8 @@ fn explore_round(
         places,
         refused,
         apart,
+        towards,
+        handed,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
     // A method gets `self` from its class's constructor.
@@ -6247,7 +6335,7 @@ fn explore_round(
                         .chain(p.args.iter())
                         .next()
                         .is_some_and(|first| first.parameter.name.id == pd.parameter.name.id);
-                if is_self {
+                if is_self || handed.is_some_and(|h| h.contains(&name)) {
                     continue;
                 }
                 // A parameter with a default that one version does not take
@@ -6417,7 +6505,7 @@ fn explore_round(
     let mut dims: Vec<(String, &'static str, Vec<Value>)> = Vec::new();
     // Record parameters are explored field by field (`order.status`, ...),
     // so that field values combine like separate inputs.
-    let mut groups: Vec<(String, String, RecordDef, Vec<usize>)> = Vec::new();
+    let mut groups: Vec<FieldByField> = Vec::new();
     // `self` of a method: dataclass fields, or the constructor's parameters.
     // (parameter, class, constructor argument -> dimension index)
     let mut ctor_group: Option<CtorGroup> = None;
@@ -6433,6 +6521,13 @@ fn explore_round(
                 .map(|x| x.parameter.name.id.to_string())
         })
         .unwrap_or_else(|| "self".into());
+    // The entry's definitions in both versions (for usage analysis).
+    let entry_defs: Vec<&StmtFunctionDef> = [after, before]
+        .iter()
+        .filter_map(|e| e.function(entry).map(|(d, _, _)| d))
+        .collect();
+    // What they compare with None can be None, whatever the annotation says.
+    let nones = Nones::of(entry_defs.iter().copied());
     if let Some(mut members) = member_of {
         members.truncate(MAX_VALUES_PER_INPUT);
         dims.push((self_name, "input", members));
@@ -6452,7 +6547,7 @@ fn explore_round(
                     idx.push(dims.len());
                     dims.push((format!("{self_name}.{}", f.name), "field", values));
                 }
-                groups.push((self_name, class.clone(), def, idx));
+                groups.push((self_name, class.clone(), def, idx, None));
             }
             // `__init__` itself gets an object without attributes.
             Some(_)
@@ -6539,34 +6634,35 @@ fn explore_round(
                         {
                             continue;
                         }
-                        let generated = if object || any_inputs && !reach::finite(ty.as_deref()) {
-                            Some(vec![external_input(&pname)])
-                        } else {
-                            let envs: [&dyn SimEnv; 2] = [after, before];
-                            let ty = ty.as_deref();
-                            named::candidates_named(ty, &pname, &lits, 4, &envs).or_else(|| {
-                                // A function or an object from outside the
-                                // analyzed code (`on_save: Callable[[str],
-                                // None]`, `session: AsyncClient`), as for the
-                                // entry's own parameters. One with a default
-                                // keeps that.
-                                if ty.is_none_or(|t| !t.ends_with("Callable"))
-                                    && pd.default.is_some()
-                                {
-                                    return None;
-                                }
-                                let (nullable, label) = opaque_class(ty?)?;
-                                let label = match label.as_str() {
-                                    "Callable" => &pname,
-                                    _ => &label,
-                                };
-                                let mut values = vec![external_input(label)];
-                                if nullable {
-                                    values.push(Value::None);
-                                }
-                                Some(values)
-                            })
-                        };
+                        let generated =
+                            if object || any_inputs && !reach::finite(ty.as_deref(), towards) {
+                                Some(vec![external_input(&pname)])
+                            } else {
+                                let envs: [&dyn SimEnv; 2] = [after, before];
+                                let ty = ty.as_deref();
+                                named::candidates_named(ty, &pname, &lits, 4, &envs).or_else(|| {
+                                    // A function or an object from outside the
+                                    // analyzed code (`on_save: Callable[[str],
+                                    // None]`, `session: AsyncClient`), as for the
+                                    // entry's own parameters. One with a default
+                                    // keeps that.
+                                    if ty.is_none_or(|t| !t.ends_with("Callable"))
+                                        && pd.default.is_some()
+                                    {
+                                        return None;
+                                    }
+                                    let (nullable, label) = opaque_class(ty?)?;
+                                    let label = match label.as_str() {
+                                        "Callable" => &pname,
+                                        _ => &label,
+                                    };
+                                    let mut values = vec![external_input(label)];
+                                    if nullable {
+                                        values.push(Value::None);
+                                    }
+                                    Some(values)
+                                })
+                            };
                         let Some(mut values) = generated else {
                             if pd.default.is_some()
                                 && constructor_parameter_has_default(before, class, &pname)
@@ -6580,6 +6676,14 @@ fn explore_round(
                             values.retain(|v| !v.same(&dv));
                             values.insert(0, dv);
                             values.truncate(4);
+                        }
+                        let asked = [after, before].iter().any(|e| {
+                            let init = e.enums().find_method(class, "__init__");
+                            let init = init.and_then(|(s, _)| e.function(&s));
+                            init.is_some_and(|(d, ..)| Nones::of_argument(d, &pname, &entry_defs))
+                        });
+                        if asked {
+                            with_none(&mut values, 4);
                         }
                         if at >= shared {
                             // Read by one version alone: one value will do.
@@ -6654,11 +6758,6 @@ fn explore_round(
             }
         }
     }
-    // The entry's definitions in both versions (for usage analysis).
-    let entry_defs: Vec<&StmtFunctionDef> = [after, before]
-        .iter()
-        .filter_map(|e| e.function(entry).map(|(d, _, _)| d))
-        .collect();
     // Parameter, label, attribute dimensions, and for `=None` parameters
     // the dimension choosing between None and the object.
     let mut synthesized: Vec<Synthesized> = Vec::new();
@@ -6689,7 +6788,7 @@ fn explore_round(
             dims.push((name.clone(), "input", values));
             continue;
         }
-        if any_inputs && !reach::finite(ty.as_deref()) {
+        if any_inputs && !reach::finite(ty.as_deref(), towards) {
             let mut values = vec![external_input(name)];
             values.extend(default.clone());
             dims.push((name.clone(), "input", values));
@@ -6768,7 +6867,8 @@ fn explore_round(
                 idx.push(dims.len());
                 dims.push((format!("{name}.{}", f.name), "field", values));
             }
-            groups.push((name.clone(), class.to_owned(), def, idx));
+            let presence = nones.name(name).then(|| none_or_object(&mut dims, name));
+            groups.push((name.clone(), class.to_owned(), def, idx, presence));
             continue;
         }
         let ty = &ty.clone().or(declared);
@@ -6885,14 +6985,8 @@ fn explore_round(
                     idx.push((attr.clone(), dims.len()));
                     dims.push((format!("{name}.{attr}"), "field", values));
                 }
-                let presence = nullable.then(|| {
-                    dims.push((
-                        name.clone(),
-                        "field",
-                        vec![Value::str("object"), Value::None],
-                    ));
-                    dims.len() - 1
-                });
+                let presence =
+                    (nullable || nones.name(name)).then(|| none_or_object(&mut dims, name));
                 synthesized.push((name.clone(), label, idx, presence));
                 continue;
             }
@@ -7122,6 +7216,16 @@ fn explore_round(
         }
         values.truncate(MAX_VALUES_PER_INPUT);
         dims.push((name.clone(), "input", values));
+    }
+    for (name, kind, values) in &mut dims {
+        let asked = match *kind {
+            "input" => nones.name(name),
+            "field" => (name.split_once('.')).is_some_and(|(of, a)| nones.attribute(of, a)),
+            _ => false,
+        };
+        if asked && ctor_group.as_ref().is_none_or(|g| !is_field_of(name, &g.0)) {
+            with_none(values, MAX_VALUES_PER_INPUT);
+        }
     }
     // `**options`, whose keys the code reads by name: none of them, all,
     // and all but one.
@@ -7591,7 +7695,17 @@ fn explore_round(
         answered.len() >= FEW_ENDLESS && answered.iter().all(out)
     };
     let mut looked_up = lookups::LookedUp::default();
-    for (k, idx) in vectors.take(max_cases.max(1)).enumerate() {
+    let mut vectors: Vec<(usize, Vec<usize>)> =
+        vectors.take(max_cases.max(1)).enumerate().collect();
+    if towards.is_some() {
+        vectors = towards::inputs_to_try(vectors, &sizes);
+    }
+    let mut turn = 0;
+    while let Some((k, idx)) = {
+        let i = towards.map_or(Some(turn), towards::Towards::next_inputs);
+        i.and_then(|i| vectors.get(i)).cloned()
+    } {
+        turn += 1;
         if let Some(last) = answer_rest {
             // Runs that answer their questions go further, and take longer
             // than the rounds before said: once the time is up, the cases
@@ -7700,29 +7814,29 @@ fn explore_round(
             inputs.insert(param.clone(), typed(&v));
             spec_inputs.insert(param.clone(), json(&v));
         }
-        for (param, class, def, field_dims) in &groups {
+        for (param, class, def, field_dims, presence) in &groups {
             let values: Vec<Value> = field_dims
                 .iter()
                 .map(|&d| dims[d].2[idx[d]].clone())
                 .collect();
             let call = made_by_call(class, def, &[after, before]).then_some(unfinished);
-            let v = make_record(class, def, values, call);
+            let v = match presence {
+                Some(d) if matches!(dims[*d].2[idx[*d]], Value::None) => Value::None,
+                _ => make_record(class, def, values, call),
+            };
             inputs.insert(param.clone(), typed(&v));
             spec_inputs.insert(param.clone(), json(&v));
         }
-        if k < leaving_out {
-            for name in &defaults {
-                inputs.remove(name);
-                spec_inputs.remove(name);
-                field_values.retain(|f, _| {
-                    f != name && f.split_once('.').is_none_or(|(param, _)| param != name)
-                });
-            }
+        for name in defaults.iter().filter(|_| k < leaving_out) {
+            inputs.remove(name);
+            spec_inputs.remove(name);
+            field_values.retain(|f, _| f != name && !is_field_of(f, name));
         }
         let mut spec_stubs = spec_stubs;
         if apart {
             spec_stubs.insert(super::ASK_APART.into(), json(&Value::Bool(true)));
         }
+        spec_stubs.insert(super::INTERRUPT_LOOPS.into(), json(&Value::Bool(true)));
         // A function another one returns: run one of that function's
         // cases and call what it returned with these inputs.
         let spec = match maker {
@@ -7810,6 +7924,16 @@ fn explore_round(
             run = super::run_summary(&current, before, after)?;
             SPENT.with(|s| s.set(s.get() + run.before.steps + run.after.steps));
         }
+        if let Some(towards) = towards {
+            towards.find(
+                &mut run,
+                &mut current,
+                &mut stub_values,
+                &mut stub_raw,
+                (before, after),
+                turn as u64,
+            )?;
+        }
         let mut open = question_open(&run);
         if answer_rest.is_some() {
             answer_questions(
@@ -7853,7 +7977,7 @@ fn explore_round(
         // Without those stubs the runs may ask something new.
         open |= question_open(&run);
         open_questions |= open;
-        if answer_rest.is_some() {
+        if answer_rest.is_some() || towards.is_some() {
             answer_questions(
                 &mut run,
                 &mut current,
@@ -8417,6 +8541,12 @@ fn explore_round(
                     .flatten()
             });
         current.stubs.remove(super::ASK_APART);
+        current.stubs.remove(super::INTERRUPT_LOOPS);
+        for stub in run.before.interrupted.union(&run.after.interrupted) {
+            let yes = Value::Bool(true);
+            current.stubs.insert(stub.clone(), json(&yes));
+            stub_values.insert(stub.clone(), typed(&yes));
+        }
         let scenario = Some(Box::new(CaseScenario {
             entry: current.entry.clone(),
             inputs: current.inputs.clone(),
@@ -9523,7 +9653,9 @@ mod tests {
         let mut side = crate::model::SideRun {
             none_place: None,
             changed_ran: Default::default(),
+            on_way: Default::default(),
             may_raise: Default::default(),
+            interrupted: Default::default(),
             not_set: Default::default(),
             followed: false,
             status: RunStatus::Unknown,
@@ -9568,7 +9700,9 @@ mod tests {
         let side = |end: GenEnd| crate::model::SideRun {
             none_place: None,
             changed_ran: Default::default(),
+            on_way: Default::default(),
             may_raise: Default::default(),
+            interrupted: Default::default(),
             not_set: Default::default(),
             followed: false,
             status: RunStatus::Value,

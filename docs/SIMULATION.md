@@ -431,7 +431,12 @@ alone, also when it is the Python 3 branch of a compatibility module
 (`if PY3: def unicode_compatible(cls): return cls`); so do
 `python_2_unicode_compatible` of `six`, `django.utils.encoding`,
 `django.utils.six` and `future.utils`, which give the class back under
-Python 3, and so does one that only sets `__module__` or `__doc__`. A
+Python 3, and so does one that only sets `__module__` or `__doc__`. When
+the run cannot follow a decorator that sets attributes whose names it
+writes out and gives the class back (`cls.key = key`, `setattr(cls,
+"__needs__", needs)`, storing the class in a registry and in the parent of
+that registry), only these attributes are not known; the methods and the
+objects of the class are. A
 class attribute is looked up along the method resolution
 order: the nearest class that binds the name decides, whether it binds a
 literal (`CLICK_OPTION = None` in a base) or another value
@@ -2038,6 +2043,17 @@ wrong kind (`TypeError`, `AttributeError`, `KeyError`, `IndexError`,
 What is still not reached then is looked for in these ways, each with a note
 that says what was given and how many cases it added:
 
+- **The way to the line.** A line behind a dozen conditions on values from
+  outside (`if not reply.ok: raise`, `if kind == "port":`, `if row is None:
+  return`) needs one combination of answers out of thousands. Explore follows
+  how far a run comes on its way to the line: the statements before it and
+  around it. What the run asked since the last of them turned it away, so the
+  next run gives another answer there, and goes on from the run that came
+  furthest. When no answer helps, it tries other values of the inputs, then
+  what other code sets (see below), then values that stand for any in place
+  of objects of the analyzed code. At most 60 runs look for one case, and the
+  search has a budget of work of its own. Cases in which both versions fail
+  alike at the line are added only when there are no others.
 - **Objects of derived classes.** A method that calls a hook its class
   leaves empty (`def parse(self): raise NotImplementedError`) runs on an
   object of a class derived from it that has one.
@@ -2046,15 +2062,47 @@ that says what was given and how many cases it added:
   Explore gives such attributes and names a value that stands for any. The
   case has it among its stubs under the name of the place, and a scenario
   can do the same: `"app.db.Pool._session (set before)"`,
-  `"app.db.HANDLERS (set before)"`. Constants, names no code sets again and
-  containers nothing fills keep what they have.
+  `"app.db.HANDLERS (set before)"`. The same goes for objects that a
+  constructor makes or takes from a module (`self.session = Session()`, whose
+  `cookie` other code sets), and for an attribute that is `None` in the
+  constructor and set nowhere else in the class. Constants, names no code sets
+  again and containers nothing fills keep what they have.
 - **A second item.** A loop over a value from outside runs once, for an item
   that stands for any. Where a later item meets what an earlier one left
   (`if previous: ...`), `"?db.rows()#1 has a second item": true` gives the
   loop two; the second one is named `db.rows()#1[*2]`.
 
+Two more things bring cases to code they did not come to, in every round:
+
+- **`None`.** A parameter, a constructor's argument or a field gets `None`
+  among its values when the code compares it with `None` (`if limit is
+  None`, `self.pool is not None`, `x in (None, "")`, `case None`), whatever
+  its annotation says.
+- **What a decorator gives.** A decorator of the repository may hand on an
+  argument that callers leave out (`return func(connect(), *args, **kwargs)`
+  under `@with_db`). When both versions fail because an input comes twice
+  (`got multiple values for argument 'db'`), Explore runs the function again
+  without that input.
+
+### Loops that only something outside stops
+
+`while True:` around `time.sleep(5)` and `while self.running:` go on until
+the program is interrupted or another thread sets the attribute. A run would
+go round until its steps are used up, and the case would be UNKNOWN. Explore
+interrupts such a loop in its third pass, as Ctrl+C or a cancelled task does:
+the next call of outside code raises `KeyboardInterrupt`, in an `async def`
+`asyncio.CancelledError`. `except` and `finally` clauses run as they would.
+What the versions did until then is compared: their calls of outside code and
+what they left in their arguments. A `while` loop with a `break` or `return`
+of its own is interrupted only when it goes on for 60 passes. Loops that set
+what they test, and those in generators, are not interrupted.
+
+The case has `"?while in app.monitor is interrupted": true` among its stubs,
+and a scenario can say the same. Its result reads `KeyboardInterrupt` in both
+versions; when only one of them has it, the other one ends by itself.
+
 Exploration in the browser does not compute `changed_lines` and does not
-make these extra rounds.
+make the extra rounds for changed lines.
 
 ## When state becomes unknown
 

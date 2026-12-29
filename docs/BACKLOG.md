@@ -201,10 +201,6 @@ small gaps:
   value from outside is made up (DreamO's `IndexError`, yarl).
 - Coroutine objects left in a result (telegram-mcp's `_call_for`), and
   asyncio tasks that wait for each other.
-- The step budget ends runs of loops that go on until something outside
-  stops them (`while True: args = self.out_queue.get()` in AlliN,
-  `while not self._stop.is_set()` in huey's `_writer_loop`). One pass of
-  the loop could be compared instead.
 - `title` of a text and `items`, `keys` and `values` of a dict read
   without a call stay UNKNOWN: a made-up text or dict often stands for
   an object whose data has that name (`book.title`).

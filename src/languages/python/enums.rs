@@ -289,6 +289,14 @@ pub struct ClassChange {
     pub statements: Vec<[u32; 2]>,
 }
 
+/// The attributes the decorators of a class set on it, with a digest of
+/// their code.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+pub struct SetByDecorators {
+    pub names: BTreeSet<String>,
+    pub digest: String,
+}
+
 /// A module and the place of a statement in it.
 pub type ImportPlace = (String, [u32; 2]);
 
@@ -663,6 +671,10 @@ pub struct RecordDef {
     /// of the class known.
     #[serde(default)]
     pub kept_by_decorators: bool,
+    /// They give the class back and set these attributes on it, nothing
+    /// else, so one that cannot be run leaves the methods known.
+    #[serde(default)]
+    pub set_by_decorators: Option<SetByDecorators>,
     /// Class-body aliases of methods (`__radd__ = __add__`).
     #[serde(default)]
     pub method_aliases: BTreeMap<String, String>,
@@ -3129,6 +3141,73 @@ fn gives_class_back(modules: &BTreeMap<String, ParsedModule>, name: &str, called
     })
 }
 
+/// The function the class decorator `name` runs, whether it is a method, and
+/// its text:
+/// `pkg.register`, `pkg.Registry.register`, or `pkg.MODELS.register` of an
+/// object `MODELS = Registry("models")`.
+fn decorator_def<'m>(
+    modules: &'m BTreeMap<String, ParsedModule>,
+    aliases: &BTreeMap<String, BTreeMap<String, String>>,
+    name: &str,
+) -> Option<(&'m ast::StmtFunctionDef, bool, &'m str)> {
+    // The statement that binds a name of a module, in which one.
+    let bound = |full: &str| -> Option<(&'m Stmt, String)> {
+        let mut full = full.to_owned();
+        for _ in 0..8 {
+            let (module, short) = full.rsplit_once('.')?;
+            let body = &modules.get(module)?.ast.body;
+            let mut binds = super::effective_body(body).into_iter().filter(|s| match s {
+                Stmt::FunctionDef(f) => f.name.as_str() == short,
+                Stmt::ClassDef(c) => c.name.as_str() == short,
+                Stmt::Assign(a) => {
+                    (a.targets.iter()).any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == short))
+                }
+                Stmt::AnnAssign(a) => {
+                    matches!(&*a.target, Expr::Name(n) if n.id.as_str() == short)
+                }
+                _ => false,
+            });
+            if let Some(s) = binds.next() {
+                return binds.next().is_none().then(|| (s, module.to_owned()));
+            }
+            full = aliases.get(module)?.get(short)?.clone();
+        }
+        None
+    };
+    let method = |(s, module): (&'m Stmt, String), func: &str| {
+        let Stmt::ClassDef(c) = s else { return None };
+        super::effective_body(&c.body)
+            .into_iter()
+            .find_map(|s| match s {
+                Stmt::FunctionDef(f) if f.name.as_str() == func => {
+                    Some((f, true, &modules.get(&module)?.text[f.range]))
+                }
+                _ => None,
+            })
+    };
+    if let Some((Stmt::FunctionDef(f), module)) = bound(name) {
+        return Some((f, false, &modules.get(&module)?.text[f.range]));
+    }
+    let (owner, func) = name.rsplit_once('.')?;
+    let (s, module) = bound(owner)?;
+    let value = match s {
+        Stmt::Assign(a) => &a.value,
+        Stmt::AnnAssign(a) => a.value.as_ref()?,
+        s => return method((s, module), func),
+    };
+    let Expr::Call(c) = &**value else { return None };
+    let parts = dotted(&c.func)?;
+    let first = match aliases.get(&module).and_then(|a| a.get(parts[0])) {
+        Some(path) => path.clone(),
+        None => format!("{module}.{}", parts[0]),
+    };
+    let class = std::iter::once(first.as_str())
+        .chain(parts[1..].iter().copied())
+        .collect::<Vec<_>>()
+        .join(".");
+    method(bound(&class)?, func)
+}
+
 /// `X = Class(constants)`, `X = factory(constants)`, `X = object()`.
 fn module_object(
     value: &Expr,
@@ -4421,6 +4500,17 @@ impl EnumIndex {
                         let found = decorators.entry((name.clone(), *called));
                         *found.or_insert_with(|| gives_class_back(modules, name, *called))
                     });
+                let mut set = SetByDecorators::default();
+                let known = rest.iter().all(|(name, called)| {
+                    let Some((def, method, text)) = decorator_def(modules, &index.aliases, name)
+                    else {
+                        return false;
+                    };
+                    let names = super::eval::class_keepers::sets_on_class(def, method, *called);
+                    set.digest = text_digest([set.digest.as_str(), text]);
+                    names.map(|n| set.names.extend(n)).is_some()
+                });
+                rec.set_by_decorators = known.then_some(set);
             } else if !makes_init
                 && rest
                     .iter()
@@ -5187,6 +5277,7 @@ impl EnumIndex {
             class_decorators: Vec::new(),
             runs_decorators: false,
             kept_by_decorators: false,
+            set_by_decorators: None,
             abc: false,
             of_type: false,
             names_used: false,
@@ -5304,6 +5395,7 @@ impl EnumIndex {
             class_decorators: Vec::new(),
             runs_decorators: false,
             kept_by_decorators: false,
+            set_by_decorators: None,
             abc: false,
             of_type: false,
             names_used: false,

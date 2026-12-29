@@ -195,3 +195,11 @@ Of 100 other changed cases of high or medium confidence, five per field
 ([`part3-findings.tsv`](part3-findings.tsv)), 98 are real changes of the
 commit. The other two are errors of the simulation, fixed since. Over the
 three parts 281 of 300 are real (94%): 88, 95 and 98 of 100.
+
+## Time of a run on a quiet machine
+
+The times in the tables above are measured with three runs at once and
+builds next to them. 150 pull requests of part 4, taken at random and run
+one at a time on the same four cores with the code of commit 36534cd: all
+finish, half within 2.1 s, 90% within 22 s, and the slowest take 180, 110,
+74, 62 and 42 s. That meets the goal of 10 s and 60 s.

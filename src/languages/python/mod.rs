@@ -56,6 +56,7 @@ pub mod strptime;
 pub mod unicode;
 pub mod value;
 pub mod watch;
+pub(crate) mod way;
 
 pub use shared_targets::share_call_targets;
 
@@ -194,6 +195,8 @@ pub(crate) struct NameFacts {
     pub(crate) bound: std::sync::OnceLock<(crate::fast::HashSet<String>, bool)>,
     /// Whether it may bind names its statements do not show.
     pub(crate) dynamic: std::sync::OnceLock<bool>,
+    /// The attributes its statements set on objects (`self.state.user = x`).
+    pub(crate) attributes_set: std::sync::OnceLock<crate::fast::HashSet<String>>,
 }
 
 /// An import that names a module of the analyzed code by the path of its

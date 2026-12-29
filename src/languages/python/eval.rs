@@ -37,6 +37,7 @@ mod copies;
 mod decimals;
 mod dispatching;
 mod dynamic;
+pub mod endless;
 pub mod environ;
 mod func_attrs;
 mod generators;
@@ -645,8 +646,12 @@ pub struct RunResult {
     /// The changed statements the run came to (see
     /// [`super::changed_code::ChangedCode`]).
     pub changed_ran: std::collections::BTreeSet<u32>,
+    /// How far it came on the way it follows (see [`super::way`]).
+    pub on_way: super::way::Progress,
     /// See [`crate::model::SideRun::may_raise`].
     pub may_raise: Vec<String>,
+    /// See [`crate::model::SideRun::interrupted`].
+    pub interrupted: std::collections::BTreeSet<String>,
     /// See [`crate::model::SideRun::not_set`].
     pub not_set: Vec<String>,
     /// See [`crate::model::SideRun::followed`].
@@ -971,8 +976,14 @@ pub struct Interp<'s> {
     snap: &'s dyn SimEnv,
     changed_code: Option<&'s super::changed_code::ChangedCode>,
     changed_ran: std::collections::BTreeSet<u32>,
+    /// The way to a changed statement Explore looks for, and how far the run
+    /// came on it.
+    way: Option<std::rc::Rc<super::way::Way>>,
+    on_way: super::way::Progress,
     /// What outside calls raise, and what they could.
     raising: raising::Raising,
+    /// Loops only something outside stops.
+    endless: endless::Endless,
     /// See [`environ`].
     environ: environ::Environ,
     orders_given: Vec<orders::Order>,
@@ -4342,7 +4353,10 @@ impl<'s> Interp<'s> {
             given_unknown: BTreeMap::new(),
             changed_code: snap.changed_code().filter(|c| !c.is_empty()),
             changed_ran: Default::default(),
+            way: super::way::followed(),
+            on_way: Default::default(),
             raising: raising::Raising::new(stubs),
+            endless: endless::Endless::new(stubs),
             environ: environ::Environ::new(stubs),
             orders_given: Vec::new(),
             body_ran: false,
@@ -4731,7 +4745,9 @@ impl<'s> Interp<'s> {
             lookups: std::mem::take(&mut self.lookups),
             none_place,
             changed_ran: self.changed_ran,
+            on_way: self.on_way,
             may_raise: self.raising.found,
+            interrupted: self.endless.interrupted,
             not_set: self.environ.missed,
             followed: self.followed,
             orders: self.orders_given,
@@ -7328,6 +7344,9 @@ impl<'s> Interp<'s> {
     /// the values `about`.
     fn answered_about(&mut self, about: &[String], key: String) {
         self.assumed();
+        if self.way.is_some() {
+            self.on_way.used(&key);
+        }
         if !self.answered.iter().any(|(k, _)| *k == key) {
             self.answered.push((key, about.to_vec()));
         }
@@ -7336,6 +7355,9 @@ impl<'s> Interp<'s> {
     /// A stub's value taken in place of an outside call.
     fn stub_used(&mut self, callsite: &str, callee: &str, args: &[Val], kwargs: &[(String, Val)]) {
         self.assumed();
+        if self.way.is_some() {
+            self.on_way.used(callee);
+        }
         let n = 1 + self
             .stub_calls
             .iter()
@@ -7532,6 +7554,24 @@ impl<'s> Interp<'s> {
                 return Flow::Value(Value::Bool(true));
             }
             match self.external_compare(ast::CmpOp::Eq, x, item) {
+                Flow::Value(v) if v.truthy() => return Flow::Value(Value::Bool(true)),
+                Flow::Value(_) => {}
+                other => return other,
+            }
+        }
+        Flow::Value(Value::Bool(false))
+    }
+
+    /// `x in items` where some items are from outside the analyzed code or
+    /// made up for a class: `item == x` of such an item is a question.
+    fn member_with_outside(&mut self, x: &Value, items: &[Value]) -> Flow {
+        for item in items {
+            let eq = if compared_by_question(item) || is_made_up_input(item) {
+                self.external_compare(ast::CmpOp::Eq, item, x)
+            } else {
+                self.deep_compare(ast::CmpOp::Eq, item, x)
+            };
+            match eq {
                 Flow::Value(v) if v.truthy() => return Flow::Value(Value::Bool(true)),
                 Flow::Value(_) => {}
                 other => return other,
@@ -9820,13 +9860,15 @@ impl<'s> Interp<'s> {
         if !self.snap.is_method(symbol) {
             return None;
         }
-        let (class, _) = symbol.rsplit_once('.')?;
+        let (class, method) = symbol.rsplit_once('.')?;
         let def = self.snap.enums().record_def(class)?;
         // What a decorator the run applied set is found before the method.
         let mut why = None;
         if def.runs_decorators {
             why = self.not_made(class);
-            if def.kept_by_decorators || why.is_none() {
+            let left_alone =
+                (def.set_by_decorators.as_ref()).is_some_and(|set| !set.names.contains(method));
+            if def.kept_by_decorators || left_alone || why.is_none() {
                 return None;
             }
         }
@@ -11140,7 +11182,7 @@ impl<'s> Interp<'s> {
             let (args, kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
                 Binding::Named(values) => {
-                    match named_call(def, self.with_its_class(symbol, values)) {
+                    match named_call(def, self.with_its_class(symbol, values), true) {
                         Some(call) => call,
                         None => {
                             return Ok(self.unknown(format!(
@@ -11261,7 +11303,11 @@ impl<'s> Interp<'s> {
             let (mut args, mut kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
                 Binding::Named(values) => {
-                    match named_call(def, self.with_its_class(symbol, values)) {
+                    // `def wrapper(*args)` takes no keywords.
+                    let keywords = !matches!(&value, Value::Func(fv)
+                        if fv.lambda.is_none() && self.snap.function(&fv.symbol).is_some_and(
+                            |(d, ..)| d.parameters.vararg.is_some() && d.parameters.kwarg.is_none()));
+                    match named_call(def, self.with_its_class(symbol, values), keywords) {
                         Some(call) => call,
                         None => {
                             return Ok(self.unknown(format!(
@@ -12815,6 +12861,9 @@ impl<'s> Interp<'s> {
         if let Some(n) = self.changed_code.and_then(|c| c.number(node)) {
             self.changed_ran.insert(n);
         }
+        if let Some(way) = &self.way {
+            self.on_way.came_to(way, node, self.answered.len());
+        }
     }
 
     fn block_inner(&mut self, f: &mut Frame<'s>, body: &'s [Stmt], depth: usize) -> R<Ctl> {
@@ -13256,57 +13305,10 @@ impl<'s> Interp<'s> {
                         }
                     }
                 }
-                Stmt::While(s) => {
-                    let mut broke = false;
-                    loop {
-                        self.step()?;
-                        let id = self.id(f, "cond", s.test.range(), b'e');
-                        let v = self.eval(f, &s.test, depth);
-                        let v = match v {
-                            Ok(x) => self.truth_value(x),
-                            e => e,
-                        };
-                        let rec = match &v {
-                            Ok(x) => Ok(x.as_ref().map(|x| Value::Bool(x.truthy()))),
-                            Err(Abort::Raise { exc, msg }) => Err(Abort::Raise {
-                                exc: exc.clone(),
-                                msg: msg.clone(),
-                            }),
-                            Err(Abort::Budget(r)) => Err(Abort::Budget(r.clone())),
-                        };
-                        self.record(
-                            f,
-                            id,
-                            NodeKind::Condition,
-                            "while".into(),
-                            &rec,
-                            Provenance::Computed,
-                        );
-                        match v? {
-                            Some(x) if x.truthy() => {}
-                            Some(_) => break,
-                            None => {
-                                return Ok(Ctl::Blocked(
-                                    "unknown loop condition: the loop cannot be followed".into(),
-                                ));
-                            }
-                        }
-                        match self.block(f, &s.body, depth)? {
-                            Ctl::Normal | Ctl::Continue => {}
-                            Ctl::Break => {
-                                broke = true;
-                                break;
-                            }
-                            other => return Ok(other),
-                        }
-                    }
-                    if !broke {
-                        match self.block(f, &s.orelse, depth)? {
-                            Ctl::Normal => {}
-                            other => return Ok(other),
-                        }
-                    }
-                }
+                Stmt::While(s) => match self.while_loop(f, s, depth)? {
+                    Ctl::Normal => {}
+                    other => return Ok(other),
+                },
                 Stmt::Assert(s) => {
                     let asked = self.asked();
                     let v = self.eval(f, &s.test, depth)?;
@@ -14370,6 +14372,10 @@ impl<'s> Interp<'s> {
                 Ok(None)
             }
             Ok(Some(v @ Value::Enum(_))) => Ok(Some(self.settled_member(&v).unwrap_or(v))),
+            Ok(Some(v)) if self.endless.is_armed() => match self.interrupted(expr, &v) {
+                Some(raised) => Err(raised),
+                None => Ok(Some(v)),
+            },
             Ok(Some(v)) if !self.raising.is_idle() => match self.raises_outside(expr, &v) {
                 Some(raised) => Err(raised),
                 None => Ok(Some(v)),
@@ -14855,6 +14861,13 @@ impl<'s> Interp<'s> {
                                     None => Flow::Unknown(self.reason.clone().unwrap_or_default()),
                                 }
                             }
+                            Some(l)
+                                if items.iter().all(Option::is_some)
+                                    && items.iter().flatten().any(is_made_up_input) =>
+                            {
+                                let items: Vec<Value> = items.iter().flatten().cloned().collect();
+                                self.member_with_outside(l, &items)
+                            }
                             Some(l) => member_of(l, &items),
                             None => Flow::Unknown(String::new()),
                         };
@@ -14938,7 +14951,9 @@ impl<'s> Interp<'s> {
                         let outcome = match (&left, &right) {
                             _ if custom.is_some() => match custom.clone().flatten() {
                                 Some(v) => Flow::Value(v),
-                                None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| "custom comparison result is unknown".into())),
+                                None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| {
+                                    "custom comparison result is unknown".into()
+                                })),
                             },
                             // `x in VALID` with a tuple, list or set of the
                             // analyzed code: one `==` question per item.
@@ -14956,28 +14971,11 @@ impl<'s> Interp<'s> {
                                 if membership
                                     && !matches!(l, Value::Object(o) if value::is_placeholder(&o.class))
                                     && let Some(items) = members_of(r)
-                                    && items.iter().any(|x| matches!(x, Value::Object(o) if value::is_external(&o.class))) =>
+                                    && items.iter().any(|x| {
+                                        compared_by_question(x) || is_made_up_input(x)
+                                    }) =>
                             {
-                                let mut found = Flow::Value(Value::Bool(false));
-                                for item in &items {
-                                    let eq = if matches!(item, Value::Object(o) if value::is_external(&o.class)) {
-                                        self.external_compare(ast::CmpOp::Eq, item, l)
-                                    } else {
-                                        self.deep_compare(ast::CmpOp::Eq, item, l)
-                                    };
-                                    match eq {
-                                        Flow::Value(v) if v.truthy() => {
-                                            found = Flow::Value(Value::Bool(true));
-                                            break;
-                                        }
-                                        Flow::Value(_) => {}
-                                        other => {
-                                            found = other;
-                                            break;
-                                        }
-                                    }
-                                }
-                                found
+                                self.member_with_outside(l, &items)
                             }
                             (Some(l), Some(Value::Gen(g))) if membership => {
                                 self.iterator_holds(l, g)
@@ -14995,17 +14993,23 @@ impl<'s> Interp<'s> {
                             // `(a, b) < (c, d)` with such values in them.
                             (Some(l), Some(r))
                                 if !is_made_up_input(r)
-                                    && (matches!(l, Value::List(_) | Value::Tuple(_) | Value::Dict(_) | Value::Set(..))
-                                        || value::compared_fields(l).is_some())
+                                    && (matches!(
+                                        l,
+                                        Value::List(_)
+                                            | Value::Tuple(_)
+                                            | Value::Dict(_)
+                                            | Value::Set(..)
+                                    ) || value::compared_fields(l).is_some())
                                     && matches!(
-                                    op,
-                                    ast::CmpOp::Eq
-                                        | ast::CmpOp::NotEq
-                                        | ast::CmpOp::Lt
-                                        | ast::CmpOp::LtE
-                                        | ast::CmpOp::Gt
-                                        | ast::CmpOp::GtE
-                                ) && (value::needs_code(l) || value::needs_code(r)) =>
+                                        op,
+                                        ast::CmpOp::Eq
+                                            | ast::CmpOp::NotEq
+                                            | ast::CmpOp::Lt
+                                            | ast::CmpOp::LtE
+                                            | ast::CmpOp::Gt
+                                            | ast::CmpOp::GtE
+                                    )
+                                    && (value::needs_code(l) || value::needs_code(r)) =>
                             {
                                 self.deep_compare(*op, l, r)
                             }
@@ -15033,41 +15037,67 @@ impl<'s> Interp<'s> {
                                 ast::CmpOp::Eq => value::compare(CmpOp::Eq, l, r),
                                 ast::CmpOp::NotEq => value::compare(CmpOp::NotEq, l, r),
                                 ast::CmpOp::Is | ast::CmpOp::IsNot => value::identical(l, r),
-                                ast::CmpOp::In | ast::CmpOp::NotIn if self.has_method(r, "__contains__") => {
-                                    match self.call_dunder(r, "__contains__", vec![Some(l.clone())])? {
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if self.has_method(r, "__contains__") =>
+                                {
+                                    match self.call_dunder(
+                                        r,
+                                        "__contains__",
+                                        vec![Some(l.clone())],
+                                    )? {
                                         Some(v) => Flow::Value(Value::Bool(v.truthy())),
-                                        None => Flow::Unknown(self.reason.clone().unwrap_or_default()),
+                                        None => {
+                                            Flow::Unknown(self.reason.clone().unwrap_or_default())
+                                        }
                                     }
                                 }
-                                ast::CmpOp::In | ast::CmpOp::NotIn if let Value::Class(c) = r && self.enum_class(r) => {
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if let Value::Class(c) = r
+                                        && self.enum_class(r) =>
+                                {
                                     match self.enum_holds(c, l, depth)? {
                                         Some(b) => Flow::Value(Value::Bool(b)),
                                         None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| "whether a value is one of an Enum class is not known".into())),
                                     }
                                 }
-                                ast::CmpOp::In | ast::CmpOp::NotIn if let Value::Enum(m) = r && m.flag => {
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if let Value::Enum(m) = r
+                                        && m.flag =>
+                                {
                                     match self.flag_holds(m, l)? {
                                         Some(b) => Flow::Value(Value::Bool(b)),
-                                        None => Flow::Unknown(format!("the value of {} is not known", m.symbol())),
+                                        None => Flow::Unknown(format!(
+                                            "the value of {} is not known",
+                                            m.symbol()
+                                        )),
                                     }
                                 }
                                 ast::CmpOp::In | ast::CmpOp::NotIn
                                     if matches!(r, Value::List(_) | Value::Tuple(_))
-                                        && (value::needs_code(l) || r.seq_items().is_some_and(|xs| xs.iter().any(value::needs_code))) =>
+                                        && (value::needs_code(l)
+                                            || r.seq_items().is_some_and(|xs| {
+                                                xs.iter().any(value::needs_code)
+                                            })) =>
                                 {
                                     let items = r.seq_items().unwrap_or_default();
                                     match self.any_equal(l, &items)? {
                                         Some(b) => Flow::Value(Value::Bool(b)),
-                                        None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| "custom comparison result is unknown".into())),
+                                        None => Flow::Unknown(self.reason.clone().unwrap_or_else(
+                                            || "custom comparison result is unknown".into(),
+                                        )),
                                     }
                                 }
-                                ast::CmpOp::In | ast::CmpOp::NotIn if let Some(keys) = custom_keys(r, l) => {
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if let Some(keys) = custom_keys(r, l) =>
+                                {
                                     match self.find_custom(&keys, l) {
                                         Ok(found) => Flow::Value(Value::Bool(found.is_some())),
                                         Err(e) => e,
                                     }
                                 }
-                                ast::CmpOp::In | ast::CmpOp::NotIn if let Some(keys) = coded_keys(r, l) => {
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if let Some(keys) = coded_keys(r, l) =>
+                                {
                                     match self.set_find(&keys, l) {
                                         Ok(found) => Flow::Value(Value::Bool(found.is_some())),
                                         Err(e) => e,
@@ -15076,7 +15106,8 @@ impl<'s> Interp<'s> {
                                 // Without `__contains__`: one of the items.
                                 ast::CmpOp::In | ast::CmpOp::NotIn if self.has_items(r) => {
                                     let found = match self.iterate(r) {
-                                        Ok(items) if matches!(l, Value::Object(o) if value::is_external(&o.class)) => {
+                                        Ok(items) if matches!(l, Value::Object(o) if value::is_external(&o.class)) =>
+                                        {
                                             let found = self.external_member(l, &items);
                                             self.flow(found)?.map(|v| v.truthy())
                                         }
@@ -15085,7 +15116,9 @@ impl<'s> Interp<'s> {
                                     };
                                     match found {
                                         Some(b) => Flow::Value(Value::Bool(b)),
-                                        None => Flow::Unknown(self.reason.clone().unwrap_or_else(|| "custom comparison result is unknown".into())),
+                                        None => Flow::Unknown(self.reason.clone().unwrap_or_else(
+                                            || "custom comparison result is unknown".into(),
+                                        )),
                                     }
                                 }
                                 ast::CmpOp::In | ast::CmpOp::NotIn => {
@@ -15095,7 +15128,9 @@ impl<'s> Interp<'s> {
                                     {
                                         found = self.external_compare(asked, l, &items);
                                     }
-                                    if let (Value::Dict(d), Flow::Value(Value::Bool(false))) = (r, &found) {
+                                    if let (Value::Dict(d), Flow::Value(Value::Bool(false))) =
+                                        (r, &found)
+                                    {
                                         self.environ.missing(d, l);
                                     }
                                     if let Flow::Value(Value::Bool(b)) = &found
@@ -30068,16 +30103,24 @@ fn status_code(full: &str) -> Option<i64> {
 fn named_call(
     def: &ast::StmtFunctionDef,
     values: Vec<(String, Val, Provenance, Option<String>)>,
+    keywords: bool,
 ) -> Option<(Vec<Val>, Vec<(String, Val)>)> {
     let p = &def.parameters;
     let star = p.vararg.as_ref().map(|a| a.name.id.as_str());
+    let more = values.iter().any(|(k, ..)| Some(k.as_str()) == star);
+    let mut without: Vec<String> = Vec::new();
     let double_star = p.kwarg.as_ref().map(|a| a.name.id.as_str());
     let mut extra: Vec<Val> = Vec::new();
     let mut spread: Vec<(String, Val)> = Vec::new();
     let mut named: Vec<(String, Val)> = Vec::new();
-    for (k, v, from, _) in values {
-        // Left out: the call computes the default.
-        if v.is_none() && from == Provenance::Default {
+    for (k, v, from, why) in values {
+        // Left out: the call computes the default, or the decorator gives
+        // it (`func(self, env=env, *args)`).
+        if from == Provenance::Default && (v.is_none() || !more) {
+            continue;
+        }
+        if v.is_none() && why.is_some_and(|w| w.starts_with(NO_INPUT)) {
+            without.push(k);
             continue;
         }
         if Some(k.as_str()) == star {
@@ -30109,6 +30152,9 @@ fn named_call(
             .position(|(k, _)| k == pd.parameter.name.id.as_str())
         {
             Some(i) => args.push(named.remove(i).1),
+            // What a decorator gives by position (`func(session, *args)`)
+            // comes before what the caller does.
+            None if !keywords && without.iter().any(|n| *n == pd.parameter.name.id.as_str()) => {}
             // A default before `*args` items cannot be left out.
             None if !extra.is_empty() => return None,
             None => break,
@@ -30118,6 +30164,9 @@ fn named_call(
     named.extend(spread);
     Some((args, named))
 }
+
+/// How the reason of an input that a case does not give starts.
+pub const NO_INPUT: &str = "no input for required parameter";
 
 enum Binding {
     Named(Vec<(String, Val, Provenance, Option<String>)>),
@@ -33997,6 +34046,12 @@ const MAX_ASKED_ITEMS: usize = 8;
 
 /// How many questions a run answers itself.
 const MAX_MADE_ANSWERS: usize = 200;
+
+/// Whether `key` asks about a call so late in a loop that the run does not
+/// follow the answers about earlier ones any more.
+pub fn is_late(key: &str) -> bool {
+    question_family(key).1.iter().any(|&n| n > MAX_FOLLOWED)
+}
 
 /// The text of a question with each `#n` call count blanked, and the counts.
 fn question_family(key: &str) -> (String, Vec<u32>) {

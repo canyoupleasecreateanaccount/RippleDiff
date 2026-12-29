@@ -1,0 +1,380 @@
+Changed lines behind several conditions on values from outside.
+=== base m.py
+import enum
+import re
+import subprocess
+from dataclasses import dataclass, field
+import requests
+NAME = re.compile(r"^[a-z][a-z0-9-]{2,30}$")
+class Refused(Exception):
+    pass
+def _name(rid):
+    rid = rid.strip()
+    if not NAME.fullmatch(rid) or ".." in rid:
+        raise Refused("name")
+    return rid
+def _port(rid):
+    rid = rid.strip()
+    if not rid or rid in (".", ".."):
+        raise Refused("port")
+    return rid
+def _checked(kind, rid):
+    if kind == "volume":
+        return _name(rid)
+    if kind == "port":
+        return _port(rid)
+    if kind == "host":
+        return _name(rid).lower()
+    raise Refused(f"kind {kind}")
+def remove(node, kind, rid, *, force=False):
+    seen = requests.get(f"/nodes/{node}")
+    if not seen.ok:
+        raise Refused("node")
+    row = seen.json()
+    if row["deleted"] and not force:
+        raise Refused("gone")
+    rid = _checked(kind, rid)
+    if kind == "port":
+        used = row.get("port")
+        if not used:
+            raise Refused("unknown port")
+        if rid == used:
+            return "in use"
+    requests.delete(f"/nodes/{node}/{kind}/{rid}")
+    return "removed"
+def load(payload):
+    if not isinstance(payload, dict):
+        raise TypeError("payload")
+    if not isinstance(payload["name"], str):
+        raise TypeError("name")
+    if not isinstance(payload["age"], int):
+        raise TypeError("age")
+    if not isinstance(payload["tags"], list):
+        raise TypeError("tags")
+    if payload["version"] is None:
+        raise ValueError("version")
+    if payload["version"] == 1:
+        return "old"
+    if payload["kind"] != "user":
+        raise ValueError("kind")
+    return "user"
+class Kind(enum.Enum):
+    INT = "int"
+    CHAR = "char"
+    STR = "str"
+    LIST = "list"
+    MAP = "map"
+    STRUCT = "struct"
+class Type:
+    def __init__(self, kind: Kind, of: "Type | None" = None, fields: "list[Type] | None" = None):
+        self.kind = kind
+        self.of = of
+        self.fields = fields
+    def simple(self):
+        return self.kind in (Kind.INT, Kind.CHAR, Kind.STR)
+def sample(name: str, t: Type) -> str:
+    if t.kind == Kind.INT:
+        return "0"
+    if t.kind == Kind.CHAR:
+        return "a"
+    if t.kind == Kind.STR:
+        return "ab"
+    if t.kind == Kind.LIST:
+        assert t.of is not None
+        return "[" + sample(name, t.of) + "]"
+    if t.kind == Kind.STRUCT:
+        assert t.fields
+        return "(" + ";".join(sample(name, f) for f in t.fields) + ")"
+    raise ValueError(name)
+@dataclass
+class Session:
+    cookie: str = ""
+    token: str = ""
+    expires: float = 0.0
+class Client:
+    def __init__(self, screen):
+        self.screen = screen
+        self.session = Session()
+    def login(self, cookie):
+        self.session.cookie = cookie
+        self.session.token = requests.post("/login", cookie).text
+    def ready(self):
+        if not self.session.cookie:
+            self.screen.failure("no cookie")
+            return False
+        return bool(self.session.token)
+    def play(self):
+        if not self.ready():
+            return None
+        return self.screen.show("play", self.session.token)
+class Connection:
+    def __init__(self):
+        self._client = None
+    def open(self, url):
+        self._client = requests.Session()
+    @property
+    def client(self):
+        if self._client is None:
+            raise RuntimeError("not connected")
+        return self._client
+connection = Connection()
+class Cache:
+    def __init__(self):
+        self.connection = connection
+    def read(self, key):
+        return self.connection.client.get(key)
+cache = Cache()
+def lookup(key):
+    found = cache.read(key)
+    if found.status_code != 200:
+        return None
+    return found.text
+class Tree:
+    def __init__(self):
+        self.levels = None
+        self.rows = None
+    def fit(self):
+        names = self.levels["names"]
+        out = {}
+        for name in names:
+            out[name] = self.rows.count(name)
+        return out
+class Builder:
+    def build(self, levels, rows):
+        tree = Tree()
+        tree.levels = levels
+        tree.rows = rows
+        return tree.fit()
+@dataclass
+class Line:
+    kind: str
+    text: str
+    number: int = 0
+@dataclass
+class Change:
+    path: str
+    lines: list[Line] = field(default_factory=list)
+    @property
+    def added(self):
+        return [line for line in self.lines if line.kind == "add"]
+    @property
+    def removed(self):
+        return [line for line in self.lines if line.kind == "del"]
+def weaker(change: Change) -> list[str]:
+    out = []
+    for old, new in zip(change.removed, change.added):
+        before = re.search(r"assert (\w+) == ", old.text)
+        after = re.search(r"assert (\w+)$", new.text)
+        if before and after and before.group(1) == after.group(1):
+            out.append(f"{change.path}:{new.number}")
+    return out
+def never(kind):
+    if kind == "a":
+        if kind == "b":
+            return 1
+    return 0
+def version(cmd):
+    done = subprocess.run([cmd, "--version"], capture_output=True, text=True)
+    if done.returncode != 0:
+        return None
+    first = done.stdout.splitlines()
+    if not first:
+        return None
+    if first[0] == "unknown":
+        return "?"
+    return first[0]
+=== head m.py
+import enum
+import re
+import subprocess
+from dataclasses import dataclass, field
+import requests
+NAME = re.compile(r"^[a-z][a-z0-9-]{2,30}$")
+class Refused(Exception):
+    pass
+def _name(rid):
+    rid = rid.strip()
+    if not NAME.fullmatch(rid) or ".." in rid:
+        raise Refused("name")
+    return rid
+def _port(rid):
+    rid = rid.strip()
+    if not rid or rid in (".", ".."):
+        raise Refused("port")
+    return rid
+def _checked(kind, rid):
+    if kind == "volume":
+        return _name(rid)
+    if kind == "port":
+        return _port(rid)
+    if kind == "host":
+        return _name(rid).lower()
+    raise Refused(f"kind {kind}")
+def remove(node, kind, rid, *, force=False):
+    seen = requests.get(f"/nodes/{node}")
+    if not seen.ok:
+        raise Refused("node")
+    row = seen.json()
+    if row["deleted"] and not force:
+        raise Refused("gone")
+    rid = _checked(kind, rid)
+    if kind == "port":
+        used = row.get("port")
+        if not used:
+            raise Refused("unknown port")
+        if rid == used:
+            raise Refused("in use")
+    requests.delete(f"/nodes/{node}/{kind}/{rid}")
+    return "removed"
+def load(payload):
+    if not isinstance(payload, dict):
+        raise TypeError("payload")
+    if not isinstance(payload["name"], str):
+        raise TypeError("name")
+    if not isinstance(payload["age"], int):
+        raise TypeError("age")
+    if not isinstance(payload["tags"], list):
+        raise TypeError("tags")
+    if payload["version"] is None:
+        raise ValueError("version")
+    if payload["version"] == 1:
+        return "first"
+    if payload["kind"] != "user":
+        raise ValueError("kind")
+    return "user"
+class Kind(enum.Enum):
+    INT = "int"
+    CHAR = "char"
+    STR = "str"
+    LIST = "list"
+    MAP = "map"
+    STRUCT = "struct"
+class Type:
+    def __init__(self, kind: Kind, of: "Type | None" = None, fields: "list[Type] | None" = None):
+        self.kind = kind
+        self.of = of
+        self.fields = fields
+    def simple(self):
+        return self.kind in (Kind.INT, Kind.CHAR, Kind.STR)
+def sample(name: str, t: Type) -> str:
+    if t.kind == Kind.INT:
+        return "0"
+    if t.kind == Kind.CHAR:
+        return "a"
+    if t.kind == Kind.STR:
+        return "ab"
+    if t.kind == Kind.LIST:
+        assert t.of is not None
+        return "[" + sample(name, t.of) + "]"
+    if t.kind == Kind.STRUCT:
+        assert t.fields
+        return "{" + ",".join(sample(name, f) for f in t.fields) + "}"
+    raise ValueError(name)
+@dataclass
+class Session:
+    cookie: str = ""
+    token: str = ""
+    expires: float = 0.0
+class Client:
+    def __init__(self, screen):
+        self.screen = screen
+        self.session = Session()
+    def login(self, cookie):
+        self.session.cookie = cookie
+        self.session.token = requests.post("/login", cookie).text
+    def ready(self):
+        if not self.session.cookie:
+            self.screen.failure("no cookie")
+            return False
+        return bool(self.session.token)
+    def play(self):
+        if not self.ready():
+            return None
+        return self.screen.show("play", token=self.session.token)
+class Connection:
+    def __init__(self):
+        self._client = None
+    def open(self, url):
+        self._client = requests.Session()
+    @property
+    def client(self):
+        if self._client is None:
+            raise RuntimeError("not connected")
+        return self._client
+connection = Connection()
+class Cache:
+    def __init__(self):
+        self.connection = connection
+    def read(self, key):
+        return self.connection.client.get(key)
+cache = Cache()
+def lookup(key):
+    found = cache.read(key)
+    if found.status_code != 200:
+        return None
+    return found.text.strip()
+class Tree:
+    def __init__(self):
+        self.levels = None
+        self.rows = None
+    def fit(self):
+        names = self.levels["names"]
+        out = {}
+        for name in names:
+            out[name] = self.rows.count(name) + 1
+        return out
+class Builder:
+    def build(self, levels, rows):
+        tree = Tree()
+        tree.levels = levels
+        tree.rows = rows
+        return tree.fit()
+@dataclass
+class Line:
+    kind: str
+    text: str
+    number: int = 0
+@dataclass
+class Change:
+    path: str
+    lines: list[Line] = field(default_factory=list)
+    @property
+    def added(self):
+        return [line for line in self.lines if line.kind == "add"]
+    @property
+    def removed(self):
+        return [line for line in self.lines if line.kind == "del"]
+def weaker(change: Change) -> list[str]:
+    out = []
+    for old, new in zip(change.removed, change.added):
+        before = re.search(r"assert (\w+) == ", old.text)
+        after = re.search(r"assert (\w+)$", new.text)
+        if before and after and before.group(1) == after.group(1):
+            out.append(f"{change.path}#{new.number}")
+    return out
+def never(kind):
+    if kind == "a":
+        if kind == "b":
+            return 2
+    return 0
+def version(cmd):
+    done = subprocess.run([cmd, "--version"], capture_output=True, text=True)
+    if done.returncode != 0:
+        return None
+    first = done.stdout.splitlines()
+    if not first:
+        return None
+    if first[0] == "unknown":
+        return ""
+    return first[0]
+=== expect
+m.Builder.build: same output_changed
+m.Client.play: same outside_changed
+m.Tree.fit: same_error output_changed
+m.load: same same_error output_changed
+m.lookup: same_error outside_changed
+m.never: same
+m.remove: same same_error error_changed
+m.sample: same_error output_changed
+m.version: same output_changed
+m.weaker: same output_changed

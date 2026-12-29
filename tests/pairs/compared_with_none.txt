@@ -1,0 +1,175 @@
+What the code compares with None can be None, whatever its annotation says.
+=== base m.py
+import os
+class Repo:
+    def __init__(self, url, token, name: str):
+        self.url = url
+        self._token = token
+        self.name = name
+    def head(self):
+        if self._token is None:
+            return "anonymous"
+        return self._token
+    def label(self):
+        if self.name is None:
+            return self.url
+        return self.name
+def order(o, limit=5):
+    if o.status is None:
+        return 0
+    if limit is None:
+        return 7
+    return o.status + limit
+def fetch(session, path):
+    if session is None:
+        session = os.environ
+    return session.get(path)
+def kind(x):
+    match x:
+        case None:
+            return "none"
+        case 1 | 2:
+            return "small"
+    return "other"
+def user(p, q):
+    if q == None or p in (None, ""):
+        return []
+    return [p, q]
+class Series:
+    pass
+def one(a):
+    if a is None:
+        return 1
+    return 3
+def two(particles, timeseries):
+    if particles is None and timeseries is None:
+        raise ValueError("neither")
+    elif particles is not None:
+        if timeseries is not None:
+            raise ValueError("both")
+    elif timeseries is not None:
+        if not isinstance(timeseries, dict):
+            raise ValueError("kind")
+    return timeseries
+def three(a, b, *, keys):
+    if a is None:
+        raise ValueError("a")
+    if b is not None:
+        raise ValueError("b")
+    return len(keys)
+def helper(x):
+    return x is None
+def four(a: str, b: int):
+    if a is None:
+        return 0
+    if b is None:
+        return b
+    return 5
+class Plain:
+    def __init__(self, n, conn):
+        self.n = n
+        self.x = conn.cursor()
+def a(value: Plain, other: Plain):
+    if value is None:
+        pass
+    return value == other, 1
+def b(value: Plain, other: Plain):
+    if value is None:
+        pass
+    return value in [other], 1
+def c(other: Plain):
+    return None == other, None in [other], None in (1, other), "a" in {other}, 1
+=== head m.py
+import os
+class Repo:
+    def __init__(self, url, token, name: str):
+        self.url = url
+        self._token = token
+        self.name = name
+    def head(self):
+        if self._token is None:
+            return "none"
+        return self._token
+    def label(self):
+        if self.name is None:
+            return "?" + str(self.url)
+        return self.name
+def order(o, limit=5):
+    if o.status is None:
+        return 1
+    if limit is None:
+        return 8
+    return o.status + limit
+def fetch(session, path):
+    if session is None:
+        session = {}
+    return session.get(path)
+def kind(x):
+    match x:
+        case None:
+            return "null"
+        case 1 | 2:
+            return "small"
+    return "other"
+def user(p, q):
+    if q == None or p in (None, ""):
+        return ()
+    return [p, q]
+class Series:
+    pass
+def one(a):
+    if a is None:
+        return 2
+    return 3
+def two(particles, timeseries):
+    if particles is None and timeseries is None:
+        raise ValueError("neither")
+    elif particles is not None:
+        if timeseries is not None:
+            raise ValueError("both")
+    elif timeseries is not None:
+        if not isinstance(timeseries, dict):
+            raise ValueError("a dict")
+    return timeseries
+def three(a, b, *, keys):
+    if a is None:
+        raise ValueError("a")
+    if b is not None:
+        raise ValueError("b")
+    return len(keys) + 1
+def helper(x):
+    return x is None
+def four(a: str, b: int):
+    if a is None:
+        return 0
+    if b is None:
+        return a
+    return 5
+class Plain:
+    def __init__(self, n, conn):
+        self.n = n
+        self.x = conn.cursor()
+def a(value: Plain, other: Plain):
+    if value is None:
+        pass
+    return value == other, 2
+def b(value: Plain, other: Plain):
+    if value is None:
+        pass
+    return value in [other], 2
+def c(other: Plain):
+    return None == other, None in [other], None in (1, other), "a" in {other}, 2
+=== expect
+m.Repo.head: same output_changed
+m.Repo.label: same output_changed
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.fetch: same
+m.four: same output_changed
+m.kind: same output_changed
+m.one: same output_changed
+m.order: same output_changed
+m.three: same_error output_changed
+m.two: same same_error
+m.user: same output_changed

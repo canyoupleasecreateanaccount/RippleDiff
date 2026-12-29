@@ -22,6 +22,29 @@ use crate::languages::python::enums::{CUSTOM_DUNDERS, ChangedBy, states_attribut
 const REPLAY_STATEMENTS: usize = 128;
 const REPLAY_STEPS: u64 = 20_000;
 
+/// Whether Python looks the name up on a class to do something with its
+/// objects (`__init__`, `__eq__`, `__getattr__`), so that setting it changes
+/// more than one attribute.
+fn hooks_into(name: &str) -> bool {
+    let Some(name) = name.strip_prefix("__").and_then(|n| n.strip_suffix("__")) else {
+        return false;
+    };
+    let operators = "add sub mul matmul truediv floordiv mod divmod pow lshift rshift and xor or";
+    let others = "init new del call class bases mro slots dict weakref hash bool len length_hint \
+        eq ne lt le gt ge repr str bytes format dir sizeof fspath \
+        getattr getattribute setattr delattr get set delete set_name init_subclass \
+        class_getitem instancecheck subclasscheck subclasshook prepare \
+        getitem setitem delitem missing iter next reversed contains \
+        neg pos abs invert int float complex index round trunc floor ceil \
+        enter exit await aiter anext aenter aexit \
+        copy deepcopy reduce reduce_ex getstate setstate getnewargs getnewargs_ex \
+        post_init match_args dataclass_fields dataclass_params";
+    let plain = |n: &str| operators.split(' ').any(|o| o == n);
+    plain(name)
+        || name.strip_prefix(['r', 'i']).is_some_and(plain)
+        || others.split_whitespace().any(|o| o == name)
+}
+
 impl<'s> Interp<'s> {
     /// A frame that evaluates code of a module at import time.
     pub(super) fn module_frame(&self, name: &str, module: &'s ParsedModule) -> Frame<'s> {
@@ -536,9 +559,21 @@ impl<'s> Interp<'s> {
                     continue;
                 }
                 let name = name.unwrap_or_default();
-                let made =
-                    self.decorate_in_frame(&mut frame, &d.expression, value.clone(), depth)?;
-                match made {
+                let made = self.decorate_in_frame(&mut frame, &d.expression, value.clone(), depth);
+                // What it sets is not known; the rest of the class is.
+                if !matches!(made, Ok(Some(_)))
+                    && let Some(set) = &rec.set_by_decorators
+                    && !set.names.iter().any(|n| hooks_into(n))
+                {
+                    let with = &module.text[d.expression.range()];
+                    for name in &set.names {
+                        let digest = format!("{}{with}", set.digest);
+                        self.set_from_import(&format!("{class}.{name}"), &digest);
+                    }
+                    self.reason = None;
+                    continue;
+                }
+                match made? {
                     // What a decorator from outside gives is taken to be the
                     // class, as it is for functions.
                     Some(Value::Object(o))

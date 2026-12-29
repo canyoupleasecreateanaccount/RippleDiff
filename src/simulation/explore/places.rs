@@ -386,9 +386,14 @@ impl<'e> Visitor<'e> for Chains<'e> {
 /// `entry` and the functions it calls, nearest first.
 fn reached(env: &dyn SimEnv, entry: &str) -> Vec<String> {
     const LOOKED_AT: usize = 40;
+    reached_of(env, entry, LOOKED_AT).0
+}
+
+/// About `most` of [`reached`], and whether these are all.
+pub(super) fn reached_of(env: &dyn SimEnv, entry: &str, most: usize) -> (Vec<String>, bool) {
     let mut all = vec![entry.to_owned()];
     let mut at = 0;
-    while at < all.len() && all.len() < LOOKED_AT {
+    while at < all.len() && all.len() < most {
         let calls = env.flow().nodes_of(&all[at]);
         let calls: Vec<&String> = calls
             .filter(|(_, n)| n.kind == NodeKind::Callsite)
@@ -401,7 +406,8 @@ fn reached(env: &dyn SimEnv, entry: &str) -> Vec<String> {
         }
         at += 1;
     }
-    all
+    let complete = at == all.len();
+    (all, complete)
 }
 
 /// The attributes the constructor of `class` leaves to other code to fill.
@@ -440,7 +446,8 @@ fn changes(env: &dyn SimEnv, place: &str) -> bool {
     }
     let all = all_stores(env, place);
     if all.is_empty() {
-        return !objects::has_attribute(env, class, name);
+        return !objects::has_attribute(env, class, name)
+            || set_by_name(env, class, name).is_some();
     }
     all.iter().any(|s| {
         let constructs = s.function.is_some_and(|f| {
@@ -614,7 +621,8 @@ fn all_stores<'e>(env: &'e dyn SimEnv, place: &str) -> Vec<Store<'e>> {
         }
         let line = index.line_of(owner).unwrap_or_default();
         let mut classes: Vec<String> = line.into_iter().map(str::to_owned).collect();
-        classes.extend(index.derived_from(owner));
+        let derived = index.derived_from(owner);
+        classes.extend(derived.iter().cloned());
         for class in classes {
             let Some(rec) = index.record_def(&class) else {
                 continue;
@@ -635,6 +643,15 @@ fn all_stores<'e>(env: &'e dyn SimEnv, place: &str) -> Vec<Store<'e>> {
                 };
                 let module = env.module_of(&symbol).unwrap_or(&rec.module);
                 Stores::find(&def.body, module, Some(def), &is_place, &mut out);
+            }
+            // `strict = True` in a class derived from this one.
+            if class != owner
+                && derived.contains(&class)
+                && let Some(body) = body_of(env, &class)
+            {
+                let is_place =
+                    |target: &Expr| matches!(target, Expr::Name(n) if n.id.as_str() == name);
+                Stores::find(body, &rec.module, None, &is_place, &mut out);
             }
         }
     } else if let Some(parsed) = env.parsed_module(owner) {
@@ -766,6 +783,74 @@ impl<'e> Visitor<'e> for Stores<'e, '_> {
     }
 }
 
+/// The statements of the body of `class`.
+fn body_of<'e>(env: &'e dyn SimEnv, class: &str) -> Option<&'e [Stmt]> {
+    let module = env.enums().record_def(class)?.module.as_str();
+    let within = class.strip_prefix(module)?.strip_prefix('.')?;
+    let mut body = &env.parsed_module(module)?.ast.body[..];
+    for part in within.split('.') {
+        body = body.iter().find_map(|s| match s {
+            Stmt::ClassDef(c) if c.name.id.as_str() == part => Some(&c.body[..]),
+            _ => None,
+        })?;
+    }
+    Some(body)
+}
+
+/// The value the body of `class`, or of the nearest base that has one,
+/// gives the attribute `name`, when a method sets attributes under names it
+/// is given: `setattr(self, name.lower(), value)`, `self.__dict__.update(kw)`.
+fn set_by_name<'e>(env: &'e dyn SimEnv, class: &str, name: &str) -> Option<&'e Expr> {
+    let line = env.enums().line_of(class)?;
+    let value = line.iter().find_map(|class| {
+        let mut found = Vec::new();
+        let is_place = |target: &Expr| matches!(target, Expr::Name(n) if n.id.as_str() == name);
+        Stores::find(body_of(env, class)?, "", None, &is_place, &mut found);
+        found.pop()?.value
+    })?;
+    let sets = line.iter().any(|class| {
+        let Some(rec) = env.enums().record_def(class) else {
+            return false;
+        };
+        rec.methods.keys().any(|method| {
+            let symbol = rec.symbol_of(class, method);
+            env.function(&symbol).is_some_and(|(def, ..)| {
+                let mut sets = SetsByName(false);
+                sets.visit_body(&def.body);
+                sets.0
+            })
+        })
+    });
+    sets.then_some(value)
+}
+
+/// Whether statements set attributes of `self` under names that are not
+/// written there.
+struct SetsByName(bool);
+
+impl<'e> Visitor<'e> for SetsByName {
+    fn visit_expr(&mut self, expr: &'e Expr) {
+        let is_self = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "self");
+        if let Expr::Call(c) = expr {
+            self.0 |= match (&*c.func, &*c.arguments.args) {
+                (Expr::Name(f), [object, name, _]) if f.id.as_str() == "setattr" => {
+                    is_self(object) && !name.is_string_literal_expr()
+                }
+                (Expr::Attribute(f), _) if f.attr.id.as_str() == "update" => match &*f.value {
+                    Expr::Attribute(d) => d.attr.id.as_str() == "__dict__" && is_self(&d.value),
+                    Expr::Call(v) => {
+                        matches!(&*v.func, Expr::Name(f) if f.id.as_str() == "vars")
+                            && v.arguments.args.first().is_some_and(is_self)
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+        }
+        walk_expr(self, expr);
+    }
+}
+
 /// The type the code writes for a place: `self.model: Model | None = None`,
 /// `model: Model | None = None` in the class or the module.
 fn annotated(env: &dyn SimEnv, place: &str) -> Option<String> {
@@ -786,17 +871,7 @@ fn annotated(env: &dyn SimEnv, place: &str) -> Option<String> {
         let Some(rec) = index.record_def(class) else {
             continue;
         };
-        let body = env.parsed_module(&rec.module).and_then(|parsed| {
-            let within = class.strip_prefix(rec.module.as_str())?.strip_prefix('.')?;
-            let mut body = &parsed.ast.body[..];
-            for part in within.split('.') {
-                body = body.iter().find_map(|s| match s {
-                    Stmt::ClassDef(c) if c.name.id.as_str() == part => Some(&c.body[..]),
-                    _ => None,
-                })?;
-            }
-            in_body(body, &rec.module)
-        });
+        let body = body_of(env, class).and_then(|body| in_body(body, &rec.module));
         if body.is_some() {
             return body;
         }
@@ -845,6 +920,13 @@ pub(super) fn values(place: &str, lits: &Literals, envs: &[&dyn SimEnv]) -> Vec<
             match ty {
                 Some(ty) => of_type(&ty),
                 None => outside = true,
+            }
+        }
+    }
+    if let Some((class, name)) = place.rsplit_once('.') {
+        for value in envs.iter().filter_map(|e| set_by_name(*e, class, name)) {
+            if let Some(Value::Bool(b)) = literal_default(value) {
+                push(&mut plain, Value::Bool(!b));
             }
         }
     }

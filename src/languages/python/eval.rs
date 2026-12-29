@@ -8680,6 +8680,11 @@ impl<'s> Interp<'s> {
         {
             return Ok(self.past_items(&v.clone(), *i).map(Value::Bool));
         }
+        if !self.raising.is_idle()
+            && let Some(raised) = self.raises_own(symbol, depth)?
+        {
+            return Err(raised);
+        }
         if symbol.starts_with("_pydantic.")
             && let Some(r) = self.model_native(symbol, &binding, depth)
         {
@@ -13481,7 +13486,7 @@ impl<'s> Interp<'s> {
                     if let Some(n) = self.guards.last_mut() {
                         *n += 1;
                     }
-                    let catches = self.enter_try(f, s);
+                    let catches = self.enter_try(f, s, depth);
                     let body = self.block(f, &s.body, depth);
                     if catches {
                         self.leave_try();
@@ -33206,7 +33211,7 @@ pub(crate) fn same_outside_class(a: &str, b: &str) -> bool {
 
 /// Whether an exception named `raised` is caught by `except handler`;
 /// `None` when the hierarchy of a user-defined exception decides it.
-fn exception_matches(raised: &str, handler: &str) -> Option<bool> {
+pub(crate) fn exception_matches(raised: &str, handler: &str) -> Option<bool> {
     use super::stdlib_exceptions::stdlib_exception;
     // Old names of OSError.
     let handler = match handler {

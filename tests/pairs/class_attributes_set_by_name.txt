@@ -1,0 +1,114 @@
+Class attributes that code sets by a name it is given, or that a derived class gives another value.
+=== base m.py
+import settings
+
+
+class Connector:
+    schemas = None
+
+    def __init__(self, database_name=None, **kwargs):
+        self.database_name = database_name
+        for attr, value in kwargs.items():
+            setattr(self, attr.lower(), value)
+
+
+class Dump(Connector):
+    single = True
+    row_security = False
+
+    def command(self):
+        cmd = "dump"
+        if self.single:
+            cmd += " --single"
+        return cmd
+
+
+class Updated:
+    row_security = False
+
+    def __init__(self, options):
+        self.__dict__.update(options)
+
+    def command(self):
+        return "dump"
+
+
+class Base:
+    strict = False
+
+    def check(self, n: int):
+        return n
+
+
+class Strict(Base):
+    strict = True
+
+
+class Fixed:
+    strict = False
+
+    def check(self, n: int):
+        return n
+=== head m.py
+import settings
+
+
+class Connector:
+    schemas = None
+
+    def __init__(self, database_name=None, **kwargs):
+        self.database_name = database_name
+        for attr, value in kwargs.items():
+            setattr(self, attr.lower(), value)
+
+
+class Dump(Connector):
+    single = True
+    row_security = False
+
+    def command(self):
+        cmd = "dump"
+        if self.single:
+            cmd += " --single"
+        if self.row_security:
+            cmd += " --row-security"
+        return cmd
+
+
+class Updated:
+    row_security = False
+
+    def __init__(self, options):
+        self.__dict__.update(options)
+
+    def command(self):
+        if self.row_security:
+            return "dump --row-security"
+        return "dump"
+
+
+class Base:
+    strict = False
+
+    def check(self, n: int):
+        if self.strict:
+            return n + 1
+        return n
+
+
+class Strict(Base):
+    strict = True
+
+
+class Fixed:
+    strict = False
+
+    def check(self, n: int):
+        if self.strict:
+            return n + 1
+        return n
+=== expect
+m.Base.check: same outside_changed branch_changed
+m.Dump.command: same output_changed
+m.Fixed.check: same
+m.Updated.command: same output_changed branch_changed

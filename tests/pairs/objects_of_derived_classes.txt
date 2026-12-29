@@ -67,4 +67,4 @@ class Build(Step):
 m.Collector.collect: same output_changed
 m.Market.get_market: same
 m.Shape.text: output_changed
-m.Step.run: same_error output_changed
+m.Step.run: same_error outside_changed output_changed

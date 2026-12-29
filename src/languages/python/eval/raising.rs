@@ -4,6 +4,10 @@
 //! `"?requests.get()#1 raises requests.Timeout": true`. Explore gives such
 //! stubs for the clauses the change is in (see `simulation::explore::reach`).
 //!
+//! A function of the analyzed code called in such a `try` may do so where the
+//! tried inputs do not lead: `"?shop.load() raises shop.Missing": true` makes
+//! the call raise before the function does anything.
+//!
 //! A `@contextmanager` function run as an entry gets the exceptions of the
 //! body of a `with` the same way: `"?with m.guard() raises KeyError": true`.
 
@@ -32,9 +36,27 @@ pub fn raised_by(key: &str) -> Option<(&str, &str)> {
         .then_some((call, class))
 }
 
+/// Whether `call` is known to raise `class`: such a call is tried before
+/// the others in the same `try`.
+pub fn is_likely(call: &str, class: &str) -> bool {
+    let of_files = ["open()", "os.", "shutil.", "pathlib.", "socket."];
+    match class.rsplit('.').next().unwrap_or(class) {
+        "ValueError" | "JSONDecodeError" => call.contains("json"),
+        "TypeError" => call.contains("json.dump"),
+        "OSError" | "FileNotFoundError" | "PermissionError" | "FileExistsError"
+        | "IsADirectoryError" | "NotADirectoryError" => {
+            of_files.iter().any(|start| call.starts_with(start))
+        }
+        "CalledProcessError" | "TimeoutExpired" => call.starts_with("subprocess."),
+        _ => false,
+    }
+}
+
 /// What the changed `except` clauses of a `try` catch.
 #[derive(Default)]
 struct Catching {
+    /// How deep the calls are at the `try`.
+    depth: usize,
     /// The classes outside code can raise.
     outside: Vec<String>,
     /// Classes of the analyzed code.
@@ -90,11 +112,14 @@ impl Raising {
 impl<'s> Interp<'s> {
     /// Enters the body of a `try`; whether [`Self::leave_try`] is to be
     /// called after it.
-    pub(super) fn enter_try(&mut self, f: &Frame<'s>, s: &ast::StmtTry) -> bool {
+    pub(super) fn enter_try(&mut self, f: &Frame<'s>, s: &ast::StmtTry, depth: usize) -> bool {
         let Some(code) = self.changed_code else {
             return false;
         };
-        let mut classes = Catching::default();
+        let mut classes = Catching {
+            depth,
+            ..Catching::default()
+        };
         for h in s.handlers.iter().filter(|h| code.in_handler(h)) {
             let ast::ExceptHandler::ExceptHandler(h) = h;
             let types: Vec<&Expr> = match h.type_.as_deref() {
@@ -179,7 +204,11 @@ impl<'s> Interp<'s> {
         }
         let catching = self.raising.catching.last();
         for class in catching.into_iter().flat_map(|c| &c.outside) {
-            if fits(class) && self.raising.found.len() < LISTED {
+            let room = match is_likely(&call, class) {
+                true => 2 * LISTED,
+                false => LISTED,
+            };
+            if fits(class) && self.raising.found.len() < room {
                 let question = format!("?{call}{RAISES}{class}");
                 if !self.raising.found.contains(&question) {
                     self.raising.found.push(question);
@@ -187,6 +216,35 @@ impl<'s> Interp<'s> {
             }
         }
         None
+    }
+
+    /// The function `symbol` of the analyzed code is called at `depth`: what
+    /// a stub makes it raise. Else notes what it could raise in a `try`
+    /// around the call.
+    pub(super) fn raises_own(&mut self, symbol: &str, depth: usize) -> R<Option<Abort>> {
+        let call = format!("{symbol}()");
+        let given = self.raising.given.get(&call).and_then(|all| all.first());
+        if let Some((class, key)) = given.cloned() {
+            self.answered_about(std::slice::from_ref(&call), key);
+            return match self.is_own_exception(&class) {
+                true => self.own_exception(&class, &call, depth),
+                false => Ok(Some(self.raised_outside(&class, &call))),
+            };
+        }
+        let made = usize::from(symbol.ends_with(".__init__"));
+        let near = |c: &&Catching| (c.depth + 1..=c.depth + 1 + made).contains(&depth);
+        let catching = self.raising.catching.last().filter(near);
+        let classes = catching.map(|c| c.own.iter().chain(&c.outside));
+        let new: Vec<String> = (classes.into_iter().flatten())
+            .map(|class| format!("?{call}{RAISES}{class}"))
+            .filter(|q| !self.raising.found.contains(q))
+            .collect();
+        for question in new {
+            if self.raising.found.len() < 2 * LISTED {
+                self.raising.found.push(question);
+            }
+        }
+        Ok(None)
     }
 
     /// A class of the analyzed code that is an exception.

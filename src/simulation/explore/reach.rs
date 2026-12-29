@@ -10,20 +10,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
 use anyhow::Result;
+use ruff_python_ast::visitor::{Visitor, walk_stmt};
+use ruff_python_ast::{Expr, Stmt};
 
 use super::ran::{Statements, fails_alike, is_known};
 use super::towards::{Answers, Towards};
 use super::{
-    Exploration, ExploreOptions, SPENT, SimEnv, carry_changed, counts_of, explore_rounds,
+    Exploration, ExploreOptions, Inputs, SPENT, SimEnv, carry_changed, counts_of, explore_rounds,
     extend_share, fails_everywhere, past_deadline, share_used_up,
 };
-use super::{MethodKind, beside_share, explore_round, method_kind, objects, places};
+use super::{MethodKind, beside_share, explore_round, method_kind, objects, places, primitive};
+use crate::languages::python::enums::dotted;
 use crate::languages::python::eval::endless::is_interrupt;
-use crate::languages::python::eval::raising::raised_by;
-use crate::languages::python::eval::{HAS_ITEMS, SECOND_ITEM, SET_BEFORE, environ, second_item};
+use crate::languages::python::eval::raising::{is_likely, raised_by};
+use crate::languages::python::eval::{
+    HAS_ITEMS, SECOND_ITEM, SET_BEFORE, environ, exception_matches, second_item,
+};
 use crate::languages::python::value::Value;
 use crate::languages::python::way::{Following, Way};
-use crate::model::ExploreCase;
+use crate::model::{ExploreCase, TypedValue};
 
 /// Cases added at most, and of them for one statement.
 const ADDED: usize = 24;
@@ -85,18 +90,73 @@ pub(super) fn not_set(cases: &[ExploreCase], given: &BTreeMap<String, Value>) ->
     out
 }
 
-/// Whether `call` is known to raise `class`: such a call is tried before
-/// the others in the same `try`.
-fn is_likely(call: &str, class: &str) -> bool {
-    let of_files = ["open()", "os.", "shutil.", "pathlib.", "socket."];
-    match class.rsplit('.').next().unwrap_or(class) {
-        "ValueError" | "JSONDecodeError" => call.contains("json"),
-        "OSError" | "FileNotFoundError" | "PermissionError" | "FileExistsError"
-        | "IsADirectoryError" | "NotADirectoryError" => {
-            of_files.iter().any(|start| call.starts_with(start))
+/// Whether what the function `call` (`shop.load()`) runs has a `raise` of
+/// `class` or of a class derived from it. `None` when it cannot be told:
+/// the function calls too much, or raises what another function returns.
+fn has_raise(env: &dyn SimEnv, symbol: &str, class: &str) -> Option<bool> {
+    const LOOKED_AT: usize = 200;
+    let index = env.enums();
+    let builtin = |name: &str| exception_matches(name, class) == Some(true);
+    let is = |name: &str| match index.record_def(name) {
+        _ if name == class => true,
+        Some(own) => {
+            (index.line_of(name)).is_some_and(|line| line.contains(&class))
+                || own.exception_base.as_deref().is_some_and(builtin)
         }
-        "CalledProcessError" | "TimeoutExpired" => call.starts_with("subprocess."),
-        _ => false,
+        None => builtin(name.strip_prefix("<builtin>.").unwrap_or(name)),
+    };
+    let (called, complete) = places::reached_of(env, symbol, LOOKED_AT);
+    let mut told = complete;
+    for f in &called {
+        let (Some((def, ..)), Some(module)) = (env.function(f), env.module_of(f)) else {
+            continue;
+        };
+        let mut raised = Raised::default();
+        raised.visit_body(&def.body);
+        for parts in raised.0 {
+            let full = index.resolve(module, &parts);
+            let name = full.unwrap_or_else(|| parts.join("."));
+            if is(&name) {
+                return Some(true);
+            }
+            told &= env.function(&name).is_none();
+        }
+    }
+    told.then_some(false)
+}
+
+/// How soon to try that `call` raises `class`: 0 when it is known to, 1
+/// when it may. `None` when what it runs never does.
+fn turn_of(envs: [&dyn SimEnv; 2], call: &str, class: &str) -> Option<usize> {
+    let symbol = call.strip_suffix("()").unwrap_or(call);
+    let mut own = (envs.into_iter())
+        .filter(|env| env.function(symbol).is_some())
+        .map(|env| has_raise(env, symbol, class))
+        .peekable();
+    if own.peek().is_none() {
+        return Some(usize::from(!is_likely(call, class)));
+    }
+    let own: Vec<Option<bool>> = own.collect();
+    match own.contains(&Some(true)) {
+        true => Some(0),
+        false => own.contains(&None).then_some(1),
+    }
+}
+
+/// The classes named in `raise` statements.
+#[derive(Default)]
+struct Raised<'e>(Vec<Vec<&'e str>>);
+
+impl<'e> Visitor<'e> for Raised<'e> {
+    fn visit_stmt(&mut self, stmt: &'e Stmt) {
+        if let Stmt::Raise(r) = stmt {
+            let class = match r.exc.as_deref() {
+                Some(Expr::Call(c)) => Some(&*c.func),
+                other => other,
+            };
+            self.0.extend(class.and_then(dotted));
+        }
+        walk_stmt(self, stmt);
     }
 }
 
@@ -190,11 +250,13 @@ pub(super) fn the_change(
     extend_share(FOR_THE_CHANGE);
     // What could bring a case to a changed `except` clause, with how the
     // cases that say so were made.
-    let mut raises: Vec<(String, bool, bool)> = Vec::new();
+    let mut raises: Vec<MayRaise> = Vec::new();
     let mut note = |cases: &[ExploreCase], any: bool, unfinished: bool| {
-        for question in cases.iter().flat_map(|c| &c.may_raise) {
-            if raises.iter().all(|(q, ..)| q != question) {
-                raises.push((question.clone(), any, unfinished));
+        for case in cases {
+            for question in &case.may_raise {
+                if raises.iter().all(|r| r.question != *question) {
+                    raises.push(MayRaise::of(case, question, any, unfinished));
+                }
             }
         }
     };
@@ -263,7 +325,9 @@ pub(super) fn the_change(
         best.counts = counts_of(&best.cases);
         break;
     }
+    let made = best.cases.len();
     with_a_way(before, after, best, options, &statements)?;
+    note(&best.cases[made..], true, false);
     with_heirs(before, after, best, options, &statements)?;
     with_state(before, after, best, options, &statements)?;
     with_two_items(before, after, best, options, &statements, looped)?;
@@ -551,16 +615,44 @@ fn with_state(
     Ok(())
 }
 
+/// A call that could bring a case to a changed `except` clause.
+struct MayRaise {
+    /// `?shop.load() raises OSError`.
+    question: String,
+    /// How the case that came to the call was made (see [`ExploreOptions`]).
+    any: bool,
+    unfinished: bool,
+    /// Its inputs and the answers it had, as far as they are plain values.
+    inputs: Inputs,
+    answers: BTreeMap<String, Value>,
+}
+
+impl MayRaise {
+    fn of(case: &ExploreCase, question: &str, any: bool, unfinished: bool) -> MayRaise {
+        let plain = |values: &BTreeMap<String, TypedValue>| {
+            (values.iter())
+                .filter_map(|(name, v)| Some((name.clone(), primitive(v)?)))
+                .collect()
+        };
+        MayRaise {
+            question: question.to_owned(),
+            any,
+            unfinished,
+            inputs: plain(&case.inputs),
+            answers: plain(&case.stubs),
+        }
+    }
+}
+
 /// Changed `except` clauses no case came to: adds cases in which one of the
-/// outside calls `raises` names (with how the cases that say so were made)
-/// raises what the clause catches.
+/// calls in `raises` raises what the clause catches.
 fn raised(
     before: &dyn SimEnv,
     after: &dyn SimEnv,
     best: &mut Exploration,
     options: &ExploreOptions<'_>,
     statements: &Statements<'_>,
-    mut raises: Vec<(String, bool, bool)>,
+    raises: Vec<MayRaise>,
 ) -> Result<()> {
     let entry = best.entry.clone();
     let mut left = statements.left_by(&best.cases);
@@ -570,47 +662,68 @@ fn raised(
     if left.iter().all(BTreeSet::is_empty) {
         return Ok(());
     }
+    // What the called code never raises by itself is not asked of it.
+    let mut raises: Vec<(usize, MayRaise)> = (raises.into_iter())
+        .filter_map(|r| {
+            let (call, class) = raised_by(&r.question)?;
+            Some((turn_of([before, after], call, class)?, r))
+        })
+        .collect();
+    if raises.is_empty() {
+        return Ok(());
+    }
+    // The clauses may be all the change is.
+    extend_share(FOR_THE_CHANGE);
     // One question of each exception first.
-    raises.sort_by_key(|(q, ..)| !raised_by(q).is_some_and(|(call, class)| is_likely(call, class)));
+    raises.sort_by_key(|(turn, _)| *turn);
     let mut of_class: BTreeMap<String, usize> = BTreeMap::new();
     let mut in_turn: Vec<_> = (raises.into_iter())
-        .filter_map(|(question, any, unfinished)| {
+        .filter_map(|(_, r)| {
             let turn = of_class
-                .entry(raised_by(&question)?.1.to_owned())
+                .entry(raised_by(&r.question)?.1.to_owned())
                 .or_default();
             *turn += 1;
-            Some((*turn, question, any, unfinished))
+            Some((*turn, r))
         })
         .collect();
     in_turn.sort_by_key(|(turn, ..)| *turn);
     let (mut added, mut body) = (0, false);
-    for (_, question, any, unfinished) in in_turn.into_iter().take(RAISED) {
-        if past_deadline() || share_used_up() {
+    for (_, r) in in_turn.into_iter().take(RAISED) {
+        let preferred = [r.inputs];
+        // In the case that came to the call, else in any other.
+        for answers in [Some(r.answers), None] {
+            if past_deadline() || share_used_up() {
+                break;
+            }
+            SPENT.with(|s| s.set(0));
+            let as_it_was = answers.is_some();
+            let mut stubs = answers.unwrap_or_default();
+            stubs.extend(options.fixed_stubs.clone());
+            stubs.insert(r.question.clone(), Value::Bool(true));
+            let raising = ExploreOptions {
+                fixed_stubs: &stubs,
+                max_cases: options.max_cases.min(LOOKING),
+                any_inputs: r.any,
+                untyped_as_objects: r.any || options.untyped_as_objects,
+                unfinished: r.unfinished,
+                preferred: if as_it_was { &preferred } else { &[] },
+                ..*options
+            };
+            let next = explore_rounds(before, after, &entry, &raising)?;
+            let came = these(next.cases, &left, EACH_RAISED);
+            if came.is_empty() {
+                continue;
+            }
+            body |= r.question.starts_with("?with ");
+            added += came.len();
+            best.cases.extend(came);
             break;
         }
-        SPENT.with(|s| s.set(0));
-        let mut stubs = options.fixed_stubs.clone();
-        let of_body = question.starts_with("?with ");
-        stubs.insert(question, Value::Bool(true));
-        let raising = ExploreOptions {
-            fixed_stubs: &stubs,
-            max_cases: options.max_cases.min(LOOKING),
-            any_inputs: any,
-            untyped_as_objects: any || options.untyped_as_objects,
-            unfinished,
-            preferred: &[],
-            ..*options
-        };
-        let next = explore_rounds(before, after, &entry, &raising)?;
-        let came = these(next.cases, &left, EACH_RAISED);
-        body |= of_body && !came.is_empty();
-        added += came.len();
-        best.cases.extend(came);
     }
     if added > 0 {
         best.notes.push(format!(
             "a changed `except` clause was not reached until {} raises what it catches; {added} case(s) where it does were added",
-            if body { "the body of the `with`" } else { "a call outside the analyzed code" }
+            if body { "the body of the `with`" } else { "a call in the `try`" }
         ));
         best.counts = counts_of(&best.cases);
     }

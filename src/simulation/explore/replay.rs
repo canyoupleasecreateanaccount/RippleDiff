@@ -6,9 +6,9 @@ use ruff_python_ast::{Expr, Operator};
 
 use crate::languages::python::eval::{SimEnv, literal_default};
 use crate::languages::python::value::Value;
-use crate::model::{EdgeKind, Exploration, Resolution, RunStatus, TypedValue};
+use crate::model::{EdgeKind, Exploration, Resolution, RunStatus};
 
-use super::Inputs;
+use super::{Inputs, primitive};
 
 const MAX_REPLAY_INPUTS: usize = 8;
 
@@ -306,26 +306,6 @@ fn affine(expr: &Expr) -> Option<(&str, Option<i64>)> {
             }
             _ => None,
         },
-        _ => None,
-    }
-}
-
-fn primitive(value: &TypedValue) -> Option<Value> {
-    match value.ty {
-        "NoneType" => Some(Value::None),
-        "bool" => match value.repr.as_str() {
-            "True" => Some(Value::Bool(true)),
-            "False" => Some(Value::Bool(false)),
-            _ => None,
-        },
-        "int" => value.repr.parse().ok().map(Value::Int),
-        "float" => value
-            .repr
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(Value::Float),
-        "str" => value.text.as_deref().map(Value::str),
         _ => None,
     }
 }

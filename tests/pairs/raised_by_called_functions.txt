@@ -1,0 +1,128 @@
+A changed `except` clause around a call of a function of the analyzed code whose `raise` no run gets to:
+cases in which the call raises what the clause catches.
+=== base m.py
+import store
+
+PARTS = []
+
+
+class Failed(Exception):
+    pass
+
+
+class Refused(Failed):
+    def __init__(self, key, when):
+        super().__init__(f"{key} is refused")
+        self.key = key
+
+
+def check(key):
+    exec(key, globals())
+    if PARTS:
+        raise Refused(key, 1)
+    if len(key) > 4000:
+        raise LookupError(key)
+    return key.upper()
+
+
+def load(key):
+    return check(key) + "!"
+
+
+def show(key: str):
+    try:
+        text = load(key)
+    except Failed as e:
+        return "failed"
+    return text
+
+
+def find(key: str):
+    try:
+        text = load(key)
+    except LookupError:
+        return ""
+    return text
+
+
+def quiet(key: str):
+    try:
+        text = load(key)
+    except OSError:
+        return ""
+    return text
+
+
+def close(key: str):
+    try:
+        load(key)
+    except Failed:
+        store.log(key)
+        raise SystemExit(1)
+    except LookupError:
+        raise SystemExit(2)
+=== head m.py
+import store
+
+PARTS = []
+
+
+class Failed(Exception):
+    pass
+
+
+class Refused(Failed):
+    def __init__(self, key, when):
+        super().__init__(f"{key} is refused")
+        self.key = key
+
+
+def check(key):
+    exec(key, globals())
+    if PARTS:
+        raise Refused(key, 1)
+    if len(key) > 4000:
+        raise LookupError(key)
+    return key.upper()
+
+
+def load(key):
+    return check(key) + "!"
+
+
+def show(key: str):
+    try:
+        text = load(key)
+    except Failed as e:
+        return "refused"
+    return text
+
+
+def find(key: str):
+    try:
+        text = load(key)
+    except LookupError:
+        return None
+    return text
+
+
+def quiet(key: str):
+    try:
+        text = load(key)
+    except OSError:
+        return None
+    return text
+
+
+def close(key: str):
+    try:
+        load(key)
+    except Failed:
+        raise SystemExit(1) from None
+    except LookupError:
+        raise SystemExit(2)
+=== expect
+m.show: output_changed unknown
+m.find: output_changed unknown
+m.quiet: unknown
+m.close: same outside_changed

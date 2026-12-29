@@ -6205,6 +6205,27 @@ fn accepts_new_input(annotation: Option<&str>, value: &Value) -> bool {
     }
 }
 
+/// The value of a case, when it is a plain one.
+fn primitive(value: &TypedValue) -> Option<Value> {
+    match value.ty {
+        "NoneType" => Some(Value::None),
+        "bool" => match value.repr.as_str() {
+            "True" => Some(Value::Bool(true)),
+            "False" => Some(Value::Bool(false)),
+            _ => None,
+        },
+        "int" => value.repr.parse().ok().map(Value::Int),
+        "float" => value
+            .repr
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite())
+            .map(Value::Float),
+        "str" => value.text.as_deref().map(Value::str),
+        _ => None,
+    }
+}
+
 fn input_index(values: &[Value], value: &Value) -> Option<usize> {
     values
         .iter()
@@ -8991,7 +9012,7 @@ fn confidence(
     }) {
         (
             Confidence::Medium,
-            "the versions differ where a call outside the repository, or the body of a `with`, raises an exception; whether it can is not known",
+            "the versions differ where a call, or the body of a `with`, is made to raise an exception; whether it can is not known",
         )
     } else if case.error_changed && run.result.exception_values.is_some() {
         (

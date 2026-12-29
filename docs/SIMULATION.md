@@ -804,6 +804,10 @@ a note says which places got a value. In a scenario a stub named like the attrib
 the same (`"m.Window.panel": {"new": "m.Panel", "args": {...}}`,
 `"m.manager": ...`). An attribute that only code outside the class sets is
 found when it is annotated; `mod.NAME = value` in another module is not.
+A class attribute counts as set by other code when a method sets
+attributes by a name it is given (`setattr(self, name.lower(), value)`,
+`self.__dict__.update(options)`), or a class derived from it gives it
+another value; a flag (`row_security = False`) gets the other one.
 
 `isinstance()` of a builtin value against a standard-library class outside
 its hierarchy (`io.TextIOBase`, `pathlib.Path`) is False, and against the
@@ -2006,6 +2010,14 @@ and adds up to 2 cases for each line this brings it to. Both versions get
 the same exception, so an exception only one of them catches shows as a
 changed error.
 
+A function of the analyzed code called in the `try` can be made to raise
+too: `"?shop.load() raises shop.Missing": true` (for a method
+`"?shop.Store.load() raises ..."`) makes every call of it raise before it
+does anything. Explore uses this where no case comes to the clause because
+the function raises only behind conditions no input meets, or stops at code
+that cannot be run. It asks only for exceptions the function, or what it
+calls, has a `raise` for; one that calls too much to tell comes after those.
+
 The body of a `with` belongs to its caller, so a context manager run on its
 own gets an empty one. `"?with app.db.session() raises ValueError": true`
 makes that body raise instead: Explore gives it for a changed `except`
@@ -2022,7 +2034,7 @@ occur. Every such case that is not unknown carries `confidence` (`high`,
 | Confidence | Rule |
 |---|---|
 | low | Either version raises an error of a value of the wrong kind (`'int' object has no attribute 'x'`, `string indices must be integers`), which a made-up input or stub value can cause. |
-| medium | A call outside the repository raises an exception in this case (below, "Exceptions of outside calls"); whether it can is not known. |
+| medium | A call, or the body of a `with`, is made to raise an exception in this case (above, "Exceptions of outside calls"); whether it can is not known. |
 | high, medium | A `raise` of each version makes the same type of exception with another number, boolean or enum member in it (a status, an exit code): high, or medium when the case relies on code outside the repository. |
 | low | Only the error changed (not the output), and the case relies on code outside the repository (`external`). |
 | high | The function takes no input, so nothing is made up. |

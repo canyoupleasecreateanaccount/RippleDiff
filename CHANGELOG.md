@@ -57,6 +57,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - Decorators and marks over `@contextmanager` and `@property` (`@final`, `@override`), names that a module only gives on from outside (`from ._native import column_index`), and an import inside a function of a name the module does not have: `ImportError`.
   - A class or a name that a module gives in one branch only (`try: from fastjson import Encoder` with a class of its own in the `except`, `if FLAG: ... else: class Options`): Explore asks which branch ran and runs both, also when another module imports it. The bases of such a class are those of its branch.
   - Models whose base comes with `from mongoengine import *`, and `super().__call__(x)` or any other `super().method()` whose class is outside, on objects made up for a parameter too.
+  - `os.path.commonprefix` of known names, and `const(...)` of MicroPython, which gives its argument.
   - Special names that the program loading a module gives it (`__salt__`, `__opts__`, `__grains__`): values from outside instead of a `NameError`.
   - Functions given to `threading.Thread`, `multiprocessing.Process` and `atexit.register` are compared with their arguments.
   - `getattr(model, "__call__")` and `hasattr(model, "__call__")` of an input: the method of its class, or a question.
@@ -115,6 +116,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 - Comparing two functions of a large repository is faster: whether a name is one of its own is looked up, not searched.
 
+- Three causes of runs that took all memory or more than ten minutes: a type written as many alternatives (`A | B | C | ...`, 20 and more), a long comprehension in a module-level constant (`[f(i) for i in range(5000)]`), and many places that read whole objects (`asdict(row)`, `x.model_dump()`) next to many writes of attributes.
+
+- A line on stderr says after a minute that the call graph takes long and that `--pycg-cap 300` makes it faster.
+
 - `itertools.combinations` of most of a long list (38 of 40) takes no longer than of few.
 
 - An input that Explore made and could not read back ended the run with exit code 2; now only that function is skipped, with the reason. A dictionary whose keys are objects of outside code is read back.
@@ -145,6 +150,8 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - Two versions that raise the same type of exception are no longer always the "same error": `HTTPException(404)` against `HTTPException(403)`, `sys.exit(2)` against `sys.exit(1)` or another number in an exception of the repository is a changed error, state left in an argument before the `raise` is compared, and so are calls outside before it. Reworded messages stay the same error.
 
 - Exceptions of classes from outside the repository were compared by their name and by a number at the start of their text: `ProgrammingError(msg="x", errno=1)` against `errno=2`, `Failed("x", 1)` against `Failed("x", 2)` and `CalledProcessError(returncode=1, ...)` against `2` were the "same error", and what the arguments did (`msg=log.append(n)`) was missing. The same class imported another way (`raise errors.Failed(...)`, then `from lib.errors import Failed`) was a changed error; now the full names are compared, so `requests.Timeout` against `httpx.Timeout` still is one, also when both are written `Timeout`.
+
+- What the import of a module does was taken for what the function does when only one version reads that module: a class that keeps its one object (`CONFIG = Config()` with a `__new__` that stores it) showed as a changed state in a function that did nothing to it.
 
 - `name + "s"` with a text from outside is true without a question about it.
 

@@ -259,31 +259,58 @@ pub fn metaclasses_tried(env: &dyn SimEnv) -> Vec<(String, Option<Vec<String>>)>
 /// module is imported: `None` when this is not known, `Some(None)` when
 /// nothing binds it.
 pub fn value_at_import(env: &dyn SimEnv, full: &str, limits: Limits) -> Option<Option<Value>> {
+    value_after_imports(env, &[], full, limits)
+}
+
+/// [`value_at_import`] once the names `others` were computed, too: what
+/// making them leaves in `full` (`CONFIG = Config()` of a class that keeps
+/// its one object) is there then.
+pub fn value_after_imports(
+    env: &dyn SimEnv,
+    others: &[&str],
+    full: &str,
+    limits: Limits,
+) -> Option<Option<Value>> {
     let stubs = HashMap::default();
     watch::reset();
     value::begin_run();
+    let steps = limits.max_steps;
     let mut interp = Interp::new(env, &stubs, limits);
-    let (owner, name) = full.rsplit_once('.')?;
-    let v = if env.enums().body_of(owner).is_some() {
-        interp.get_attribute(&Value::Class(owner.into()), name, 0)
-    } else if env.function(owner).is_some() {
-        interp.settle(full);
-        Ok(interp.module_state.get(full).cloned())
-    } else if let Some(m) = env.parsed_module(owner)
-        && !binds_dynamically(m)
-        && !module_names(m).1
-        && !m.ast.body.iter().any(|st| binds_at_import(st, name))
-    {
-        // At most functions bind it (`global server`).
-        Ok(None)
-    } else {
-        // `None`: it is not one the run follows.
-        interp.module_value(full, 0).map(|v| Some(v.flatten()))
-    };
+    for other in others {
+        interp.limits.max_steps = interp.steps + steps;
+        interp.name_at_import(env, other);
+    }
+    interp.limits.max_steps = interp.steps + steps;
+    let v = interp.name_at_import(env, full);
     value::begin_run();
-    match v.ok()? {
+    match v? {
         None => Some(None),
         Some(v) => v.map(Some),
+    }
+}
+
+impl Interp<'_> {
+    /// What [`value_at_import`] tells of `full`, still with its reason.
+    fn name_at_import(&mut self, env: &dyn SimEnv, full: &str) -> Option<Option<Val>> {
+        let interp = self;
+        let (owner, name) = full.rsplit_once('.')?;
+        let v = if env.enums().body_of(owner).is_some() {
+            interp.get_attribute(&Value::Class(owner.into()), name, 0)
+        } else if env.function(owner).is_some() {
+            interp.settle(full);
+            Ok(interp.module_state.get(full).cloned())
+        } else if let Some(m) = env.parsed_module(owner)
+            && !binds_dynamically(m)
+            && !module_names(m).1
+            && !m.ast.body.iter().any(|st| binds_at_import(st, name))
+        {
+            // At most functions bind it (`global server`).
+            Ok(None)
+        } else {
+            // `None`: it is not one the run follows.
+            interp.module_value(full, 0).map(|v| Some(v.flatten()))
+        };
+        v.ok()
     }
 }
 
@@ -27916,6 +27943,17 @@ impl<'s> Interp<'s> {
         {
             return self.eval(f, value_expr, depth);
         }
+        // `const(0xEC)` of MicroPython only tells its compiler that the
+        // number stays.
+        if let ([number], []) = (&*call.arguments.args, &*call.arguments.keywords)
+            && !matches!(number, Expr::Starred(_))
+            && dotted(&call.func)
+                .filter(|p| p.last() == Some(&"const") && !shadowed(f, p[0]))
+                .and_then(|p| self.resolve_in(f, &p))
+                .is_some_and(|full| full == "micropython.const")
+        {
+            return self.eval(f, number, depth);
+        }
         // `next(x for x in xs if p(x))`, `next((...), default)`: the first
         // item, read lazily.
         if let [Expr::Generator(g), rest @ ..] = &*call.arguments.args
@@ -28963,6 +29001,11 @@ impl<'s> Interp<'s> {
                         {
                             return Ok(Some(made));
                         }
+                        // `os.path.commonprefix(names)` through the module.
+                        let full = format!("{}.{method}", value::placeholder_label(&o.class));
+                        if let Some(r) = self.library_call(&full, &args, &kwargs, depth) {
+                            return r;
+                        }
                         Ok(self.external_on(o, &format!(".{method}"), &args, &kwargs))
                     }
                     None if self.snap.enums().computes_attr(&o.class, method)
@@ -29396,7 +29439,10 @@ impl<'s> Interp<'s> {
                         None => Some(p.join(".")),
                     });
                 return match origin {
-                    Some(origin) => Ok(self.external_call(&origin, &args, &kwargs)),
+                    Some(origin) => match self.library_call(&origin, &args, &kwargs, depth) {
+                        Some(r) => r,
+                        None => Ok(self.external_call(&origin, &args, &kwargs)),
+                    },
                     // `module.name()` with a module that has no such name.
                     None if let Expr::Attribute(a) = call.func.as_ref()
                         && let Some(path) = dotted(&a.value)
@@ -29770,9 +29816,20 @@ impl<'s> Interp<'s> {
             );
             return Some(Ok(Some(Value::None)));
         }
+        // `os.path.commonprefix(names)` of names that are known.
+        let plain = |v: &Value| matches!(v, Value::Str(_) | Value::None | Value::Int(_));
+        let known_names = || match args {
+            [Some(Value::Str(_))] => true,
+            [Some(v)] => v.seq_items().is_some_and(|names| {
+                let parts = |n: &Value| n.seq_items().is_some_and(|p| p.iter().all(plain));
+                names.iter().all(plain) || names.iter().all(parts)
+            }),
+            _ => false,
+        };
         // `heapq.heappush(heap, x)`, `bisect.bisect(a, x)`: the library has
         // them in Python.
         if let Some(own) = super::library::algorithm(callee)
+            && (!callee.ends_with(COMMON_PREFIX) || known_names())
             && (args.iter().flatten().any(is_mutable_arg)
                 || matches!(args.first(), Some(Some(v))
                     if v.seq_items().is_some() || matches!(v, Value::Str(_) | Value::Range(..))))
@@ -30834,6 +30891,8 @@ pub const MATH_CALLS: &[&str] = &[
     "math.degrees",
     "math.radians",
 ];
+
+const COMMON_PREFIX: &str = ".commonprefix";
 
 /// Pure calls on text that, given text from outside the analyzed code,
 /// give a value named by the call (`Interp::external_text`).

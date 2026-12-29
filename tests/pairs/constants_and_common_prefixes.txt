@@ -1,0 +1,61 @@
+Constants of MicroPython and the shared start of names.
+=== base m.py
+import os
+from micropython import const
+import micropython
+
+PAD = const(0xEC)
+WIDE = micropython.const(3)
+
+
+def bits(n: int):
+    return [(PAD >> i) & 1 for i in range(n % 5)] + [n]
+
+
+def wide(n: int):
+    return n * WIDE
+
+
+def start(a: str, b: str):
+    return os.path.commonprefix([a, b])
+
+
+def shared(names: list[str]):
+    return len(os.path.commonprefix(names))
+
+
+def none(n: int):
+    return os.path.commonprefix([]) + str(n)
+=== head m.py
+import os
+from micropython import const
+import micropython
+
+PAD = const(0xED)
+WIDE = micropython.const(3) + 1
+
+
+def bits(n: int):
+    return [(PAD >> i) & 1 for i in range(n % 5)] + [n]
+
+
+def wide(n: int):
+    return n * WIDE
+
+
+def start(a: str, b: str):
+    return os.path.commonprefix([a, b]) + "."
+
+
+def shared(names: list[str]):
+    return len(os.path.commonprefix(names)) + 1
+
+
+def none(n: int):
+    return os.path.commonprefix([]) + str(n + 1)
+=== expect
+m.bits: same output_changed
+m.none: output_changed
+m.shared: output_changed
+m.start: output_changed
+m.wide: same output_changed

@@ -1,0 +1,94 @@
+A singleton made at import, read lazily by one version only.
+=== base m.py
+import tables
+from conf import Config
+
+CONFIG = Config()
+
+
+def clean(a: int):
+    return a
+
+
+def level(a: int):
+    return CONFIG.get("level"), a
+
+
+def table(a: int):
+    return a
+=== head m.py
+import tables
+from conf import Config
+
+CONFIG = Config()
+
+
+def clean(a: int):
+    return a, tables.users
+
+
+def level(a: int):
+    return CONFIG.get("level"), a + 1
+
+
+def table(a: int):
+    tables.users
+    return a
+=== base tables.py
+from conf import Config
+
+CONFIG = Config()
+users = CONFIG.get("users")
+=== head tables.py
+from conf import Config
+
+CONFIG = Config()
+users = CONFIG.get("users")
+=== base conf.py
+from threading import Lock
+import yaml
+
+
+class Single(type):
+    _instances = {}
+    _lock = Lock()
+
+    def __call__(cls, *args, **kwargs):
+        with cls._lock:
+            if cls not in cls._instances:
+                cls._instances[cls] = super().__call__(*args, **kwargs)
+        return cls._instances[cls]
+
+
+class Config(metaclass=Single):
+    def __init__(self):
+        self.data = {"users": "u"}
+
+    def get(self, name):
+        return self.data.get(name)
+=== head conf.py
+from threading import Lock
+import yaml
+
+
+class Single(type):
+    _instances = {}
+    _lock = Lock()
+
+    def __call__(cls, *args, **kwargs):
+        with cls._lock:
+            if cls not in cls._instances:
+                cls._instances[cls] = super().__call__(*args, **kwargs)
+        return cls._instances[cls]
+
+
+class Config(metaclass=Single):
+    def __init__(self):
+        self.data = {"users": "u"}
+
+    def get(self, name):
+        return self.data.get(name)
+=== expect
+m.clean: output_changed
+m.level: output_changed
+m.table: same

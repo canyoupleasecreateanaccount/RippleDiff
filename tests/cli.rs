@@ -13655,6 +13655,30 @@ fn attribute_writes_are_followed_past_many_dynamic_reads() {
     }
 }
 
+/// Code that reads every field of an object (`asdict(row)`) is a reader of
+/// each attribute written, also when there are many such places, and only of
+/// objects of its class.
+#[test]
+fn attribute_writes_are_followed_past_many_reads_of_whole_objects() {
+    let mut dumps = String::new();
+    for i in 0..14 {
+        dumps.push_str(&format!(
+            "\n\ndef dump{i}(row: Row):\n    return asdict(row)\n"
+        ));
+    }
+    let src = |k: i32| {
+        format!(
+            "from dataclasses import asdict, dataclass\n\n\ndef predict(n):\n    return n + {k}\n\n\n@dataclass\nclass Row:\n    score: int = 0\n    title: str = ''\n\n    def rate(self, n):\n        self.score = predict(n)\n\n    def name(self, text):\n        self.title = text\n\n\n@dataclass\nclass Other:\n    size: int = 0\n\n\ndef other(o: Other):\n    return asdict(o)\n{dumps}"
+        )
+    };
+    let r = static_report(&src(1), &src(2));
+    let nodes = value_nodes(&r, "m.predict", "after");
+    for f in ["m.dump0", "m.dump13"] {
+        assert!(nodes.iter().any(|n| n.1 == f), "{f}: {nodes:?}");
+    }
+    assert!(!nodes.iter().any(|n| n.1 == "m.other"), "{nodes:?}");
+}
+
 /// Errors of `analysis.json` against the schema.
 fn schema_errors(report: &Value) -> Vec<String> {
     let schema: Value = serde_json::from_str(

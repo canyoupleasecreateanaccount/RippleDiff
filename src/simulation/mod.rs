@@ -2420,11 +2420,41 @@ fn left_in_modules(
                     _ => true,
                 };
             let alike = alike && given_alike;
+            // Nor is what only the import of the names it reads does: a
+            // class that keeps its objects, made where a module is imported.
+            let own = || {
+                let own = |of: &funcs::State, env: &dyn SimEnv, v: &Value| {
+                    of.contains_key(name) && !left_by_import(of, env, name, v)
+                };
+                own(states.0, before, &vb) || own(states.1, after, &va)
+            };
+            if alike && differs && !own() {
+                return None;
+            }
             if alike && !differs {
                 open.extend(open_parts(name, &vb, &va));
             }
             (alike && differs).then(|| (name.clone(), vb, va))
         })
+}
+
+/// Whether `v`, which a run left in the module-level name or class attribute
+/// `name`, is what it holds once the names the run read are computed.
+fn left_by_import(state: &funcs::State, env: &dyn SimEnv, name: &str, v: &Value) -> bool {
+    /// Names computed at most.
+    const MAX_NAMES: usize = 64;
+    // Attributes the run added count, too.
+    let same = |x: &Value| crate::languages::python::value::same_known_parts(x, v) == Some(true);
+    if matches!(kept_at_import(env, name), Some(Some(x)) if same(&x)) {
+        return true;
+    }
+    let names: BTreeSet<&str> = (state.keys())
+        .map(|n| n.strip_prefix(eval::READ_KEY).unwrap_or(n))
+        .filter(|n| !n.contains('@') && !n.starts_with(eval::CELL_KEY) && *n != name)
+        .collect();
+    let names: Vec<&str> = names.into_iter().take(MAX_NAMES).collect();
+    let v = eval::value_after_imports(env, &names, name, IMPORT_LIMITS);
+    matches!(v, Some(Some(x)) if same(&x))
 }
 
 /// The scenario run from its two sides: cells paired by node and compared.

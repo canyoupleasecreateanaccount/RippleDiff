@@ -27,6 +27,15 @@ are in [PILOT.md](PILOT.md).
   `eval` of a text; `json.dumps(cls=...)`; a class made by `type(name, ...)`
   in a function.
 - `abs(obj)` of an object without `__abs__` should be a `TypeError`.
+- A package at the root that only extends its `__path__` to `src/<package>`:
+  the imports of the real package stay outside.
+- PyCG takes more than 10 GB and ten minutes on 3.5 MB of Python whose
+  classes are made by a metaclass and mixins (pyTooling), 20 s and 0.9 GB
+  with `--pycg-cap 300`. That cap for all loses callers in 8 of 110 commits.
+  In a process of its own the call graph could be stopped and made again with
+  the lower cap.
+- A class that is only renamed (the old name gone, the same body) shows as a
+  changed result wherever an object of it is returned.
 
 ## From the work on partial reports
 

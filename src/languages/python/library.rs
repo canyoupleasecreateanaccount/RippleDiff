@@ -68,7 +68,8 @@ pub const PAST_ITEMS: &str = "_collections_abc._past_items";
 /// The module of functions the simulation calls itself.
 const FUNCTIONS: &str = "_functions";
 
-/// The module of the functions of `heapq` and `bisect`.
+/// The module of the functions of `heapq` and `bisect`, and of others that
+/// only work on lists.
 const ALGORITHMS: &str = "_algorithms";
 
 /// The function of the library that stands for one of the standard library
@@ -91,6 +92,7 @@ pub fn algorithm(callee: &str) -> Option<String> {
         ("bisect", "insort") => "insort_right",
         ("bisect", name) if BISECT.contains(&name) => name,
         ("heapq", name) if HEAPQ.contains(&name) => name,
+        ("os", "path.commonprefix") | ("posixpath", "commonprefix") => "commonprefix",
         _ => return None,
     };
     Some(format!("{ALGORITHMS}.{name}"))
@@ -381,7 +383,12 @@ mod tests {
         assert_eq!(base("typing.Set").as_deref(), Some("_builtins.set_"));
         assert_eq!(base("collections.abc.Buffer"), None);
         assert!(function(ITER_UNTIL).is_some() && !is_method(ITER_UNTIL));
-        for f in ["heapq.heappush", "heapq.merge", "bisect.insort"] {
+        for f in [
+            "heapq.heappush",
+            "heapq.merge",
+            "bisect.insort",
+            "os.path.commonprefix",
+        ] {
             assert!(algorithm(f).is_some_and(|f| function(&f).is_some() && !is_method(&f)));
         }
         assert_eq!(algorithm("heapq.nothing"), None);

@@ -1,0 +1,344 @@
+Types joined by many `|`, and constants made by long comprehensions.
+=== base m.py
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+@dataclass
+class S0:
+    n: int
+
+
+@dataclass
+class S1:
+    n: int
+
+
+@dataclass
+class S2:
+    n: int
+
+
+@dataclass
+class S3:
+    n: int
+
+
+@dataclass
+class S4:
+    n: int
+
+
+@dataclass
+class S5:
+    n: int
+
+
+@dataclass
+class S6:
+    n: int
+
+
+@dataclass
+class S7:
+    n: int
+
+
+@dataclass
+class S8:
+    n: int
+
+
+@dataclass
+class S9:
+    n: int
+
+
+@dataclass
+class S10:
+    n: int
+
+
+@dataclass
+class S11:
+    n: int
+
+
+@dataclass
+class S12:
+    n: int
+
+
+@dataclass
+class S13:
+    n: int
+
+
+@dataclass
+class S14:
+    n: int
+
+
+@dataclass
+class S15:
+    n: int
+
+
+@dataclass
+class S16:
+    n: int
+
+
+@dataclass
+class S17:
+    n: int
+
+
+@dataclass
+class S18:
+    n: int
+
+
+@dataclass
+class S19:
+    n: int
+
+
+@dataclass
+class S20:
+    n: int
+
+
+@dataclass
+class S21:
+    n: int
+
+
+@dataclass
+class S22:
+    n: int
+
+
+@dataclass
+class S23:
+    n: int
+
+Step = S0 | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 | S18 | S19 | S20 | S21 | S22 | S23
+Step2 = Step | Point
+SIZE = 9000
+ROWS = [n * 3 for n in range(SIZE)]
+PAIRS = [ROWS[n] + ROWS[0] for n in range(SIZE)]
+SMALL = [n * n for n in range(6) if n % 2]
+
+
+@dataclass
+class Point:
+    at: int
+
+
+@dataclass
+class Plan:
+    first: Step
+    rest: list[Step2] | None
+    limit: int | None | str
+
+
+def cost(plan: Plan):
+    if isinstance(plan.first, S0):
+        return 1
+    return 2
+
+
+def limit(plan: Plan):
+    return plan.limit
+
+
+def one(step: Step2):
+    return type(step).__name__
+
+
+def table(n: int):
+    return SMALL[n % 3] + ROWS[2]
+
+
+def far():
+    return PAIRS[2]
+
+
+def same(n: int):
+    return SMALL[1] + n
+=== head m.py
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+@dataclass
+class S0:
+    n: int
+
+
+@dataclass
+class S1:
+    n: int
+
+
+@dataclass
+class S2:
+    n: int
+
+
+@dataclass
+class S3:
+    n: int
+
+
+@dataclass
+class S4:
+    n: int
+
+
+@dataclass
+class S5:
+    n: int
+
+
+@dataclass
+class S6:
+    n: int
+
+
+@dataclass
+class S7:
+    n: int
+
+
+@dataclass
+class S8:
+    n: int
+
+
+@dataclass
+class S9:
+    n: int
+
+
+@dataclass
+class S10:
+    n: int
+
+
+@dataclass
+class S11:
+    n: int
+
+
+@dataclass
+class S12:
+    n: int
+
+
+@dataclass
+class S13:
+    n: int
+
+
+@dataclass
+class S14:
+    n: int
+
+
+@dataclass
+class S15:
+    n: int
+
+
+@dataclass
+class S16:
+    n: int
+
+
+@dataclass
+class S17:
+    n: int
+
+
+@dataclass
+class S18:
+    n: int
+
+
+@dataclass
+class S19:
+    n: int
+
+
+@dataclass
+class S20:
+    n: int
+
+
+@dataclass
+class S21:
+    n: int
+
+
+@dataclass
+class S22:
+    n: int
+
+
+@dataclass
+class S23:
+    n: int
+
+Step = S0 | S1 | S2 | S3 | S4 | S5 | S6 | S7 | S8 | S9 | S10 | S11 | S12 | S13 | S14 | S15 | S16 | S17 | S18 | S19 | S20 | S21 | S22 | S23
+Step2 = Step | Point
+SIZE = 9000
+ROWS = [n * 4 for n in range(SIZE)]
+PAIRS = [ROWS[n] + ROWS[0] for n in range(SIZE)]
+SMALL = [n * n for n in range(6) if n % 2]
+
+
+@dataclass
+class Point:
+    at: int
+
+
+@dataclass
+class Plan:
+    first: Step
+    rest: list[Step2] | None
+    limit: int | None | str
+
+
+def cost(plan: Plan):
+    if isinstance(plan.first, S0):
+        return 3
+    return 2
+
+
+def limit(plan: Plan):
+    return plan.limit, 0
+
+
+def one(step: Step2):
+    return type(step).__name__ + "!"
+
+
+def table(n: int):
+    return SMALL[n % 3] + ROWS[2]
+
+
+def far():
+    return PAIRS[2]
+
+
+def same(n: int):
+    return n + SMALL[1]
+=== expect
+m.cost: same output_changed
+m.far: output_changed
+m.limit: output_changed
+m.one: output_changed
+m.same: same
+m.table: output_changed

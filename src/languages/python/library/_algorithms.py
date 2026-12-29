@@ -1,5 +1,6 @@
 """`heapq` and `bisect`: the functions compare the items of the analyzed code
-and change the lists it gives them. They ask `<` in the order CPython does."""
+and change the lists it gives them. They ask `<` in the order CPython does.
+And `os.path.commonprefix`."""
 
 
 def _up(heap, first, at):
@@ -131,3 +132,18 @@ def insort_right(a, x, lo=0, hi=None, *, key=None):
 def insort_left(a, x, lo=0, hi=None, *, key=None):
     of = x if key is None else key(x)
     a.insert(bisect_left(a, of, lo, hi, key=key), x)
+
+
+def commonprefix(m):
+    if not m:
+        return ""
+    if not isinstance(m[0], (list, tuple)):
+        for name in m:
+            if not isinstance(name, str):
+                kind = type(name).__name__
+                raise TypeError(f"expected str, bytes or os.PathLike object, not {kind}")
+    first, last = min(m), max(m)
+    for i, c in enumerate(first):
+        if c != last[i]:
+            return first[:i]
+    return first

@@ -947,38 +947,15 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Callable")) => {
             "Callable".into()
         }
-        Expr::BinOp(b) if b.op == Operator::BitOr => match (b.left.as_ref(), b.right.as_ref()) {
-            (Expr::NoneLiteral(_), other) | (other, Expr::NoneLiteral(_)) => {
-                format!("optional:{}", annotation_type(env, module, Some(other))?)
-            }
-            (l, r) => {
-                let tags = [
-                    annotation_type(env, module, Some(l))?,
-                    annotation_type(env, module, Some(r))?,
-                ];
-                format!("union:{}", serde_json::json!(tags))
-            }
-        },
+        Expr::BinOp(b) if b.op == Operator::BitOr => {
+            union_annotation(env, module, &alternatives(expr))?
+        }
         Expr::Subscript(s) if dotted(&s.value).is_some_and(|p| p.last() == Some(&"Union")) => {
             let items: Vec<&Expr> = match s.slice.as_ref() {
                 Expr::Tuple(t) => t.elts.iter().collect(),
                 other => vec![other],
             };
-            let none = items.iter().any(|e| matches!(e, Expr::NoneLiteral(_)));
-            let tags: Option<Vec<String>> = items
-                .iter()
-                .filter(|e| !matches!(e, Expr::NoneLiteral(_)))
-                .map(|e| annotation_type(env, module, Some(e)))
-                .collect();
-            let inner = match tags?.as_slice() {
-                [one] => one.clone(),
-                many => format!("union:{}", serde_json::json!(many)),
-            };
-            if none {
-                format!("optional:{inner}")
-            } else {
-                inner
-            }
+            union_annotation(env, module, &items)?
         }
         // `Queue[int]`, `Page[Item]`: an object of the class.
         Expr::Subscript(s) => match dotted(&s.value) {
@@ -986,6 +963,44 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
             None => "?".into(),
         },
         _ => "?".into(),
+    })
+}
+
+/// The types of `A | B | C`, in order.
+fn alternatives(expr: &Expr) -> Vec<&Expr> {
+    let (mut all, mut left) = (Vec::new(), expr);
+    while let Expr::BinOp(b) = left
+        && b.op == Operator::BitOr
+    {
+        all.push(b.right.as_ref());
+        left = &b.left;
+    }
+    all.push(left);
+    all.reverse();
+    all
+}
+
+/// The tag of a type that is one of `items`. A union in a union is part of
+/// it: nested, each level would escape the text of the one inside again,
+/// which doubles its length.
+fn union_annotation(env: &dyn SimEnv, module: &str, items: &[&Expr]) -> Option<String> {
+    let none = items.iter().any(|e| matches!(e, Expr::NoneLiteral(_)));
+    let mut tags: Vec<String> = Vec::new();
+    for item in items.iter().filter(|e| !matches!(e, Expr::NoneLiteral(_))) {
+        let tag = annotation_type(env, module, Some(item))?;
+        let inner = tag.strip_prefix("union:");
+        match inner.and_then(|t| serde_json::from_str::<Vec<String>>(t).ok()) {
+            Some(inner) => tags.extend(inner),
+            None => tags.push(tag),
+        }
+    }
+    let inner = match tags.as_slice() {
+        [one] => one.clone(),
+        many => format!("union:{}", serde_json::json!(many)),
+    };
+    Some(match none {
+        true => format!("optional:{inner}"),
+        false => inner,
     })
 }
 

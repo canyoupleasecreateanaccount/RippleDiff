@@ -75,6 +75,21 @@ impl Lit {
         matches!(self, Lit::List(_) | Lit::Dict(_) | Lit::Set(_, false))
     }
 
+    /// How many values it holds, itself included.
+    fn weight(&self) -> usize {
+        match self {
+            Lit::List(items) | Lit::Tuple(items) | Lit::Set(items, _) => {
+                1 + items.iter().map(Lit::weight).sum::<usize>()
+            }
+            Lit::Dict(items) => {
+                1 + (items.iter())
+                    .map(|(k, v)| k.weight() + v.weight())
+                    .sum::<usize>()
+            }
+            _ => 1,
+        }
+    }
+
     /// A fresh value (containers are new objects on every read).
     pub fn value(&self) -> Value {
         match self {
@@ -1415,7 +1430,27 @@ fn const_eval(
     known: &BTreeMap<String, Lit>,
     aliases: &BTreeMap<String, String>,
 ) -> Option<Value> {
+    const_value(expr, known, aliases, &std::cell::Cell::new(CONST_WORK))
+}
+
+/// How many values one constant may take to compute. What takes more
+/// (`[f(i) for i in range(100_000)]`) is computed when a run reads it.
+const CONST_WORK: usize = 200_000;
+
+/// Takes `n` of the values left to compute; `None` when fewer are left.
+fn spend(work: &std::cell::Cell<usize>, n: usize) -> Option<()> {
+    work.set(work.get().checked_sub(n)?);
+    Some(())
+}
+
+fn const_value(
+    expr: &Expr,
+    known: &BTreeMap<String, Lit>,
+    aliases: &BTreeMap<String, String>,
+    work: &std::cell::Cell<usize>,
+) -> Option<Value> {
     use super::value::{BinOp, Flow, binop, negate};
+    spend(work, 1)?;
     if let Some(l) = literal(expr) {
         return Some(l.value());
     }
@@ -1448,6 +1483,13 @@ fn const_eval(
         }
     }
     let flow = match expr {
+        // `const(0xEC)` of MicroPython gives its argument.
+        Expr::Call(c)
+            if let ([number], []) = (&*c.arguments.args, &*c.arguments.keywords)
+                && gives_its_argument(&c.func, aliases) =>
+        {
+            return const_value(number, known, aliases, work);
+        }
         Expr::Call(c) => {
             // tuple(...), list(...), len(...), sorted(...) of constants.
             if let Expr::Name(n) = c.func.as_ref()
@@ -1459,7 +1501,7 @@ fn const_eval(
                     "tuple" | "list" | "len" | "sorted" | "frozenset" | "set"
                 )
             {
-                let v = const_eval(arg, known, aliases)?;
+                let v = const_value(arg, known, aliases, work)?;
                 if matches!(n.id.as_str(), "set" | "frozenset") {
                     let items = super::value::iterate_unordered(&v).ok()?;
                     return match super::value::make_set(items, n.id.as_str() == "frozenset") {
@@ -1489,7 +1531,7 @@ fn const_eval(
             {
                 let mut xs = Vec::new();
                 for a in &*c.arguments.args {
-                    match const_eval(a, known, aliases)? {
+                    match const_value(a, known, aliases, work)? {
                         Value::Int(i) => xs.push(i),
                         _ => return None,
                     }
@@ -1508,39 +1550,43 @@ fn const_eval(
             let Expr::Name(var) = &g.target else {
                 return None;
             };
-            let items = super::value::iterate(&const_eval(&g.iter, known, aliases)?).ok()?;
+            let items = super::value::iterate(&const_value(&g.iter, known, aliases, work)?).ok()?;
             let mut out = Vec::new();
+            let mut scope = known.clone();
             for item in items {
-                let mut scope = known.clone();
                 scope.insert(var.id.to_string(), Lit::from_value(&item)?);
                 let mut keep = true;
                 for cond in &g.ifs {
-                    keep &= const_eval(cond, &scope, aliases)?.truthy();
+                    keep &= const_value(cond, &scope, aliases, work)?.truthy();
                 }
                 if keep {
-                    out.push(const_eval(&lc.elt, &scope, aliases)?);
+                    out.push(const_value(&lc.elt, &scope, aliases, work)?);
                 }
             }
             return (out.len() <= super::value::MAX_ITEMS).then(|| Value::list(out));
         }
         Expr::Subscript(s) => {
-            let obj = const_eval(&s.value, known, aliases)?;
+            let obj = const_value(&s.value, known, aliases, work)?;
             if let Expr::Slice(sl) = s.slice.as_ref() {
                 let b = |e: &Option<Box<Expr>>| match e {
-                    Some(e) => const_eval(e, known, aliases),
+                    Some(e) => const_value(e, known, aliases, work),
                     None => Some(Value::None),
                 };
                 super::value::slice(&obj, &b(&sl.lower)?, &b(&sl.upper)?, &b(&sl.step)?)
             } else {
-                super::value::index(&obj, &const_eval(&s.slice, known, aliases)?)
+                super::value::index(&obj, &const_value(&s.slice, known, aliases, work)?)
             }
         }
-        Expr::Name(n) => return known.get(n.id.as_str()).map(Lit::value),
+        Expr::Name(n) => {
+            let l = known.get(n.id.as_str())?;
+            spend(work, l.weight())?;
+            return Some(l.value());
+        }
         Expr::List(l) => {
             let items = l
                 .elts
                 .iter()
-                .map(|e| const_eval(e, known, aliases))
+                .map(|e| const_value(e, known, aliases, work))
                 .collect::<Option<Vec<_>>>()?;
             return (items.len() <= super::value::MAX_ITEMS).then(|| Value::list(items));
         }
@@ -1548,7 +1594,7 @@ fn const_eval(
             let items = l
                 .elts
                 .iter()
-                .map(|e| const_eval(e, known, aliases))
+                .map(|e| const_value(e, known, aliases, work))
                 .collect::<Option<Vec<_>>>()?;
             return match super::value::make_set(items, false) {
                 Flow::Value(v) => Some(v),
@@ -1559,7 +1605,7 @@ fn const_eval(
             let items = l
                 .elts
                 .iter()
-                .map(|e| const_eval(e, known, aliases))
+                .map(|e| const_value(e, known, aliases, work))
                 .collect::<Option<Vec<_>>>()?;
             return (items.len() <= super::value::MAX_ITEMS).then(|| Value::tuple(items));
         }
@@ -1567,8 +1613,8 @@ fn const_eval(
             let out = Value::dict(Vec::new());
             let Value::Dict(cell) = &out else { return None };
             for item in &d.items {
-                let k = const_eval(item.key.as_ref()?, known, aliases)?;
-                let v = const_eval(&item.value, known, aliases)?;
+                let k = const_value(item.key.as_ref()?, known, aliases, work)?;
+                let v = const_value(&item.value, known, aliases, work)?;
                 if !matches!(super::value::dict_set(cell, k, v), Flow::Value(_)) {
                     return None;
                 }
@@ -1576,7 +1622,7 @@ fn const_eval(
             return Some(out);
         }
         Expr::UnaryOp(u) => {
-            let v = const_eval(&u.operand, known, aliases)?;
+            let v = const_value(&u.operand, known, aliases, work)?;
             match u.op {
                 UnaryOp::USub => negate(&v),
                 UnaryOp::Not => Flow::Value(Value::Bool(!v.truthy())),
@@ -1594,7 +1640,7 @@ fn const_eval(
             let and = b.op == ast::BoolOp::And;
             let mut last = None;
             for e in &b.values {
-                let v = const_eval(e, known, aliases)?;
+                let v = const_value(e, known, aliases, work)?;
                 let decided = v.truthy() != and;
                 last = Some(v);
                 if decided {
@@ -1604,14 +1650,14 @@ fn const_eval(
             Flow::Value(last?)
         }
         Expr::If(i) => {
-            let test = const_eval(&i.test, known, aliases)?;
+            let test = const_value(&i.test, known, aliases, work)?;
             let branch = if test.truthy() { &i.body } else { &i.orelse };
-            return const_eval(branch, known, aliases);
+            return const_value(branch, known, aliases, work);
         }
         Expr::Compare(c) if c.ops.len() == 1 => {
             use super::value::{CmpOp, compare};
-            let l = const_eval(&c.operands[0], known, aliases)?;
-            let r = const_eval(&c.operands[1], known, aliases)?;
+            let l = const_value(&c.operands[0], known, aliases, work)?;
+            let r = const_value(&c.operands[1], known, aliases, work)?;
             let op = match c.ops[0] {
                 ast::CmpOp::Eq => CmpOp::Eq,
                 ast::CmpOp::NotEq => CmpOp::NotEq,
@@ -1642,8 +1688,8 @@ fn const_eval(
             };
             super::value::bitop(
                 sym,
-                &const_eval(&b.left, known, aliases)?,
-                &const_eval(&b.right, known, aliases)?,
+                &const_value(&b.left, known, aliases, work)?,
+                &const_value(&b.right, known, aliases, work)?,
             )
         }
         Expr::BinOp(b) => {
@@ -1659,8 +1705,8 @@ fn const_eval(
             };
             binop(
                 op,
-                &const_eval(&b.left, known, aliases)?,
-                &const_eval(&b.right, known, aliases)?,
+                &const_value(&b.left, known, aliases, work)?,
+                &const_value(&b.right, known, aliases, work)?,
             )
         }
         _ => return None,
@@ -3099,6 +3145,9 @@ fn module_object(
         None if parts == ["object"] => "object".to_owned(),
         None => return None,
     };
+    if class == "micropython.const" {
+        return None;
+    }
     // `logger = logging.getLogger(__name__)`: the logger is the same
     // opaque object whatever its name.
     if class == "logging.getLogger" {
@@ -3124,6 +3173,20 @@ fn module_object(
         class,
         args,
         kwargs,
+    })
+}
+
+/// Whether `func` is `micropython.const`.
+fn gives_its_argument(func: &Expr, aliases: &BTreeMap<String, String>) -> bool {
+    dotted(func).is_some_and(|parts| {
+        parts.last() == Some(&"const")
+            && aliases.get(parts[0]).is_some_and(|base| {
+                let rest = parts[1..].iter().copied();
+                std::iter::once(base.as_str())
+                    .chain(rest)
+                    .eq(["micropython", "const"])
+                    || parts.len() == 1 && base == "micropython.const"
+            })
     })
 }
 

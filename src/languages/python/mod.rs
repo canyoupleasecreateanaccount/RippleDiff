@@ -2516,6 +2516,42 @@ pub struct Staged {
     counts: Counts,
 }
 
+/// How long the call graph of one version may take before a line on stderr
+/// says what makes it faster.
+#[cfg(feature = "cli")]
+const SLOW_CALL_GRAPH: std::time::Duration = std::time::Duration::from_secs(60);
+/// An object cap that needs far less time and memory than the default on
+/// code whose classes call each other in many ways.
+#[cfg(feature = "cli")]
+const FAST_PYCG_CAP: u32 = 300;
+
+/// `run`, the call graph with the object cap `cap`; nothing can stop it once
+/// it runs, so when it takes long the user hears once what to do about it.
+#[cfg(feature = "cli")]
+fn said_when_slow<T>(cap: u32, run: impl FnOnce() -> T) -> T {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if cap <= FAST_PYCG_CAP {
+        return run();
+    }
+    let (done, waiting) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            use std::sync::mpsc::RecvTimeoutError::Timeout;
+            if matches!(waiting.recv_timeout(SLOW_CALL_GRAPH), Err(Timeout)) {
+                SAID.call_once(|| {
+                    eprintln!(
+                        "The call graph has taken {} s so far. --pycg-cap {FAST_PYCG_CAP} needs less time and memory; some calls may then be unresolved.",
+                        SLOW_CALL_GRAPH.as_secs()
+                    );
+                });
+            }
+        });
+        // Dropped when `run` ends or panics: the waiting thread ends, too.
+        let _done = done;
+        run()
+    })
+}
+
 /// Parse a snapshot and build its call graph (see `Staged`).
 #[cfg(feature = "cli")]
 pub fn stage(
@@ -2733,8 +2769,10 @@ pub fn stage(
             // An internal assertion of PyCG on unusual code is an analysis error,
             // not a crash of the whole run.
             let analysed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                analyse(&request, &cwd, &mut |w| {
-                    warnings.push(w.to_string_lossy().into_owned())
+                said_when_slow(cap, || {
+                    analyse(&request, &cwd, &mut |w| {
+                        warnings.push(w.to_string_lossy().into_owned())
+                    })
                 })
             }))
             .map_err(|p| {
@@ -7257,6 +7295,7 @@ fn self_attributes(
     // Attribute (and family, when narrowed to it) -> the hub its writes
     // reach its many reads through.
     let mut attr_hubs: HashMap<String, String> = HashMap::default();
+    let mut whole_of: HashMap<Option<String>, Vec<&flow::AttrRead>> = HashMap::default();
     let mut still_written: BTreeSet<&str> = BTreeSet::new();
     for m in selves {
         for w in &m.writes {
@@ -7406,22 +7445,33 @@ fn self_attributes(
                     .copied();
                 // Reads of every field, when the class of one of the two
                 // is known: `asdict(x)`, `x.model_dump()`.
-                let fields = fam.is_none_or(|fam| {
-                    let known = |c: &&str| records.get(*c);
-                    fam.classes.iter().filter_map(known).any(|r| {
-                        r.kind != enums::RecordKind::Plain
-                            || r.bases.iter().any(|b| !records.contains_key(b))
-                    })
+                let of_family = fam.and(class.clone());
+                let whole = &*whole_of.entry(of_family.clone()).or_insert_with(|| {
+                    let fields = fam.is_none_or(|fam| {
+                        let known = |c: &&str| records.get(*c);
+                        fam.classes.iter().filter_map(known).any(|r| {
+                            r.kind != enums::RecordKind::Plain
+                                || r.bases.iter().any(|b| !records.contains_key(b))
+                        })
+                    });
+                    let whole = reads_of.get(flow::WHOLE_OBJECT).into_iter().flatten();
+                    whole
+                        .filter(|(_, _, c)| fields && (fam.is_some() || c.is_some()) && may_be(c))
+                        .map(|(_, r, _)| *r)
+                        .collect::<Vec<_>>()
                 });
-                let whole = reads_of.get(flow::WHOLE_OBJECT).into_iter().flatten();
-                let whole = whole
-                    .filter(|(_, _, c)| fields && (fam.is_some() || c.is_some()) && may_be(c))
-                    .map(|(_, r, _)| *r);
                 let on_classes = sites.class_stores.contains(attr);
                 let of_class = class_reads
                     .iter()
                     .filter(|(r, c)| on_classes && may_be(c) && named(r))
                     .map(|(r, _)| *r);
+                let link = |from: &str, to: &str, slot: &Option<String>| FlowLink {
+                    from: from.to_owned(),
+                    to: to.to_owned(),
+                    kind: EdgeKind::DefUse,
+                    slot: slot.clone(),
+                    resolution: Resolution::Possible,
+                };
                 // Many: each write reaches them through one hub.
                 let many = any.len() > MAX_DYNAMIC_READS;
                 if many {
@@ -7431,13 +7481,6 @@ fn self_attributes(
                         _ => String::new(),
                     };
                     let hub = format!("{prefix}:hub:dynamic-attribute-reads{of}");
-                    let link = |from: &str, to: &str, slot: &Option<String>| FlowLink {
-                        from: from.to_owned(),
-                        to: to.to_owned(),
-                        kind: EdgeKind::DefUse,
-                        slot: slot.clone(),
-                        resolution: Resolution::Possible,
-                    };
                     new_links.push(link(&w.node, &hub, &None));
                     if g.hubs.insert(hub.clone()) {
                         let to = any
@@ -7446,9 +7489,22 @@ fn self_attributes(
                         new_links.extend(to.map(|(c, slot)| link(&hub, c, slot)));
                     }
                 }
+                let many_whole = whole.len() > MAX_DYNAMIC_READS;
+                if many_whole {
+                    let of = of_family.map_or(String::new(), |c| format!("@{c}"));
+                    let hub = format!("{prefix}:hub:whole-object-reads{of}");
+                    new_links.push(link(&w.node, &hub, &None));
+                    if g.hubs.insert(hub.clone()) {
+                        let to = whole
+                            .iter()
+                            .filter_map(|r| Some((r.consumer.as_ref()?, &r.slot)));
+                        new_links.extend(to.map(|(c, slot)| link(&hub, c, slot)));
+                    }
+                }
+                let whole = if many_whole { &[][..] } else { &whole[..] };
                 let direct = if many { &[][..] } else { &any[..] };
                 let computed = direct.iter().chain(&some).copied().chain(of_module);
-                for r in computed.chain(of_class).chain(whole) {
+                for r in computed.chain(of_class).chain(whole.iter().copied()) {
                     if let Some(c) = &r.consumer {
                         new_links.push(FlowLink {
                             from: w.node.clone(),

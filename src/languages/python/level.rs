@@ -517,6 +517,7 @@ impl<'a> Levels<'a> {
             // fields, and an Enum its values.
             let made_of_body = snaps.iter().any(|s| {
                 s.enums.classes.contains_key(symbol)
+                    || s.enums.is_model(symbol)
                     || s.enums
                         .record_def(symbol)
                         .is_some_and(|r| r.kind != RecordKind::Plain)

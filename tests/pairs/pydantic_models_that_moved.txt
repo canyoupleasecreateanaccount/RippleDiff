@@ -1,0 +1,77 @@
+Models that only moved in the file are the same.
+=== base m.py
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+
+class Size(BaseModel):
+    n: int = Field(1, le=5)
+    names: list[str] = Field(default_factory=lambda: ["a"])
+
+    @field_validator("n")
+    @classmethod
+    def even(cls, v):
+        return v * 2
+
+
+class Around(BaseModel):
+    n: int = Field(1, le=5)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def around(cls, data, handler):
+        return handler(data)
+
+
+def size(n: int):
+    return Size(n=n).n
+
+
+def around(n: int):
+    return Around(n=n).n
+
+
+def other(n: int):
+    return Size(n=n).n + Around(n=n).n + 1
+=== head m.py
+"""A text above."""
+
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+# More lines.
+
+
+class Size(BaseModel):
+    n: int = Field(1, le=5)
+    # A comment.
+    names: list[str] = Field(default_factory=lambda: ["a"])
+
+    @field_validator("n")
+    @classmethod
+    def even(cls, v):
+        return v * 2
+
+
+class Around(BaseModel):
+
+    n: int = Field(1, le=5)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def around(cls, data, handler):
+        return handler(data)
+
+
+def size(n: int):
+    return Size(n=n).n
+
+
+def around(n: int):
+    return Around(n=n).n
+
+
+def other(n: int):
+    return Size(n=n).n + Around(n=n).n + 2
+=== expect
+m.size: not_explored
+m.around: not_explored
+m.other: same_error output_changed

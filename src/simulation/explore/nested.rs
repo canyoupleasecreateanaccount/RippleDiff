@@ -1221,7 +1221,8 @@ pub(super) fn in_front(
     Some(all)
 }
 
-/// `values` of an attribute with the literals it is compared with first.
+/// `values` of an attribute with the literals it is compared with first, and
+/// with the numbers on both sides of the only one.
 pub(super) fn compared_first(values: Vec<Value>, shape: &Shape) -> Vec<Value> {
     let kind = std::mem::discriminant::<Value>;
     let known = |l: &&Value| values.iter().any(|v| kind(v) == kind(l));
@@ -1232,6 +1233,16 @@ pub(super) fn compared_first(values: Vec<Value>, shape: &Shape) -> Vec<Value> {
         .take(2)
         .cloned()
         .collect();
+    if let [Value::Int(l)] = out.as_slice() {
+        let l = *l;
+        out.extend(l.checked_add(1).map(Value::Int));
+        if let Some(none) = values.iter().find(|v| matches!(v, Value::None)) {
+            push(&mut out, none.clone());
+        }
+        if !values.iter().any(|v| matches!(v, Value::Int(v) if *v < l)) {
+            out.extend(l.checked_sub(1).map(Value::Int));
+        }
+    }
     for v in values {
         push(&mut out, v);
     }

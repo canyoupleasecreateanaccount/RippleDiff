@@ -1,0 +1,168 @@
+A changed field, option or base of a pydantic model reaches what makes an object of it.
+=== base m.py
+from dataclasses import dataclass
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+@dataclass
+class Row:
+    n: int = 7
+
+
+def row():
+    return Row()
+
+
+class Bound(BaseModel):
+    n: int = Field(default=1, le=40)
+
+
+def bound(n: int):
+    return Bound(n=n)
+
+
+class Typed(BaseModel):
+    n: int
+
+
+def typed(n: int):
+    return Typed(n=n)
+
+
+class More(BaseModel):
+    n: int
+
+
+def more(n: int):
+    return More(n=n)
+
+
+class Default(BaseModel):
+    n: int = 1
+
+
+def default():
+    return Default()
+
+
+class Config(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    n: int = 1
+
+
+def config(n: int):
+    return Config(n=n, z=1)
+
+
+class Base(BaseModel):
+    n: int = 1
+
+
+class Below(Base):
+    z: int = 2
+
+
+def below(z: int):
+    return Below(z=z)
+
+
+def from_data(n: int):
+    return Bound.model_validate({"n": n})
+
+
+def nested(n: int):
+    return Outer(inner={"n": n})
+
+
+class Outer(BaseModel):
+    inner: Bound
+=== head m.py
+from dataclasses import dataclass
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+@dataclass
+class Row:
+    n: int = 8
+
+
+def row():
+    return Row()
+
+
+class Bound(BaseModel):
+    n: int = Field(default=1, le=3)
+
+
+def bound(n: int):
+    return Bound(n=n)
+
+
+class Typed(BaseModel):
+    n: str
+
+
+def typed(n: int):
+    return Typed(n=n)
+
+
+class More(BaseModel):
+    n: int
+    k: int = 5
+
+
+def more(n: int):
+    return More(n=n)
+
+
+class Default(BaseModel):
+    n: int = 2
+
+
+def default():
+    return Default()
+
+
+class Config(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    n: int = 1
+
+
+def config(n: int):
+    return Config(n=n, z=1)
+
+
+class Base(BaseModel):
+    n: int = 2
+
+
+class Below(Base):
+    z: int = 2
+
+
+def below(z: int):
+    return Below(z=z)
+
+
+def from_data(n: int):
+    return Bound.model_validate({"n": n})
+
+
+def nested(n: int):
+    return Outer(inner={"n": n})
+
+
+class Outer(BaseModel):
+    inner: Bound
+=== expect
+m.row: output_changed
+m.bound: same same_error branch_changed error_changed
+m.typed: branch_changed error_changed
+m.more: same
+m.default: output_changed
+m.config: branch_changed error_changed
+m.below: output_changed
+m.from_data: same same_error branch_changed error_changed
+m.nested: same same_error branch_changed error_changed

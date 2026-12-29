@@ -9063,11 +9063,10 @@ fn empty_and_outside_defaults_and_container_inputs() {
     assert!(cases.contains("{'"), "{cases}");
 }
 
-/// A pydantic model of the analyzed code built with values its fields
-/// keep (types, `Literal`, Enum, a nested model, `Field` bounds) has
-/// those fields and its constant defaults set. A value out of bounds, a
-/// required field not given or a validator leaves the fields unknown, as
-/// the call may raise or convert.
+/// A pydantic model of the analyzed code holds what pydantic makes of the
+/// values it is given (types, `Literal`, Enum, a nested model, `Field`
+/// bounds, validators) and its defaults. A value out of bounds and a
+/// required field not given raise pydantic's error.
 #[test]
 fn pydantic_model_fields_kept_by_validation_are_set() {
     let before = "from enum import Enum\nfrom typing import Literal, Optional\nfrom pydantic import BaseModel, Field, field_validator\n\nMAX = 48\n\n\nclass Kind(str, Enum):\n    TRAIN = \"train\"\n    BUS = \"bus\"\n\n\nclass Leg(BaseModel):\n    stop: str\n\n\nclass Req(BaseModel):\n    origin: str = Field(min_length=1, description=\"Start\")\n    mode: Literal[\"all\", \"train\"] = \"all\"\n    kind: Kind = Kind.TRAIN\n    leg: Optional[Leg] = None\n    max_results: int = Field(default=24, ge=1, le=MAX)\n\n\nclass Checked(BaseModel):\n    n: int\n\n    @field_validator(\"n\")\n    @classmethod\n    def double(cls, v):\n        return v * 2\n\n\ndef trip(origin: str, n: int):\n    req = Req(origin=origin, max_results=n, leg=Leg(stop=\"x\"))\n    return [req.max_results * 2, req.mode, req.kind.value, req.leg.stop, len(req.origin)]\n\n\ndef missing(n: int):\n    req = Req(max_results=n)\n    return req.max_results * 2\n\n\ndef checked(n: int):\n    return Checked(n=n).n * 2\n";
@@ -9085,29 +9084,34 @@ fn pydantic_model_fields_kept_by_validation_are_set() {
             let want = format!("[{}, 'all', 'train', 'x', {}]", n * 2, origin.len() - 2);
             assert_eq!(repr, want, "{k}");
         } else {
-            // What the model would hold is not known, only that the
-            // versions compute different things from it.
-            assert!(k["unknown"] == true || k["outside_changed"] == true, "{k}");
-            assert_eq!(k["output_changed"], false, "{k}");
+            let refused = |side: &str| {
+                let reason = k[side]["reason"].as_str().unwrap_or_default();
+                reason.starts_with("pydantic.ValidationError: ")
+            };
+            assert!(refused("before") && refused("after"), "{k}");
         }
     }
     assert!(cases.iter().any(|k| k["output_changed"] == true), "{entry}");
-    // The call raises: no result of the versions is said to differ.
     let entry = explored(out.path(), "m.missing");
-    assert_eq!(entry["counts"]["output_changed"], 0, "{entry}");
-    assert_eq!(entry["counts"]["same"], 0, "{entry}");
-    // What the validator leaves in the field is not known: `* 2` and `* 3`
-    // of it differ whatever it is.
+    for k in entry["cases"].as_array().unwrap() {
+        let reason = k["before"]["reason"].as_str().unwrap();
+        assert!(reason.contains("origin: Field required"), "{k}");
+        assert_eq!(k["before"]["reason"], k["after"]["reason"], "{k}");
+    }
+    // The validator doubles too, in each version by its own number.
     let entry = explored(out.path(), "m.checked");
-    assert_eq!(entry["counts"]["same"], 0, "{entry}");
-    let cases = entry["cases"].as_array().unwrap();
-    assert!(cases.iter().all(|k| k["confidence"] == "medium"), "{entry}");
+    for k in entry["cases"].as_array().unwrap() {
+        let n: i64 = k["inputs"]["n"]["repr"].as_str().unwrap().parse().unwrap();
+        for (side, by) in [("before", 2), ("after", 3)] {
+            let repr = k[side]["result"]["repr"].as_str().unwrap();
+            assert_eq!(repr, (n * by * by).to_string(), "{k}");
+        }
+    }
 }
 
-/// Outside text (`str(v)`, a slice of it) given to a `str` field with no
-/// length bound is kept by pydantic, so the model's fields are set; with a
-/// length bound it may fail, and they stay unknown: a field given as a
-/// keyword is then not the class body's default (`nights=n` is not 7).
+/// Outside text (`str(v)`, a slice of it) given to a `str` field is kept by
+/// the model; that it was checked against a length shows as a call outside
+/// the code, and the other fields are what they are given.
 #[test]
 fn pydantic_str_fields_keep_outside_text() {
     let before = "import requests\nfrom pydantic import BaseModel, Field\n\n\nclass Trip(BaseModel):\n    origin: str = Field(max_length=40)\n    date: str = Field(description=\"day\")\n    nights: int = 7\n\n\ndef plan(url: str, n: int):\n    when = str(requests.get(url).json()[\"departure\"])\n    trip = Trip(origin=\"Kyiv\", date=when[:10])\n    return trip.date, trip.origin, trip.nights, n * 2\n\n\ndef bounded(url: str, n: int):\n    name = str(requests.get(url).json()[\"origin\"])\n    trip = Trip(origin=name, date=\"x\", nights=n)\n    return trip.nights, n * 2\n";
@@ -9117,15 +9121,9 @@ fn pydantic_str_fields_keep_outside_text() {
     let c = &entry["counts"];
     assert_eq!(c["unknown"], 0, "{entry}");
     assert!(c["output_changed"].as_u64().unwrap() > 0, "{entry}");
-    // `nights` may be converted: a value from outside, not `n`.
     let entry = explored(out.path(), "m.bounded");
     assert_eq!(entry["counts"]["unknown"], 0, "{entry}");
-    assert!(
-        entry
-            .to_string()
-            .contains("(<external m.Trip object (if it is made).nights>, 4)"),
-        "{entry}"
-    );
+    assert!(entry.to_string().contains("(2, 4)"), "{entry}");
 }
 
 /// `with a(), b as x, c() as y:` runs as nested `with` statements, so a
@@ -9230,7 +9228,7 @@ fn comparisons_of_made_up_inputs_are_questions() {
 /// code (`origin: Station | None` in a pydantic model).
 #[test]
 fn methods_of_declared_attributes_of_made_up_inputs_run() {
-    let before = "from pydantic import BaseModel\n\n\nclass Station(BaseModel):\n    ids: dict\n\n    def id_for(self, provider: str):\n        return self.ids.get(provider)\n\n\nclass Request(BaseModel):\n    origin: Station | None = None\n\n\ndef pick(request: Request, n: int):\n    sid = request.origin.id_for(\"db\") if request.origin else None\n    if sid == \"x\":\n        return n * 2\n    return -n\n";
+    let before = "from models import BaseModel\n\n\nclass Station(BaseModel):\n    ids: dict\n\n    def id_for(self, provider: str):\n        return self.ids.get(provider)\n\n\nclass Request(BaseModel):\n    origin: Station | None = None\n\n\ndef pick(request: Request, n: int):\n    sid = request.origin.id_for(\"db\") if request.origin else None\n    if sid == \"x\":\n        return n * 2\n    return -n\n";
     let after = before.replace("n * 2", "n * 3");
     let out = explore_ok(before, &after);
     let entry = explored(out.path(), "m.pick");
@@ -9932,8 +9930,8 @@ fn pydantic_fields_keep_outside_values() {
 
 /// A pydantic model's `@model_validator(mode="after")` runs on the object
 /// once its fields are set, and `default_factory=list` gives each object
-/// a fresh list; a validator that raises `ValueError` makes the call
-/// unknown (pydantic raises a `ValidationError` then).
+/// a fresh list; when a validator raises `ValueError`, the call raises
+/// pydantic's `ValidationError`.
 #[test]
 fn pydantic_after_validators_run() {
     let before = "from pydantic import BaseModel, Field, model_validator\n\n\ndef tag(name: str) -> str:\n    return name if \":\" in name else name + \":latest\"\n\n\nclass Req(BaseModel):\n    model: str\n    fallbacks: list[str] = Field(default_factory=list)\n    stream: bool = True\n\n    @model_validator(mode=\"after\")\n    def _norm(self) -> \"Req\":\n        self.model = tag(self.model)\n        if self.model == \"bad:latest\":\n            raise ValueError(\"bad model\")\n        self.fallbacks = [tag(m) for m in self.fallbacks]\n        return self\n\n\ndef route(n: int):\n    r = Req(model=\"qwen\")\n    r.fallbacks.append(\"llama\")\n    other = Req(model=\"x:1\", stream=False)\n    return r.model, r.fallbacks, other.fallbacks, other.stream, n * 2\n";
@@ -9958,7 +9956,7 @@ fn pydantic_after_validators_run() {
     assert!(
         entry
             .to_string()
-            .contains("which pydantic turns into a ValidationError"),
+            .contains("pydantic.ValidationError: Value error, bad model"),
         "{entry}"
     );
 }

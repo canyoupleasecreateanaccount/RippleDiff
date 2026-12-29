@@ -1,0 +1,55 @@
+A field only the new version has is a difference where the code reads all fields.
+=== base m.py
+from dataclasses import dataclass, asdict
+from pydantic import BaseModel
+
+
+@dataclass
+class Row:
+    n: int
+
+
+def row(n: int):
+    return Row(n)
+
+
+def dumped(n: int):
+    return asdict(Row(n))
+
+
+class Item(BaseModel):
+    n: int
+
+
+def item(n: int):
+    return Item(n=n).model_dump()
+=== head m.py
+from dataclasses import dataclass, asdict
+from pydantic import BaseModel
+
+
+@dataclass
+class Row:
+    n: int
+    k: int = 5
+
+
+def row(n: int):
+    return Row(n)
+
+
+def dumped(n: int):
+    return asdict(Row(n))
+
+
+class Item(BaseModel):
+    n: int
+    k: int = 5
+
+
+def item(n: int):
+    return Item(n=n).model_dump()
+=== expect
+m.row: same
+m.dumped: output_changed
+m.item: output_changed

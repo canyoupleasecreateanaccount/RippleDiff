@@ -1309,28 +1309,62 @@ and `datetime.fromisoformat()` of an outside text an outside value, as
 is `dt.astimezone()`, which depends on the machine's time zone. A class
 method that a class of the analyzed code inherits from a base outside it
 (`Out.model_dump_json(row)` of a pydantic model) is a call outside, named
-`Out.model_dump_json`. `Out.model_validate(d)` and `Out.parse_obj(d)` are
-`Out(**d)`, and the fields of a model made of a dict from outside are
-values from outside, not the defaults of the class. `Model(name=..., n=...)` of a pydantic `BaseModel`
-subclass of the analyzed code sets the fields it is given and the
-constant defaults of the others when pydantic would keep each value as
-it is and cannot fail: every given value has exactly its field's type
-(`str`, `int`, `float`, `bool`, `None` where optional, a `Literal`
-choice, a member of the declared `Enum`, an instance of the declared
-model, any value for `Any`; an outside text is a `str`, whose length is
-not known, and another value from outside given to a `str`, `int`,
-`float` or `bool` field is taken to be of that type, which the run
-notes) and meets the field's `ge`, `gt`, `le`, `lt`,
-`min_length` and `max_length`, and every required field is given. A
-class with another validator, `model_config`, `Config`, an alias or a hook,
-another kind of value (pydantic may convert it) or a value out of bounds
-(pydantic raises) leaves the fields unknown: a field given as a keyword
-is then UNKNOWN, not the class body's default, as is any attribute of
-the class body given as a keyword to a constructor outside the analyzed
-code. A `@model_validator(mode="after")` method runs on the object once
-its fields are set (one that raises `ValueError` or `AssertionError`
-makes the call UNKNOWN: pydantic raises a `ValidationError` then), and a
-field with `default_factory=list` or `dict` holds a fresh empty one.
+`Out.model_dump_json`, when the class is not one of the models described
+in the next paragraphs.
+
+Classes derived from `pydantic.BaseModel` do what pydantic 2 does when their
+body holds only what is known here: fields with a type and a default,
+`Field(...)`, `Annotated[...]`, `PrivateAttr`, `ConfigDict` or `class
+Config`, `@field_validator`, `@model_validator`, `@validator` and
+`@root_validator` (`before` and `after`), `@computed_field`, methods and
+other classes. `Model(...)`, `Model.model_validate(d)`,
+`model_validate_json(text)` and `parse_obj(d)` then
+- give each value the type of its field, or a `ValidationError` with the
+  errors, places and texts of pydantic: `"3"` is `3` for `int`, `3` is an
+  error for `str`; numbers, texts, `bytes`, `None`, `Any`, `Literal`,
+  `Enum` classes, `Decimal`, `Optional` and unions, lists, tuples, sets,
+  dicts, other models, objects of the analyzed classes, type aliases and
+  `NewType`, at any depth. An object of `datetime`, `date`, `timedelta` or
+  `Path` is kept; one made from a text is a value from outside;
+- check `gt`, `ge`, `lt`, `le`, `multiple_of`, `min_length`, `max_length`,
+  `pattern` and `strict`, run the validators in pydantic's order, and use
+  the names of `alias` and `validation_alias`;
+- follow the options `extra`, `frozen`, `strict`, `validate_assignment`,
+  `validate_default`, `populate_by_name`, `str_strip_whitespace`,
+  `str_to_lower`, `use_enum_values`, `from_attributes` and
+  `coerce_numbers_to_str`.
+
+`model_dump`, `model_dump_json`, `model_copy`, `model_construct`, `dict()`,
+`json()`, `copy()`, `model_fields_set`, `==`, `repr` and `hash` of such an
+object are known too, and `Model.field` raises `AttributeError`, since
+pydantic takes the fields out of the class. Every rule is compared with
+pydantic 2 by two batteries of cases (`tests/batteries/third_party`).
+
+A value from outside given to a field is taken as one of the field's type,
+which the run notes; a bound it would be checked against is a call outside
+(`pydantic.Field(..., le=5)`), so that a changed bound shows as a changed
+use of outside code. A type that is not known here is one too
+(`pydantic.TypeAdapter(T).validate_python(v)`). When nothing in the code
+says that it needs pydantic 2 (`@validator`, `parse_obj`, `from
+pydantic.v1` and none of the newer names), what the two versions convert
+differently (a number given to `str`) and the texts of the errors are values
+from outside.
+
+Any other model (`mode="wrap"` validators, `BaseSettings`, `RootModel`,
+generic models, `SQLModel`, hooks such as `__get_pydantic_core_schema__`,
+decorators or bases that are not known) is made outside the code: its
+fields are values from outside. What pydantic calls of it (validators) and
+the text of its fields and options are compared between the versions, and a
+difference shows as a changed use of outside code.
+
+Explore makes models for inputs from values their fields take (a default that
+a call makes is one of them: the model is made without the field), tries values
+at the bounds only one version has, and runs what makes an object of a model
+when the body of the model changes: a bound, a type, a default, an option, a
+validator, also those of a base or of a model in a field. A field that only
+the new version has is no difference by itself; it is one where the code
+reads all fields (`model_dump()`, `asdict(...)`).
+
 `__import__(name)`, `importlib.import_module(name)` and
 `sys.modules[name]` give a module of the analyzed code or of the standard
 library by its name; for another name whether the import works is a

@@ -61,6 +61,12 @@ fn held(env: &dyn SimEnv, function: &str) -> Option<BTreeSet<Key>> {
     let mut own = Bounds::default();
     own.visit_body(&def.body);
     let mut keys = own.keys;
+    // What the models it names check their fields against.
+    for model in models::named_in(env, function) {
+        for v in models::checked_against(env, model) {
+            keys_of(&v, &mut keys);
+        }
+    }
     for parts in own.names {
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let value = match parts.as_slice() {
@@ -79,7 +85,7 @@ fn keys_of(v: &Value, keys: &mut BTreeSet<Key>) {
     let mut one = |v: &Value| match v {
         Value::Int(i) => _ = keys.insert(Key::Int(*i)),
         Value::Float(f) if f.is_finite() => _ = keys.insert(Key::Float(f.to_bits())),
-        Value::Str(s) if s.len() <= 200 => _ = keys.insert(Key::Str(s.to_string())),
+        Value::Str(s) if s.len() <= 1_000 => _ = keys.insert(Key::Str(s.to_string())),
         _ => {}
     };
     match v {

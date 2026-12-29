@@ -1,0 +1,31 @@
+A bound that a value from outside is checked against.
+=== base m.py
+import requests
+from pydantic import BaseModel, Field
+
+
+class Trip(BaseModel):
+    origin: str = Field(max_length=40)
+    nights: int = 7
+
+
+def bounded(url: str, n: int):
+    name = str(requests.get(url).json()["origin"])
+    trip = Trip(origin=name, nights=n)
+    return trip.nights
+=== head m.py
+import requests
+from pydantic import BaseModel, Field
+
+
+class Trip(BaseModel):
+    origin: str = Field(max_length=50)
+    nights: int = 7
+
+
+def bounded(url: str, n: int):
+    name = str(requests.get(url).json()["origin"])
+    trip = Trip(origin=name, nights=n)
+    return trip.nights
+=== expect
+m.bounded: outside_changed

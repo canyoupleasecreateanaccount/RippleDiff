@@ -23,11 +23,13 @@ use serde::{Deserialize, Serialize};
 
 mod attrs_fields;
 mod effects;
+pub mod models;
 pub(super) use effects::objects::IN_PLACE;
 mod reach;
 pub use reach::bound_at_import;
 
 use attrs_fields::AttrsField;
+pub use models::{ModelDef, ModelField};
 
 use super::ParsedModule;
 use super::value::{EnumKind, EnumMember, Value, equals};
@@ -384,6 +386,13 @@ pub struct EnumIndex {
     /// only while the index is built.
     #[serde(skip)]
     class_makers: BTreeMap<String, ClassMaker>,
+    /// Whether the code uses pydantic, and whether it may be pydantic 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pydantic: Option<bool>,
+    /// What the modules call the pydantic models (`Item`, and `I` of
+    /// `import Item as I`), for exploration.
+    #[serde(skip)]
+    pub(crate) model_words: BTreeSet<String>,
     /// Module-level type aliases (`String = Union[str, bytes]`) as
     /// annotation text, for exploration.
     #[serde(default)]
@@ -846,6 +855,9 @@ pub struct RecordDef {
     /// `__init__` sets.
     #[serde(default)]
     pub annotations: BTreeMap<String, String>,
+    /// What makes the class a pydantic model, when all of it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<Box<ModelDef>>,
 }
 
 /// The kind of a method whose name the class body gives another value after
@@ -914,6 +926,15 @@ impl RecordDef {
         match self.given.is_empty() {
             true => &self.fields,
             false => &self.given,
+        }
+    }
+
+    /// Whether the generated `__init__`, or that of a pydantic model, takes
+    /// the field `name`.
+    pub(crate) fn takes(&self, name: &str) -> bool {
+        match self.model.as_deref() {
+            Some(model) => model.field(name).is_some(),
+            None => self.taken().iter().any(|f| f.name == name),
         }
     }
 
@@ -3767,7 +3788,7 @@ fn field_options(expr: &Expr) -> FieldOptions {
     out
 }
 
-fn literal(expr: &Expr) -> Option<Lit> {
+pub(crate) fn literal(expr: &Expr) -> Option<Lit> {
     match expr {
         Expr::NumberLiteral(n) => match &n.value {
             Number::Int(i) => i.as_i64().map(Lit::Int),
@@ -4480,12 +4501,17 @@ impl EnumIndex {
             }
             index.note_class_makers(name, m);
         }
+        index.note_pydantic(modules);
         for (name, m) in modules {
             for (symbol, c, around) in classes_of(name, &m.ast.body) {
                 // The last one of a name at the top of the module, as
                 // before; the names of classes in classes are unique.
                 if !index.classes.contains_key(&symbol) {
-                    let def = index.record(name, &m.ast.body, c, around.as_ref());
+                    let mut def = index.record(name, &m.ast.body, c, around.as_ref());
+                    if index.pydantic.is_some() && !def.bases.is_empty() {
+                        let body = super::class_statements(c, &m.ast.body);
+                        def.model = index.model_body(name, &symbol, c, &body, &def);
+                    }
                     index.records.insert(symbol, def);
                 }
             }
@@ -4644,6 +4670,7 @@ impl EnumIndex {
                 rec.multiple_bases = rec.bases.len() > 1;
             }
         }
+        index.find_models();
         // Inherit fields, methods and opacity from record bases (nearest first).
         let symbols: Vec<String> = index.records.keys().cloned().collect();
         let mut direct: HashMap<String, Vec<String>> = index
@@ -4852,6 +4879,8 @@ impl EnumIndex {
                 }
             }
         }
+        index.inherit_models();
+        index.model_words = index.words_for_models();
         index.made_by_code = symbols
             .iter()
             .filter(|s| {
@@ -5351,6 +5380,7 @@ impl EnumIndex {
             slots: false,
             no_repr: false,
             annotations: BTreeMap::new(),
+            model: None,
         })
     }
 
@@ -5514,6 +5544,7 @@ impl EnumIndex {
             slots: false,
             no_repr: false,
             annotations: BTreeMap::new(),
+            model: None,
         };
         // `auto_attribs` of an attrs class: `None` guesses from the body.
         let mut attrs_auto: Option<bool> = None;
@@ -5988,6 +6019,8 @@ impl EnumIndex {
                             {
                                 "setter"
                             }
+                            // pydantic makes it a class method.
+                            _ if models::makes_class_method(full.as_deref(), f) => "classmethod",
                             _ => "decorated",
                         };
                         if !given {
@@ -6824,6 +6857,8 @@ impl EnumIndex {
             rebound: self.rebound.clone(),
             flag_dicts: BTreeMap::new(),
             class_makers: BTreeMap::new(),
+            pydantic: self.pydantic,
+            model_words: BTreeSet::new(),
             type_aliases: self.type_aliases.clone(),
             annotation_aliases: self.annotation_aliases.clone(),
             aliases,

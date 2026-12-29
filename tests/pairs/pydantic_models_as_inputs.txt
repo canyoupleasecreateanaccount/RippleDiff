@@ -1,0 +1,115 @@
+Inputs that are pydantic models are made from values their fields take.
+=== base m.py
+from pydantic import BaseModel, Field, field_validator
+
+
+class Req(BaseModel):
+    name: str = Field(min_length=2)
+    n: int = 3
+    tags: list[str] = []
+
+    @field_validator("name")
+    @classmethod
+    def lower(cls, v):
+        return v.lower()
+
+    def total(self):
+        return self.n * 2
+
+
+def route(req: Req):
+    if req.n > 2:
+        return req.name
+    return req.total()
+
+
+def dump(req: Req):
+    return req.model_dump()["n"] + 1
+
+
+def copy(req: Req):
+    return req.model_copy(update={"n": 4}).n + 1
+
+
+class Place(BaseModel):
+    ids: dict
+
+    def id_for(self, key: str):
+        return self.ids.get(key)
+
+
+class Ask(BaseModel):
+    origin: Place | None = None
+    limit: int | None = None
+
+
+def nested(ask: Ask, n: int):
+    if ask.origin and ask.origin.id_for("db") == "x":
+        return n * 2
+    return -n
+
+
+def above(ask: Ask, n: int):
+    if ask.limit and ask.limit > 5:
+        return n * 2
+    return -n
+=== head m.py
+from pydantic import BaseModel, Field, field_validator
+
+
+class Req(BaseModel):
+    name: str = Field(min_length=2)
+    n: int = 3
+    tags: list[str] = []
+
+    @field_validator("name")
+    @classmethod
+    def lower(cls, v):
+        return v.lower()
+
+    def total(self):
+        return self.n * 2
+
+
+def route(req: Req):
+    if req.n > 3:
+        return req.name
+    return req.total()
+
+
+def dump(req: Req):
+    return req.model_dump()["n"] + 2
+
+
+def copy(req: Req):
+    return req.model_copy(update={"n": 4}).n + 2
+
+
+class Place(BaseModel):
+    ids: dict
+
+    def id_for(self, key: str):
+        return self.ids.get(key)
+
+
+class Ask(BaseModel):
+    origin: Place | None = None
+    limit: int | None = None
+
+
+def nested(ask: Ask, n: int):
+    if ask.origin and ask.origin.id_for("db") == "x":
+        return n * 3
+    return -n
+
+
+def above(ask: Ask, n: int):
+    if ask.limit and ask.limit > 5:
+        return n * 3
+    return -n
+=== expect
+m.route: same output_changed branch_changed
+m.dump: output_changed
+m.copy: output_changed
+m.nested: same output_changed
+m.above: same output_changed

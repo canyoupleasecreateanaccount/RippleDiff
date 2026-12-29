@@ -22,6 +22,18 @@ use crate::simulation::explore::is_test_or_example;
 /// Values followed from one change, and functions found.
 const MAX_VALUES: usize = 2_000;
 const MAX_FUNCTIONS: usize = 400;
+/// Methods of pydantic models that make an object.
+const MAKE_MODELS: &[&str] = &[
+    "construct",
+    "from_orm",
+    "model_construct",
+    "model_validate",
+    "model_validate_json",
+    "model_validate_strings",
+    "parse_file",
+    "parse_obj",
+    "parse_raw",
+];
 /// Classes below one whose constructor runs the same code.
 const MAX_DERIVED: usize = 50;
 
@@ -440,6 +452,10 @@ impl<'a> Readers<'a> {
             if own != name {
                 self.add(format!("{}.{own}", &full[..at]), unit);
             }
+            // `Item.model_validate(row)` makes one.
+            if MAKE_MODELS.contains(&name) && self.snap.enums.is_model(&full[..at]) {
+                self.add(format!("{}()", &full[..at]), unit);
+            }
             let line = self.snap.enums.line_of(&full[..at]).unwrap_or_default();
             for class in line.into_iter().skip(1) {
                 let inherited = format!("{class}.{name}");
@@ -684,17 +700,23 @@ impl<'a> Readers<'a> {
     fn generated(&mut self, class: &str, c: &'a StmtClassDef, place: &Place<'a>) {
         let mut reads = Reads::default();
         let mut runs = Vec::new();
-        let fields = self.snap.enums.record_def(class).is_some_and(|d| {
-            matches!(
-                d.kind,
-                enums::RecordKind::Dataclass | enums::RecordKind::NamedTuple
-            )
-        });
+        let model = self.snap.enums.is_model(class);
+        let fields = model
+            || self.snap.enums.record_def(class).is_some_and(|d| {
+                matches!(
+                    d.kind,
+                    enums::RecordKind::Dataclass | enums::RecordKind::NamedTuple
+                )
+            });
         for s in &c.body {
             match s {
                 Stmt::Assign(a) if fields => reads.visit_expr(&a.value),
                 Stmt::AnnAssign(a) if fields => {
                     a.value.iter().for_each(|v| reads.visit_expr(v));
+                    // The models among them make their objects from dicts.
+                    if model {
+                        reads.visit_expr(&a.annotation);
+                    }
                 }
                 Stmt::FunctionDef(f) if run_by_constructor(f) => {
                     runs.push(format!("{class}.{}()", f.name));
@@ -702,7 +724,7 @@ impl<'a> Readers<'a> {
                 _ => {}
             }
         }
-        if reads.chains.is_empty() && runs.is_empty() {
+        if !fields && runs.is_empty() {
             return;
         }
         let mut made = vec![class.to_owned()];
@@ -715,11 +737,15 @@ impl<'a> Readers<'a> {
             }
             at += 1;
         }
+        let made_of = made[0].clone();
         for class in made {
             let unit = self.unit(Unit::Value(format!("{class}()")));
             self.register(&reads, place, unit);
             for f in &runs {
                 self.add(f.clone(), unit);
+            }
+            if class != made_of {
+                self.add(format!("{made_of}()"), unit);
             }
         }
     }

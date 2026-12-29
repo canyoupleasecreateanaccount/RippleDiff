@@ -105,4 +105,4 @@ class Named(models.Model):
 m.Item.cost: outside_changed
 m.Item.put: output_changed
 m.Meta.put: same
-m.Meta.shown: output_changed
+m.Meta.shown: same output_changed

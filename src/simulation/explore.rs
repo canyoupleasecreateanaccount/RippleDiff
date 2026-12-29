@@ -22,7 +22,7 @@ use ruff_python_ast::{self as ast, Expr, Number, Operator, Stmt, StmtFunctionDef
 use crate::languages::python::dates::{Date, DateTime, TimeDelta};
 use crate::languages::python::decimal::Dec;
 use crate::languages::python::enums::{
-    EnumIndex, FieldDefault, Lit, RecordDef, RecordKind, dotted, local_aliases,
+    EnumIndex, FieldDef, FieldDefault, Lit, RecordDef, RecordKind, dotted, local_aliases,
 };
 use crate::languages::python::eval::{
     CLOCK_CALLS, ENVIRONMENT_CALLS, SET_BEFORE, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS,
@@ -61,6 +61,7 @@ mod handed;
 mod json_texts;
 mod lookups;
 mod members;
+mod models;
 mod named;
 mod nested;
 mod nones;
@@ -438,7 +439,8 @@ impl Literals {
     }
 }
 
-/// Functions reachable from `entry` through resolved calls, in both snapshots.
+/// Functions reachable from `entry` through resolved calls, and the validators
+/// of the pydantic models they name.
 fn closure(env: &dyn SimEnv, entry: &str) -> Vec<String> {
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut todo = vec![entry.to_owned()];
@@ -455,6 +457,8 @@ fn closure(env: &dyn SimEnv, entry: &str) -> Vec<String> {
                 }
             }
         }
+        let models = models::named_in(env, &f);
+        todo.extend(models.into_iter().flat_map(models::validators));
     }
     seen.into_iter().collect()
 }
@@ -781,10 +785,10 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 tag.unwrap_or_else(|| "?".into())
             }
             Some(full)
-                if env
-                    .enums()
-                    .module_record(&full)
-                    .is_some_and(|r| r.opaque.is_none() && r.kind != RecordKind::Plain) =>
+                if env.enums().module_record(&full).is_some_and(|r| {
+                    r.opaque.is_none() && r.kind != RecordKind::Plain
+                        || models::by_fields(env, &full, r).is_some()
+                }) =>
             {
                 format!("record:{full}")
             }
@@ -1786,54 +1790,69 @@ fn record_fields(
     // False` added by the change): it keeps that default, so both versions
     // build the same object, as a constructor parameter only one version
     // takes does.
+    if def.model.is_some() {
+        def.fields = models::model_of(class, envs)?.as_fields();
+    }
     def.fields.retain(|f| {
         matches!(f.default, FieldDefault::Required)
             || envs.iter().all(|e| {
-                e.enums()
-                    .module_record(class)
-                    .is_none_or(|d| d.taken().iter().any(|g| g.name == f.name))
+                let record = e.enums().module_record(class);
+                record.is_none_or(|d| d.takes(&f.name))
             })
     });
     RECORD_DEPTH.with(|d| d.set(d.get() + 1));
-    let per: Option<Vec<Vec<Value>>> = def
-        .fields
-        .iter()
-        .map(|f| {
-            let tag = f.annotation.as_deref().and_then(|a| {
-                let parsed = crate::languages::python::nesting::parse_expression(a)?;
-                annotation_type(env, &def.module, Some(parsed.expr()))
-            });
-            let mut values = match tag.as_deref() {
-                Some(tag) => held_candidates(tag, lits, 4, envs)?,
-                None => named::candidates_named(None, &f.name, lits, 4, envs)?,
+    let of_field = |f: &FieldDef| {
+        let tag = f.annotation.as_deref().and_then(|a| {
+            let parsed = crate::languages::python::nesting::parse_expression(a)?;
+            let module = models::module_of_field(&def, &f.name).unwrap_or(&def.module);
+            annotation_type(env, module, Some(parsed.expr()))
+        });
+        let mut values = match tag.as_deref() {
+            Some(tag) => held_candidates(tag, lits, 4, envs)?,
+            None => named::candidates_named(None, &f.name, lits, 4, envs)?,
+        };
+        if let Some(shape) = lits.attributes.get(&f.name) {
+            let tag = tag.as_deref();
+            values = nested::compared_first(values, shape);
+            values = nested::in_front(Some(values), shape, tag, tag, &f.name, lits, envs, 4)?;
+            values.truncate(4);
+        }
+        if let FieldDefault::Literal(l) = &f.default {
+            let d = Value::from_json_lit(l);
+            values.retain(|v| !v.same(&d));
+            // An empty default says nothing of what the code reads in it.
+            let empty = match &d {
+                Value::Dict(d) => d.borrow().is_empty(),
+                Value::List(l) => l.borrow().is_empty(),
+                Value::None => true,
+                _ => false,
             };
-            if let Some(shape) = lits.attributes.get(&f.name) {
-                let tag = tag.as_deref();
-                values = nested::compared_first(values, shape);
-                values = nested::in_front(Some(values), shape, tag, tag, &f.name, lits, envs, 4)?;
-                values.truncate(4);
-            }
-            if let FieldDefault::Literal(l) = &f.default {
-                let d = Value::from_json_lit(l);
-                values.retain(|v| !v.same(&d));
-                // An empty default says nothing of what the code reads in it.
-                let empty = match &d {
-                    Value::Dict(d) => d.borrow().is_empty(),
-                    Value::List(l) => l.borrow().is_empty(),
-                    Value::None => true,
-                    _ => false,
-                };
-                let read = lits
-                    .attributes
-                    .get(&f.name)
-                    .is_some_and(nested::Shape::is_container);
-                let at = usize::from(empty && read && !values.is_empty());
-                values.insert(at, d);
-                values.truncate(4);
-            }
-            (!values.is_empty()).then_some(values)
-        })
-        .collect();
+            let read = lits
+                .attributes
+                .get(&f.name)
+                .is_some_and(nested::Shape::is_container);
+            let at = usize::from(empty && read && !values.is_empty());
+            values.insert(at, d);
+            values.truncate(4);
+        }
+        (!values.is_empty()).then_some(values)
+    };
+    let per: Option<Vec<Vec<Value>>> = match def.model {
+        Some(_) => {
+            let made = |f: &FieldDef| {
+                let read = lits.reads.contains(&f.name);
+                let values = of_field(f);
+                Some((
+                    f.clone(),
+                    models::values_of_field(env, &def, &f.name, values, read, 5)?,
+                ))
+            };
+            let (fields, per) = def.fields.iter().filter_map(made).unzip();
+            def.fields = fields;
+            Some(per)
+        }
+        None => def.fields.iter().map(of_field).collect(),
+    };
     RECORD_DEPTH.with(|d| d.set(d.get() - 1));
     Some((def, per?))
 }
@@ -1849,7 +1868,7 @@ fn made_by_call(class: &str, def: &RecordDef, envs: &[&dyn SimEnv]) -> bool {
     let takes = |e: &&dyn SimEnv| {
         e.enums()
             .module_record(class)
-            .is_none_or(|d| (def.fields.iter()).all(|f| d.taken().iter().any(|g| g.name == f.name)))
+            .is_none_or(|d| def.fields.iter().all(|f| d.takes(&f.name)))
     };
     let computed = |e: &&dyn SimEnv| {
         e.enums().module_record(class).is_some_and(|d| {
@@ -1858,6 +1877,9 @@ fn made_by_call(class: &str, def: &RecordDef, envs: &[&dyn SimEnv]) -> bool {
                 .any(|f| !known(&f.name) && !matches!(f.default, FieldDefault::Literal(_)))
         })
     };
+    if def.model.is_some() {
+        return true;
+    }
     def.kind == RecordKind::Dataclass
         && (envs
             .iter()
@@ -1871,10 +1893,16 @@ fn made_by_call(class: &str, def: &RecordDef, envs: &[&dyn SimEnv]) -> bool {
 /// what fails in it.
 fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: Option<bool>) -> Value {
     if let Some(unfinished) = call {
-        let taken = def.fields.iter().zip(values).filter(|(f, _)| !f.no_init);
+        let args = match &def.model {
+            Some(model) => models::arguments(model, def, values),
+            None => (def.fields.iter().zip(values))
+                .filter(|(f, _)| !f.no_init)
+                .map(|(f, v)| (f.parameter(def.attrs), v))
+                .collect(),
+        };
         return Value::New(std::rc::Rc::new(crate::languages::python::value::NewVal {
             class: class.to_owned(),
-            args: taken.map(|(f, v)| (f.parameter(def.attrs), v)).collect(),
+            args,
             unfinished,
         }));
     }
@@ -6608,7 +6636,10 @@ fn explore_round(
             .iter()
             .find_map(|e| e.enums().module_record(class).cloned());
         match def {
-            Some(def) if def.kind != RecordKind::Plain && !def.own_init() => {
+            Some(def)
+                if def.kind != RecordKind::Plain && !def.own_init()
+                    || models::model_of(class, &[after, before]).is_some() =>
+            {
                 let Some((def, per)) = record_fields(class, &lits, &[after, before]) else {
                     return Ok(skipped(format!(
                         "fields of {class} have types outside the simulation subset"

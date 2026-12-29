@@ -1,0 +1,57 @@
+Validators without @classmethod.
+=== base m.py
+from pydantic import BaseModel, field_validator, model_validator, validator
+
+KNOWN = ["hg19", "hg38"]
+
+
+class Url(BaseModel):
+    version: str
+    count: int = 0
+
+    @field_validator("version")
+    def known(cls, value) -> str:
+        assert value in KNOWN, f"{value} is not known"
+        return value
+
+    @model_validator(mode="before")
+    def early(cls, data):
+        return dict(data, count=1)
+
+
+class Old(BaseModel):
+    version: str
+
+    @validator("version")
+    def known(cls, value):
+        return value + "1"
+=== head m.py
+from pydantic import BaseModel, field_validator, model_validator, validator
+
+KNOWN = ["hg19", "hg38", "canfam3"]
+
+
+class Url(BaseModel):
+    version: str
+    count: int = 0
+
+    @field_validator("version")
+    def known(cls, value) -> str:
+        assert value in KNOWN, f"{value} is not known"
+        return value
+
+    @model_validator(mode="before")
+    def early(cls, data):
+        return dict(data, count=2)
+
+
+class Old(BaseModel):
+    version: str
+
+    @validator("version")
+    def known(cls, value):
+        return value + "2"
+=== expect
+m.Url.known: same same_error branch_changed error_changed
+m.Url.early: output_changed
+m.Old.known: output_changed

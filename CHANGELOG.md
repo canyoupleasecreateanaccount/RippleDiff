@@ -42,6 +42,8 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 - What makes an object is run when code changes that its generated constructor runs: the factory or the default value of a field, a converter, a validator, `__post_init__`. `def make(size): return Rows(size)` was not named when the `default_factory` of a field of `Rows` changed.
 
+- **pydantic models** do what pydantic 2 does: values are converted and checked by the types, constraints, validators and options of the fields, `ValidationError` has pydantic's errors and texts, and `model_validate`, `model_dump`, `model_copy` and the like have values. A changed bound, type, default, option or validator of a model runs what makes an object of it (`def create(size): return Item(size=size)`), with values at the changed bound; before, such changes reached no function. A bound that a value from outside is checked against shows as a changed use of outside code. Models that are not fully known (wrap validators, `BaseSettings`, `RootModel`, generic models) stay outside, compared by what their body says. The rules are checked against pydantic with 174 cases.
+
 - Constructors that hand their arguments on (`def __init__(self, name, **kwargs): super().__init__(**kwargs)`) get what the next one requires. Methods of such classes failed on every input.
 
 - An object the code is given, or gives to a constructor, gets what other code sets on it, as the objects a constructor makes do.
@@ -54,7 +56,6 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
   - `reversed()`, `int(text, 16)` and `getattr(obj, name)` with values from outside, `compile()`, `d.tzinfo`, and `is` between names that hold the same text.
   - `os.path.abspath` and `os.path.join` with a working directory from outside or a value that is no path; the `TypeError` of `super()` outside a method and of `sort(cmp=...)`.
   - Functions decorated with a `@contextmanager` or `@asynccontextmanager` of the repository (`@timed("load")`): its generator runs around every call.
-  - `Model.model_validate(d)` and `Model.parse_obj(d)` of pydantic models of the repository.
   - The `TypeError` of `str` and `datetime` methods called with an argument of a wrong kind or with too many, and the `LookupError` of an unknown encoding.
   - Objects that hold themselves (`self.references = {self}`): comparing them, or containers with them, ended the run of the function with UNKNOWN.
   - Classes registered by an object of another module (`@MODELS.register("resnet")` with `MODELS = Registry("models", parent=ALL)`), also when what the registry holds then is not known: only the attributes its decorator sets are values from outside. Every method of such classes was UNKNOWN.

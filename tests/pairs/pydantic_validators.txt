@@ -1,0 +1,104 @@
+Validators and bounds of pydantic models that change are run by what makes the model.
+=== base m.py
+from pydantic import BaseModel, Field, field_validator
+
+LIMIT = 1
+
+
+class Model(BaseModel):
+    size: int
+
+    @field_validator("size")
+    @classmethod
+    def fits(cls, v):
+        if v > LIMIT:
+            raise ValueError("too big")
+        return v
+
+
+def model(size: int):
+    return Model(size=size)
+
+
+class Other(BaseModel):
+    size: int
+
+    @field_validator("size")
+    @classmethod
+    def small(cls, v):
+        return v + 1
+
+
+def other(size: int):
+    return Other(size=size)
+
+
+def other_size(size: int):
+    return Other(size=size).size
+
+
+class Third(BaseModel):
+    size: int = Field(default=1, le=LIMIT)
+
+
+def third(size: int):
+    return Third(size=size).size
+
+
+def default():
+    return Third().size
+=== head m.py
+from pydantic import BaseModel, Field, field_validator
+
+LIMIT = 2
+
+
+class Model(BaseModel):
+    size: int
+
+    @field_validator("size")
+    @classmethod
+    def fits(cls, v):
+        if v > LIMIT:
+            raise ValueError("too big")
+        return v
+
+
+def model(size: int):
+    return Model(size=size)
+
+
+class Other(BaseModel):
+    size: int
+
+    @field_validator("size")
+    @classmethod
+    def small(cls, v):
+        return v + 2
+
+
+def other(size: int):
+    return Other(size=size)
+
+
+def other_size(size: int):
+    return Other(size=size).size
+
+
+class Third(BaseModel):
+    size: int = Field(default=1, le=LIMIT)
+
+
+def third(size: int):
+    return Third(size=size).size
+
+
+def default():
+    return Third().size
+=== expect
+m.model: same same_error branch_changed error_changed
+m.Other.small: output_changed
+m.other: output_changed
+m.other_size: output_changed
+m.third: same same_error branch_changed error_changed
+m.default: same

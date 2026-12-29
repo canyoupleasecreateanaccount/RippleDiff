@@ -1,0 +1,100 @@
+Models with a validator that wraps are made outside the code, by what their bodies say.
+=== base m.py
+from pydantic import BaseModel, field_validator, model_validator
+from pydantic_core import ValidationError
+
+
+class Wrapped(BaseModel):
+    size: int
+
+    @field_validator("size", mode="wrap")
+    @classmethod
+    def fits(cls, v, handler):
+        return handler(v) + 1
+
+
+def wrapped(size: int):
+    return Wrapped(size=size)
+
+
+def wrapped_size(size: int):
+    return Wrapped(size=size).size
+
+
+class Kept(BaseModel):
+    size: int
+
+    @field_validator("size", mode="wrap")
+    @classmethod
+    def fits(cls, v, handler):
+        return handler(v) + 1
+
+    def other(self):
+        return 1
+
+
+def kept(size: int):
+    return Kept(size=size)
+
+
+class Small(BaseModel):
+    size: int
+
+
+def safe(size: str):
+    try:
+        return Small(size=size).size
+    except ValidationError:
+        return -1
+=== head m.py
+from pydantic import BaseModel, field_validator, model_validator
+from pydantic_core import ValidationError
+
+
+class Wrapped(BaseModel):
+    size: int
+
+    @field_validator("size", mode="wrap")
+    @classmethod
+    def fits(cls, v, handler):
+        return handler(v) + 2
+
+
+def wrapped(size: int):
+    return Wrapped(size=size)
+
+
+def wrapped_size(size: int):
+    return Wrapped(size=size).size
+
+
+class Kept(BaseModel):
+    size: int
+
+    @field_validator("size", mode="wrap")
+    @classmethod
+    def fits(cls, v, handler):
+        return handler(v) + 1
+
+    def other(self):
+        return 2
+
+
+def kept(size: int):
+    return Kept(size=size)
+
+
+class Small(BaseModel):
+    size: int
+
+
+def safe(size: str):
+    try:
+        return Small(size=size).size
+    except ValidationError:
+        return -2
+=== expect
+m.wrapped: outside_changed
+m.wrapped_size: outside_changed
+m.Kept.other: output_changed
+m.safe: same output_changed

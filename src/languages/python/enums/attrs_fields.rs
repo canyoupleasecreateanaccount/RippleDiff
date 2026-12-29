@@ -67,7 +67,7 @@ impl EnumIndex {
     }
 
     /// The default a factory gives.
-    fn made_by(&self, module: &str, factory: &Expr) -> FieldDefault {
+    pub(super) fn made_by(&self, module: &str, factory: &Expr) -> FieldDefault {
         if let Some(l) = factory_lit(factory) {
             return FieldDefault::Literal(l);
         }

@@ -57,9 +57,19 @@ const CLASSES: &[&str] = &[
     "inspect.Parameter",
     "inspect.Signature",
     "json.JSONEncoder",
+    MODEL_ERROR,
 ];
 const CONCRETE: &str = "_collections_user";
 const INSPECT: &str = "_inspect";
+
+/// The base class of pydantic models whose fields are all known, and what
+/// it raises for values it refuses.
+const PYDANTIC: &str = "_pydantic";
+const PYDANTIC_ERRORS: &str = "_pydantic_errors";
+pub const MODEL: &str = "_pydantic.BaseModel";
+pub const MODEL_INIT: &str = "_pydantic.BaseModel.__init__";
+pub const MODEL_INFO: &str = "_pydantic.ValidationInfo";
+pub const MODEL_ERROR: &str = "pydantic.ValidationError";
 const JSON: &str = "_json";
 
 /// Whether an index is past the items of a sequence of unknown length.
@@ -213,6 +223,12 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
         ),
         (INSPECT, "inspect", include_str!("library/_inspect.py")),
         (JSON, "json", include_str!("library/_json.py")),
+        (PYDANTIC, PYDANTIC, include_str!("library/_pydantic.py")),
+        (
+            PYDANTIC_ERRORS,
+            "pydantic",
+            include_str!("library/_pydantic_errors.py"),
+        ),
         (FUNCTIONS, FUNCTIONS, include_str!("library/_functions.py")),
         (BUILTINS, BUILTINS, include_str!("library/_builtins.py")),
         (
@@ -242,6 +258,7 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
         let module = match of {
             "inspect" => INSPECT,
             "json" => JSON,
+            "pydantic" => PYDANTIC_ERRORS,
             _ => CONCRETE,
         };
         let own = enums.records.remove(&format!("{module}.{class}"));
@@ -290,6 +307,9 @@ fn holds(symbol: &str) -> bool {
         "_functions.",
         "_builtins.",
         "_algorithms.",
+        "_pydantic.",
+        "_pydantic_errors.",
+        MODEL_ERROR,
     ]
     .iter()
     .any(|start| symbol.starts_with(start))
@@ -298,7 +318,7 @@ fn holds(symbol: &str) -> bool {
 pub fn record(symbol: &str) -> Option<&'static RecordDef> {
     let class = CLASSES.contains(&symbol)
         || builtin_of(symbol).is_some()
-        || symbol == PARTIAL
+        || matches!(symbol, PARTIAL | MODEL | MODEL_INFO)
         || abstract_class(symbol).is_some();
     class.then(|| LIBRARY.enums.module_record(symbol)).flatten()
 }
@@ -325,9 +345,15 @@ pub fn function(
 }
 
 pub fn is_method(symbol: &str) -> bool {
-    let of_module = ["_functions.", "_builtins.", "_algorithms."]
-        .iter()
-        .any(|m| symbol.starts_with(m))
+    let of_module = [
+        "_functions.",
+        "_builtins.",
+        "_algorithms.",
+        "_pydantic.",
+        "_pydantic_errors.",
+    ]
+    .iter()
+    .any(|m| symbol.starts_with(m))
         && symbol.matches('.').count() == 1;
     !of_module && symbol != PAST_ITEMS && function(symbol).is_some()
 }
@@ -345,7 +371,15 @@ pub fn module(name: &str) -> Option<&'static ParsedModule> {
 fn is_module(name: &str) -> bool {
     matches!(
         name,
-        ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS | ALGORITHMS | INSPECT | JSON
+        ABSTRACT
+            | CONCRETE
+            | FUNCTIONS
+            | BUILTINS
+            | ALGORITHMS
+            | INSPECT
+            | JSON
+            | PYDANTIC
+            | PYDANTIC_ERRORS
     )
 }
 
@@ -368,7 +402,7 @@ mod tests {
         }
         assert_eq!(
             LIBRARY.enums.records.len(),
-            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 13
+            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 15
         );
         for (class, name) in CONTAINERS {
             let r = record(class).unwrap_or_else(|| panic!("{class}"));

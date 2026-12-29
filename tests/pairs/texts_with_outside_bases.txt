@@ -132,7 +132,7 @@ def logged(n: int):
 === expect
 m.Deep.text2: output_changed
 m.Meta.dumped: output_changed
-m.Meta.text: output_changed
+m.Meta.text: same output_changed
 m.Named.label: output_changed
 m.described: outside_changed
 m.keys: output_changed

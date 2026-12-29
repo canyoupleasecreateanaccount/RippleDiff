@@ -21,7 +21,7 @@ struct Place<'f> {
 
 impl<'a> Interp<'a> {
     /// The expression at `w`.
-    fn written(&self, w: &Written) -> Option<&'a Expr> {
+    pub(super) fn written(&self, w: &Written) -> Option<&'a Expr> {
         let module = self.snap.parsed_module(&w.module)?;
         let range = TextRange::new(w.start.into(), w.end.into());
         find_expr(AnyNodeRef::from(&module.ast), range)

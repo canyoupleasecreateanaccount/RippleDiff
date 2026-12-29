@@ -37,6 +37,26 @@ are in [PILOT.md](PILOT.md).
 - A class that is only renamed (the old name gone, the same body) shows as a
   changed result wherever an object of it is returned.
 
+## From the known regressions (1.0.0)
+
+- pydantic: `RootModel`, generic models, `BaseSettings` (fields read from the
+  environment), `SQLModel`, wrap validators, own serializers, discriminated
+  unions and `model_json_schema()` stay outside. A function that only takes
+  a model as a parameter is not explored when nothing but the body of the
+  model changed. Rules of pydantic 1 that differ are only noted.
+- `except is_error("NotFound"):` (a call as the class of an `except` clause)
+  has no value (amazon.aws).
+- A new parameter that is left out in every case, because only one version
+  takes it: the new version could run alone with it (streamlit-pdf-viewer).
+- A class made by `type(name, bases, dict)` in a function (aiida-core), and
+  one that a decorator makes again from `cls.__dict__`
+  (`six.add_metaclass`, astroquery).
+- A class or function defined a second time in one run is UNKNOWN
+  (porcupine).
+- `Decimal.as_tuple()`, a class pattern `case lib.Kind():` of a class from
+  outside, `datetime.time(...)`, `executor.submit(f, a_list)`.
+- `raise error_type(...)` with a class that is an input.
+
 ## From the work on partial reports
 
 What keeps the reports of the hard pilot commits partial, and what a
@@ -189,10 +209,10 @@ computed from code that changed, versions that ask about different
 outside values or call different outside functions), the rest are many
 small gaps:
 
-- An object whose class has a base from outside (pydantic's
-  `BaseModel`) and an ordinary method that changed: the base may use
-  every method of the class, so a result that holds such an object is
-  UNKNOWN (ollama-python's models, 519 cases).
+- An object whose class has a base from outside and an ordinary method that
+  changed: the base may use every method of the class, so a result that
+  holds such an object is UNKNOWN. (Models of pydantic are described since
+  1.0.0.)
 - Metaclasses with `__new__` and classes made by calling `type` (h11's
   `_SentinelBase`, girder, keyring); luigi's `Register` keeps the state of
   its base outside.

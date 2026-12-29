@@ -1,0 +1,72 @@
+A click command called without arguments (`cli()`) reads the command line: outside code calls the function.
+=== base cli.py
+import sys
+
+import click
+
+
+def greet(name):
+    return "hi " + name
+
+
+@click.command()
+@click.argument("url")
+def cli(url):
+    print(greet(url))
+    click.echo(greet(url))
+
+
+@click.command()
+@click.argument("url")
+def other(url):
+    click.echo(url)
+
+
+def run(n):
+    if n > 2:
+        other()
+    cli()
+
+
+def quiet(n):
+    if n > 2:
+        other()
+    return n
+=== head cli.py
+import sys
+
+import click
+
+
+def greet(name):
+    return "hello " + name
+
+
+@click.command()
+@click.argument("url")
+def cli(url):
+    print(greet(url))
+    click.echo(greet(url))
+
+
+@click.command()
+@click.argument("url")
+def other(url):
+    click.echo(url)
+
+
+def run(n):
+    if n > 2:
+        other()
+    cli()
+
+
+def quiet(n):
+    if n > 3:
+        other()
+    return n
+=== expect
+cli.cli: outside_changed
+cli.greet: output_changed
+cli.quiet: same branch_changed
+cli.run: outside_changed

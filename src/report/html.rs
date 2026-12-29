@@ -360,6 +360,7 @@ pub(super) mod tests {
             scenario_runs: Vec::new(),
             change_sets: Vec::new(),
             explorations: Vec::new(),
+            likely_errors: Vec::new(),
             secrets: Vec::new(),
             config_changes: Vec::new(),
             diagnostics: vec![Diagnostic {

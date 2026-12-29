@@ -54,10 +54,12 @@ mod sided;
 use nones::Nones;
 use sampling::combinations;
 
+pub mod broken;
 mod date_texts;
 mod handed;
 mod json_texts;
 mod lookups;
+mod members;
 mod named;
 mod nested;
 mod nones;
@@ -103,6 +105,9 @@ struct Literals {
     unfinished: bool,
     /// Numbers and texts only one version has (see `sided`).
     sided: Vec<Value>,
+    /// Members of `Enum` classes the code names, those only one version
+    /// names first.
+    members: Vec<Value>,
     /// The names of the attributes the code reads.
     reads: BTreeSet<String>,
     /// How the code reads the dicts and lists that attributes hold.
@@ -1159,6 +1164,16 @@ fn compared_with(
             };
             for item in items {
                 let v = match item {
+                    // A module constant, or an `Enum` member that is a text
+                    // or a number itself.
+                    Expr::Name(_) | Expr::Attribute(_) => {
+                        let named = dotted(item).and_then(|p| (self.constant)(&p.join(".")));
+                        match named {
+                            Some(Value::Str(s)) if s.len() <= 200 => Value::Str(s),
+                            Some(v @ (Value::Int(_) | Value::Float(_))) => v,
+                            _ => continue,
+                        }
+                    }
                     Expr::StringLiteral(s) if s.value.to_str().len() <= 200 => {
                         Value::str(s.value.to_str())
                     }
@@ -1424,6 +1439,18 @@ fn candidates(
             for m in env.enums().members(class) {
                 push(&mut out, m);
             }
+        }
+        // With more than fit, those the code names come first, and one it
+        // does not name last.
+        if out.len() > cap {
+            let of_class = |v: &&Value| matches!(v, Value::Enum(m) if m.class == class);
+            let mut first: Vec<Value> = lits.members.iter().filter(of_class).cloned().collect();
+            out.retain(|v| !first.iter().any(|x| x.same(v)));
+            if !out.is_empty() {
+                first.truncate(cap - 1);
+            }
+            first.append(&mut out);
+            out = first;
         }
         out.truncate(cap);
         return (!out.is_empty()).then_some(out);
@@ -3184,7 +3211,9 @@ fn ctor_param_usage(
             continue;
         };
         let Some(me) = first(d) else { continue };
-        if let Some(t) = infer_attribute_usage(d, &me, &attr) {
+        let tag = infer_attribute_usage(d, &me, &attr)
+            .or_else(|| members::compared(env, &symbol, &me, Some(&attr)));
+        if let Some(t) = tag {
             *votes.entry(t).or_default() += 1;
         }
     }
@@ -3893,6 +3922,7 @@ fn explore_unguarded(
         if exploration.skipped.is_none() {
             exploration.new_code = true;
             exploration.notes = new_code_notes(&exploration);
+            exploration.suspects = broken::suspects(&exploration, after);
             ran::note(&mut exploration, before, after, changed);
         }
         return Ok(exploration);
@@ -3964,6 +3994,7 @@ fn explore_unguarded(
     name_outside_changes(&mut best);
     note_hidden(&mut best);
     ran::note(&mut best, before, after, changed);
+    best.suspects = broken::suspects(&best, after);
     Ok(best)
 }
 
@@ -6359,6 +6390,11 @@ fn explore_round(
                             pd.parameter.annotation.as_deref(),
                         ))
                         .or_else(|| {
+                            let unset = matches!(default, None | Some(Value::None));
+                            let class = || members::compared(env, entry, &name, None);
+                            unset.then(class).flatten()
+                        })
+                        .or_else(|| {
                             // Used as an object of a class not shown
                             // here: no builtin type fits.
                             if object_use(def, &name).is_object() {
@@ -6393,6 +6429,7 @@ fn explore_round(
         built: changed.map_or_else(Default::default, |c| c.built.clone()),
         unfinished,
         sided: Vec::new(),
+        members: Vec::new(),
         reads: BTreeSet::new(),
         attributes: nested::of_attributes(&[after, before], &[entry.to_owned()]),
     };
@@ -6404,6 +6441,7 @@ fn explore_round(
     // The literals each version compares with, for the values a change
     // adds to a dispatch or takes from it (`one_sided`).
     let mut compared: [BTreeSet<String>; 2] = Default::default();
+    let mut named: [Vec<Value>; 2] = Default::default();
     for (side, env) in [before, after].into_iter().enumerate() {
         for f in closure(env, entry) {
             if let Some((def, _, parsed)) = env.function(&f) {
@@ -6423,17 +6461,7 @@ fn explore_round(
                 // Module constants the function reads are boundaries too.
                 let module = env.module_of(&f).unwrap_or_default();
                 let imported = local_aliases(parsed, module, def);
-                let resolve = |parts: &[&str]| match imported.get(parts[0]) {
-                    Some(base) => Some(
-                        env.enums().resolve_dotted(
-                            std::iter::once(base.as_str())
-                                .chain(parts[1..].iter().copied())
-                                .collect::<Vec<_>>()
-                                .join("."),
-                        ),
-                    ),
-                    None => env.enums().resolve(module, parts),
-                };
+                let resolve = |parts: &[&str]| members::full_name(env, module, &imported, parts);
                 let mut names = Names(Vec::new(), Vec::new());
                 names.visit_body(&def.body);
                 for parts in names.0 {
@@ -6441,6 +6469,11 @@ fn explore_round(
                     let full = resolve(&parts);
                     if let Some(v) = full.as_deref().and_then(|full| env.enums().constant(full)) {
                         lits.add(&v);
+                    }
+                    if let Some((m, _)) = full.as_deref().and_then(|f| members::member(env, f))
+                        && !named[side].iter().any(|x| x.same(&m))
+                    {
+                        named[side].push(m);
                     }
                     if let Some(full) = full {
                         if matches!(
@@ -6494,6 +6527,9 @@ fn explore_round(
         .take(MAX_VALUES_PER_STUB - 2)
         .map(|s| Value::str(s))
         .collect();
+    let in_both = |m: &&Value| named.iter().all(|side| side.iter().any(|x| x.same(m)));
+    let (both, one): (Vec<&Value>, Vec<&Value>) = named.iter().flatten().partition(in_both);
+    lits.members = one.into_iter().chain(both).cloned().collect();
     lits.sided = sided::values([before, after], entry, options.changed);
     if parses_urls {
         lits.add_urls(&documented_urls);
@@ -6871,7 +6907,11 @@ fn explore_round(
             groups.push((name.clone(), class.to_owned(), def, idx, presence));
             continue;
         }
-        let ty = &ty.clone().or(declared);
+        let ty = &ty.clone().or(declared).or_else(|| {
+            let unset = matches!(default, None | Some(Value::None));
+            let class = || members::of_parameter(&[after, before], entry, name, None);
+            unset.then(class).flatten()
+        });
         // One whose methods are called needs what they read.
         if let Some(class) = ty.as_deref().and_then(|t| {
             let t = t.strip_prefix("optional:").unwrap_or(t);
@@ -6958,7 +6998,8 @@ fn explore_round(
                 let tag = users
                     .iter()
                     .find_map(|(d, p)| infer_attribute_usage(d, p, attr))
-                    .or_else(|| attribute_passed_usage(&[after, before], entry, name, attr));
+                    .or_else(|| attribute_passed_usage(&[after, before], entry, name, attr))
+                    .or_else(|| members::of_parameter(&[after, before], entry, name, Some(attr)));
                 let deep = users
                     .iter()
                     .any(|(d, p)| object_use(d, p).deep.contains(attr));
@@ -7150,8 +7191,9 @@ fn explore_round(
                 // are the ones to try.
                 let constant = |n: &str| -> Option<Value> {
                     let m = module.as_deref()?;
-                    let full = env.enums().resolve(m, &[n])?;
-                    env.enums().constant(&full)
+                    let parts: Vec<&str> = n.split('.').collect();
+                    let full = env.enums().resolve(m, &parts)?;
+                    members::plain_value(env, &full)
                 };
                 for v in compared_with(d, p, &constant) {
                     if !generated.iter().any(|g| g.type_name() == v.type_name()) {
@@ -7172,6 +7214,15 @@ fn explore_round(
                     .filter(|v| in_side(0, v) != in_side(1, v))
                     .cloned()
                     .collect();
+            }
+            let bare = |d: &&StmtFunctionDef| {
+                let mut all = d.parameters.iter();
+                all.any(|p| p.name().as_str() == name && p.annotation().is_none())
+            };
+            if entry_defs.iter().any(bare) {
+                let envs: [&dyn SimEnv; 2] = [after, before];
+                let beside = members::beside_others(&envs, entry, name, &lits.members);
+                one_sided.extend(beside.into_iter().take(MAX_VALUES_PER_STUB));
             }
             // The keys of the containers it is looked up in: those whose
             // entries the change touches, then a few others.
@@ -8604,6 +8655,7 @@ fn explore_round(
                 run.before.changed_ran.clone(),
                 run.after.changed_ran.clone(),
             ],
+            raised_at: run.after.raised_at.clone(),
             may_raise: of_both(&run.before.may_raise, &run.after.may_raise),
             not_set: of_both(&run.before.not_set, &run.after.not_set),
             followed: run.before.followed || run.after.followed,
@@ -8702,6 +8754,7 @@ fn explore_round(
         ran,
         notes,
         changed_lines: None,
+        suspects: Vec::new(),
         dimensions: dims
             .into_iter()
             .enumerate()
@@ -9653,6 +9706,7 @@ mod tests {
         let mut side = crate::model::SideRun {
             none_place: None,
             changed_ran: Default::default(),
+            raised_at: None,
             on_way: Default::default(),
             may_raise: Default::default(),
             interrupted: Default::default(),
@@ -9700,6 +9754,7 @@ mod tests {
         let side = |end: GenEnd| crate::model::SideRun {
             none_place: None,
             changed_ran: Default::default(),
+            raised_at: None,
             on_way: Default::default(),
             may_raise: Default::default(),
             interrupted: Default::default(),
@@ -9822,6 +9877,7 @@ mod tests {
             other_deeds: None,
             hidden: Vec::new(),
             changed_ran: Default::default(),
+            raised_at: None,
             may_raise: Default::default(),
             not_set: Default::default(),
             followed: false,
@@ -9987,6 +10043,7 @@ mod tests {
             other_deeds: None,
             hidden: Vec::new(),
             changed_ran: Default::default(),
+            raised_at: None,
             may_raise: Default::default(),
             not_set: Default::default(),
             followed: false,

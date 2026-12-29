@@ -1,0 +1,42 @@
+A dataclass whose base is outside the analyzed code takes the fields of that base too.
+=== base cols.py
+from dataclasses import dataclass
+
+from dbt.adapters.base.column import Column
+from dbt.contracts import Mixin
+
+
+@dataclass
+class SparkColumn(Mixin, Column):
+    table: str = None
+    owner: str = None
+
+
+def make(n):
+    return [SparkColumn(table=None, column=n, dtype="x")]
+
+
+def few(n):
+    return SparkColumn(n)
+=== head cols.py
+from dataclasses import dataclass
+
+from dbt.adapters.base.column import Column
+from dbt.contracts import Mixin
+
+
+@dataclass
+class SparkColumn(Mixin, Column):
+    table: str = None
+    owner: str = None
+
+
+def make(n):
+    return [SparkColumn(table=None, column=n, dtype="y")]
+
+
+def few(n):
+    return SparkColumn(n, n, n, n)
+=== expect
+cols.few: unknown
+cols.make: output_changed

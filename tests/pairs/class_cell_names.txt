@@ -1,0 +1,89 @@
+`__class__` in a method of a class with a private name, and names a module sets on itself through `sys.modules`.
+=== base shapes.py
+class __Box:
+    def __init__(self, size):
+        self.size = size
+
+    def __or__(self, other):
+        return __class__.__join(self, other)
+
+    def __join(one, two):
+        def total(a, b):
+            return a + b
+
+        return __class__(total(one.size, two.size))
+
+
+class Small(__Box):
+    pass
+
+
+def area(n):
+    return (Small(n) | Small(2)).size
+=== base flags.py
+import sys
+
+import regex
+
+module = sys.modules[__name__]
+for sym in (sym for sym in dir(regex) if sym.isupper()):
+    setattr(module, sym, getattr(regex, sym))
+=== base short.py
+import sys
+
+for name, value in (("ONE", 1), ("TWO", 2)):
+    setattr(sys.modules[__name__], name, value)
+=== base use.py
+import flags
+import short
+
+
+def pattern(n):
+    if n > 2:
+        return flags.MULTILINE
+    return n
+
+
+def number(n):
+    return n + short.ONE
+=== head shapes.py
+class __Box:
+    def __init__(self, size):
+        self.size = size
+
+    def __or__(self, other):
+        return __class__.__join(self, other)
+
+    def __join(one, two):
+        def total(a, b):
+            return a + b + 1
+
+        return __class__(total(one.size, two.size))
+
+
+class Small(__Box):
+    pass
+
+
+def area(n):
+    return (Small(n) | Small(2)).size
+=== head use.py
+import flags
+import short
+
+
+def pattern(n):
+    if n > 3:
+        return flags.MULTILINE
+    return n
+
+
+def number(n):
+    return n + short.TWO
+=== expect
+shapes.__Box.__init__: same
+shapes.__Box.__join: output_changed
+shapes.__Box.__or__: output_changed
+shapes.area: output_changed
+use.number: unknown
+use.pattern: same unknown

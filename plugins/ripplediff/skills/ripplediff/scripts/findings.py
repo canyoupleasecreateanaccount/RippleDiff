@@ -212,6 +212,11 @@ def summarize(report, max_cases):
             if not e.get("new_code")
             and not any(differs(c) or incomparable(c) or c.get("outside_changed") for c in e["cases"])
         ],
+        # Absent before schema 1.0.
+        "likely_errors": [
+            {k: e[k] for k in ("path", "line", "function", "error", "cases")}
+            for e in report.get("likely_errors", [])
+        ],
         # Functions with changed statements no case ran, those of which no
         # case ran any first.
         "changed_lines_not_run": sorted(
@@ -269,6 +274,10 @@ def show(s):
                  100 * s["unknown_share"], 100 * s["unknown_or_external_share"]))
     else:
         print("\nNothing explored (run with --explore).")
+    if s["likely_errors"]:
+        print("\nLikely errors in the new version (%d; the line itself is the cause, not the input; check these first):" % len(s["likely_errors"]))
+        for e in s["likely_errors"]:
+            print("  %s:%s in %s: %s (%d cases)" % (e["path"], e["line"], e["function"], e["error"], e["cases"]))
     print("\nFindings (%d function(s) with a difference; a case can count in more than one kind):" % len(s["findings"]))
     for f in s["findings"]:
         print("\n* %s: %d of %d cases differ %s" % (f["entry"], f["differing"], f["cases_total"], f["counts"]))

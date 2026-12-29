@@ -301,6 +301,21 @@ function Header({ report, sets, current, prompt, onPrompt }) {
   );
 }
 
+function LikelyErrors({ list }) {
+  if (!list || !list.length) return null;
+  return (
+    <section className="rd-errors" data-testid="likely-errors" aria-label="Likely errors">
+      <h2>Likely errors in the new version ({list.length})</h2>
+      <p className="rd-muted">Cases end with these errors in the new version only, and the line itself is the cause, not the input.</p>
+      <ul className="rd-list">
+        {list.map((e) => (
+          <li key={`${e.path}:${e.line}:${e.error}`}><code>{e.path}:{e.line}</code> {shortSymbol(e.function)}: <strong>{e.error}</strong></li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 function Overview({ report, sets }) {
   const runs = new Map((report.scenario_runs || []).map((r) => [r.scenario_id, r]));
   const status = new Map(report.changed_symbols.map((c) => [c.symbol, c.status]));
@@ -378,6 +393,7 @@ export function App({ data, sim }) {
       <Header report={report} sets={sets} current={current} prompt={data.verify_prompt} onPrompt={() => setShowPrompt((v) => !v)} />
       {showPrompt && data.verify_prompt && <VerifyPrompt text={data.verify_prompt} onClose={() => setShowPrompt(false)} />}
       {unknownId && <p className="rd-error" role="alert">No change set {route.id} in this report.</p>}
+      {(!current || sets.length === 1) && <LikelyErrors list={report.likely_errors} />}
       {current ? <ChangeSetPage key={current.id} data={data} index={index} sim={sim} set={current} /> : <Overview report={report} sets={sets} />}
     </div>
   );

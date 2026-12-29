@@ -3429,7 +3429,8 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
             assert_eq!(changed, shipped && !partner, "{entry}: {c}");
         }
     }
-    // Lists of members are generated; loops, dict updates and sum() are simulated.
+    // Lists of members are generated, those the code names first; loops, dict
+    // updates and sum() are simulated.
     let s = ex
         .iter()
         .find(|e| e["entry"] == "shop3.api.refund_summary")
@@ -3447,21 +3448,21 @@ fn enum_members_and_strings_flow_through_scenarios_and_exploration() {
         .iter()
         .find(|c| {
             c["inputs"]["statuses"]["repr"]
-                == "[<Status.PAID: 2>, <Status.NEW: 1>, <Status.SHIPPED: 3>]"
+                == "[<Status.CANCELLED: 4>, <Status.SHIPPED: 3>, <Status.NEW: 1>]"
                 && c["inputs"]["channel"]["repr"] == "''"
         })
         .unwrap();
     assert_eq!(
         case["before"]["result"]["repr"],
-        "{'refund': 1, 'none': 2, 'total': 3}"
+        "{'refund': 0, 'none': 3, 'total': 3}"
     );
     assert_eq!(
         case["after"]["result"]["repr"],
-        "{'refund': 2, 'none': 1, 'total': 3}"
+        "{'refund': 1, 'none': 2, 'total': 3}"
     );
     assert_eq!(
         case["after"]["result"]["json"],
-        r#"{"refund":2,"none":1,"total":3}"#
+        r#"{"refund":1,"none":2,"total":3}"#
     );
     // A dataclass parameter is explored field by field; its method runs.
     let a = ex
@@ -15667,6 +15668,157 @@ def fresh(x: int):
         serde_json::json!({"statements": 3, "ran": 1, "not_run": [{"function": "m.fresh", "version": "after", "start": 29, "end": 30}]})
     );
     assert_eq!(note("m.fresh"), None);
+}
+
+/// Errors that no input avoids once the line runs are named first: a call
+/// that does not fit, a name or an attribute that nothing sets. What an
+/// input or code from outside may be the cause of is not among them.
+#[test]
+fn errors_the_new_code_makes_by_itself_are_named() {
+    let shop = |after: bool| {
+        let pick = |old: &'static str, new: &'static str| if after { new } else { old };
+        format!(
+            "import store
+
+
+class Order:
+    def __init__(self, total, notes=None):
+        self.total = total
+        self.notes = notes
+
+    def price(self, rate):
+        return self.total * rate
+
+    def label(self):
+        return {label}
+
+
+class Loose:
+    def __init__(self, values):
+        for key, value in values.items():
+            setattr(self, key, value)
+
+    def name(self):
+        return {loose}
+
+
+def fee(amount, rate):
+    return amount * rate
+
+
+def pay(amount: int):
+    return fee({fee})
+
+
+def total(amount: int):
+    size = amount + 1
+    return {name}
+
+
+def make(amount: int):
+    return Order({order}).price(2)
+
+
+def saved(amount: int):
+    return store.{saved}(amount)
+
+
+def handed(order, amount: int):
+    if amount > 3:
+        return order.{handed}
+    return 0
+
+
+def spread(amount: int, *rates):
+    return fee(amount, {spread})
+
+
+def caught(amount: int):
+    try:
+        return {caught}
+    except NameError:
+        return amount
+",
+            label = pick("self.total", "self.missing"),
+            loose = pick("1", "self.title"),
+            fee = pick("amount, 2", "amount, 2, 3"),
+            name = pick("size", "sizes"),
+            order = pick("amount", "amount, tax=1"),
+            saved = pick("save", "keep"),
+            handed = pick("total", "missing"),
+            spread = pick("*rates[:1]", "*rates"),
+            caught = pick("amount", "amounts"),
+        )
+    };
+    let store = "def save(amount):\n    return amount\n";
+    let data = explore_files(&[
+        ("shop.py", &shop(false), &shop(true)),
+        ("store.py", store, store),
+    ]);
+    let found: Vec<(String, u64, String)> = (data["likely_errors"].as_array().unwrap().iter())
+        .map(|e| {
+            let text = |k: &str| e[k].as_str().unwrap().to_owned();
+            assert_eq!(text("path"), "shop.py");
+            assert!(e["cases"].as_u64() > Some(0), "{e}");
+            assert!(!e["entries"].as_array().unwrap().is_empty(), "{e}");
+            (text("function"), e["line"].as_u64().unwrap(), text("error"))
+        })
+        .collect();
+    let expected = [
+        (
+            "shop.Order.label",
+            13,
+            "AttributeError: 'Order' object has no attribute 'missing'",
+        ),
+        (
+            "shop.pay",
+            30,
+            "TypeError: fee() takes 2 positional arguments but 3 were given",
+        ),
+        ("shop.total", 35, "NameError: name 'sizes' is not defined"),
+        (
+            "shop.make",
+            39,
+            "TypeError: Order.__init__() got an unexpected keyword argument 'tax'",
+        ),
+        (
+            "shop.saved",
+            43,
+            "AttributeError: module 'store' has no attribute 'keep'",
+        ),
+    ];
+    let expected = expected.map(|(f, line, error)| (f.to_owned(), line, error.to_owned()));
+    assert_eq!(found, expected);
+}
+
+/// Every report shows them before anything else it found.
+#[test]
+fn likely_errors_come_first_in_the_reports() {
+    let before = "def fee(amount: int, rate: int) -> int:
+    return amount * rate
+
+
+def pay(amount: int) -> int:
+    return fee(amount, 2)
+";
+    let after = before
+        .replace("rate: int)", "rate: int, extra: int)")
+        .replace("* rate", "* rate + extra");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let options = ["--base", "HEAD~1", "--comparison", "direct", "--explore"];
+    let o = analyze(&repo, out.path(), &options);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let error = "TypeError: fee() missing 1 required positional argument: 'extra'";
+    let first = |text: &str, before: &str| {
+        let at = text.find(error).unwrap_or_else(|| panic!("{text}"));
+        assert!(at < text.find(before).unwrap(), "{text}");
+    };
+    first(&String::from_utf8_lossy(&o.stdout), "Explore:");
+    let read = |name: &str| std::fs::read_to_string(out.path().join(name)).unwrap();
+    first(&read("summary.md"), "#### 1. ");
+    first(&read("verify-prompt.md"), "## Findings");
+    assert!(read("report.html").contains("\"likely_errors\":[{"));
 }
 
 /// Docstrings, comments and annotations change nothing a run does, unless

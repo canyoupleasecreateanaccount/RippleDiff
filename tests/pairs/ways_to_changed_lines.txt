@@ -375,6 +375,6 @@ m.load: same same_error output_changed
 m.lookup: same_error outside_changed
 m.never: same
 m.remove: same same_error error_changed
-m.sample: same_error output_changed
+m.sample: same same_error output_changed
 m.version: same output_changed
 m.weaker: same output_changed

@@ -98,7 +98,7 @@ impl<'s> Interp<'s> {
             ChangedBy::Module => {
                 if let Some(m) = full
                     .rsplit_once('.')
-                    .and_then(|(class, _)| snap.enums().record_def(class))
+                    .and_then(|(class, _)| snap.enums().body_of(class))
                 {
                     self.replay(&m.module);
                 }
@@ -138,14 +138,16 @@ impl<'s> Interp<'s> {
             let body = crate::languages::python::effective_body(&module.ast.body);
             body.into_iter().any(|t| std::ptr::eq(t, s))
         };
+        let of_enum = snap.enums().classes.contains_key(function);
         let done = depth < self.limits.max_depth
             && ranges.iter().all(|&range| {
                 let Some(s) = states_attribute(module, owner, range) else {
                     return false;
                 };
-                // `act.label = "A"` in the class body.
+                // `act.label = "A"` in the class body, `Gate.I = Gate(0)`
+                // after an enum.
                 if let Stmt::Assign(a) = s
-                    && !top(s)
+                    && (of_enum && a.targets.len() == 1 || !top(s))
                 {
                     let Ok(Some(v)) = self.eval(&mut frame, &a.value, depth + 1) else {
                         return false;

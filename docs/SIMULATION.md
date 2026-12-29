@@ -735,6 +735,11 @@ calling it or one of its methods, is an external value (see below), and
 `isinstance()` on it is a question; no answer is invented. A parameter
 without a type that the code calls, or whose attributes no builtin type
 has, gets such an object even when no attribute can be given a value.
+A parameter, an attribute of one or what a constructor stores that the code
+compares with members of an `Enum` class (`if mode is Mode.FAST`, `match`,
+`{Mode.FAST: 1}[mode]`) gets the members, also when nothing annotates it. Of
+a class with more members than are tried, those the code names come first,
+and of these the ones only one version names; one it does not name is kept.
 Parameters that Python itself passes and nothing annotates get what
 Python passes: the object a descriptor is read on (or None) for
 `__get__`, None or an exception for the three of `__exit__`, names for
@@ -1994,6 +1999,35 @@ The CLI line `Explore:` counts the changed cases by confidence and lists
 up to five functions with a finding above low; `summary.md` and the
 verification prompt list functions by their best confidence, and the HTML
 report shows it per case, highest first.
+
+## Likely errors in the new version
+
+Most exceptions a case ends with depend on its made-up input. A few do not:
+Python raises them each time the line runs. `likely_errors` names those of
+the new version, once each, with the line, the number of cases and the
+functions they ran. The reports show them first.
+
+An exception is listed when the old version was run on the same input and did
+not end with such an error itself (or the function is new), Python raised it
+(no `raise` of the code), nothing caught it, and the line shows the cause:
+
+- `TypeError` of a call that does not fit: the function or the constructor
+  called by that name does not take the arguments written there. A call with
+  `*args` or `**kwargs`, or of a function with a decorator that is not known
+  to keep it as it is, is left out.
+- `NameError`: the name is read in that statement and neither the function,
+  the module nor the builtins have it.
+- `AttributeError`: no class of the family (the class, its bases, those
+  derived from it) has the attribute, and no code sets it, by `x.name = `, by
+  `setattr` with that name or with a computed one on an object that may be of
+  this class. Families with a base outside the repository, `__getattr__` or
+  a metaclass are left out. So is an object that was only made up for a
+  parameter without an annotation that names the class.
+- An attribute that a module of the repository does not have, and a name
+  that cannot be imported from it.
+
+Test modules are left out. An empty list does not say that there are none:
+the line must have run in a case.
 
 ## Changed lines the cases ran
 

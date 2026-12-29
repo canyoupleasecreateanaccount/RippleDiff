@@ -1,0 +1,76 @@
+A name for `attr.s(...)` or `partial(dataclass, ...)` with options makes the same classes.
+=== base makers.py
+import functools
+from dataclasses import dataclass
+
+import attr
+
+immutable = attr.s(auto_attribs=True, frozen=True, kw_only=True)
+frozen = functools.partial(dataclass, frozen=True)
+=== base trees.py
+from makers import frozen, immutable
+
+
+@immutable
+class Pair:
+    up: str
+    down: str = "d"
+
+
+@frozen
+class Size:
+    n: int
+
+
+def pair(a):
+    return Pair(up=a, down=a).down
+
+
+def wrong(a):
+    return Pair(up=a, over=a)
+
+
+def size(n):
+    return Size(n)
+
+
+def fixed(n):
+    s = Size(n)
+    s.n = 2
+    return s
+=== head trees.py
+from makers import frozen, immutable
+
+
+@immutable
+class Pair:
+    up: str
+    down: str = "d"
+
+
+@frozen
+class Size:
+    n: int
+
+
+def pair(a):
+    return Pair(up=a).down
+
+
+def wrong(a):
+    return Pair(up=a, over=a, down=a)
+
+
+def size(n):
+    return Size(n + 1)
+
+
+def fixed(n):
+    s = Size(n)
+    s.n = 3
+    return s
+=== expect
+trees.fixed: same_error
+trees.pair: output_changed
+trees.size: output_changed
+trees.wrong: same_error

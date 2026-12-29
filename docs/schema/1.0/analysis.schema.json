@@ -21,6 +21,7 @@
     "scenario_runs",
     "change_sets",
     "explorations",
+    "likely_errors",
     "secrets",
     "config_changes"
   ],
@@ -1233,6 +1234,53 @@
           },
           "scenarios": {
             "description": "Scenarios whose function is in the set.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "likely_errors": {
+      "type": "array",
+      "description": "Errors Python raises in the new version alone, with a cause that is written on the line itself: a call that does not fit the function, or a name or an attribute that nothing sets. No input avoids such an error once the line runs. Empty without Explore.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "error",
+          "function",
+          "path",
+          "line",
+          "cases",
+          "entries"
+        ],
+        "properties": {
+          "error": {
+            "description": "The exception as Python shows it.",
+            "type": "string"
+          },
+          "function": {
+            "description": "The function the error stops, in the new version.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Its file.",
+            "type": "string"
+          },
+          "line": {
+            "description": "Line of the statement in the new version.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "cases": {
+            "description": "How many cases of Explore end with it.",
+            "type": "integer",
+            "minimum": 1
+          },
+          "entries": {
+            "description": "The functions these cases ran.",
             "type": "array",
             "items": {
               "type": "string"

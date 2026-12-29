@@ -277,6 +277,10 @@ pub struct EnumDef {
     pub choices: bool,
 }
 
+/// A class decorator with its options: a flag, or `None` when its value is
+/// not one.
+type ClassMaker = (String, Vec<(String, Option<bool>)>);
+
 /// A class attribute that code of the import changes.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ClassChange {
@@ -372,6 +376,11 @@ pub struct EnumIndex {
     /// to a decorator with `**`; only while the index is built.
     #[serde(skip)]
     flag_dicts: BTreeMap<String, Vec<(String, bool)>>,
+    /// Module-level names of class decorators given their options
+    /// (`immutable = attr.s(frozen=True)`): the decorator and the options;
+    /// only while the index is built.
+    #[serde(skip)]
+    class_makers: BTreeMap<String, ClassMaker>,
     /// Module-level type aliases (`String = Union[str, bytes]`) as
     /// annotation text, for exploration.
     #[serde(default)]
@@ -3981,8 +3990,9 @@ impl EnumIndex {
             });
             let last = full.rsplit('.').next().unwrap_or(&full).to_owned();
             index.class_changed_names.insert(last);
+            // Those of a class are for one that turns out to be an enum.
             let statements = match by {
-                ChangedBy::Stated => change.statements.into_iter().collect(),
+                ChangedBy::Stated | ChangedBy::Class => change.statements.into_iter().collect(),
                 _ => Vec::new(),
             };
             index.class_changed.insert(
@@ -4341,6 +4351,25 @@ impl EnumIndex {
                 }
             }
         }
+        // `Gate.I = Gate(0)` after an enum: its statement alone is run.
+        for (full, change) in &mut index.class_changed {
+            let Some((class, _)) = full.rsplit_once('.') else {
+                continue;
+            };
+            let module = match index.classes.get(class) {
+                Some(d) if change.by == ChangedBy::Class => &d.module,
+                _ => continue,
+            };
+            let stated = modules.get(module).is_some_and(|m| {
+                let owner = &class[module.len() + 1..];
+                let mut all = change.statements.iter();
+                all.all(|at| states_attribute(m, owner, *at).is_some())
+            });
+            change.by = match stated {
+                true => ChangedBy::Stated,
+                false => ChangedBy::Elsewhere,
+            };
+        }
         for (name, m) in modules {
             for stmt in super::effective_body(&m.ast.body) {
                 // `if sys.version_info < (3, 10): opts = {} else: opts =
@@ -4359,6 +4388,7 @@ impl EnumIndex {
                     }
                 }
             }
+            index.note_class_makers(name, m);
         }
         for (name, m) in modules {
             for (symbol, c, around) in classes_of(name, &m.ast.body) {
@@ -4799,6 +4829,7 @@ impl EnumIndex {
             }
         }
         index.flag_dicts.clear();
+        index.class_makers.clear();
         for s in local_names {
             if let Some(r) = index.records.remove(&s) {
                 index.local_records.insert(s, r);
@@ -5346,6 +5377,50 @@ impl EnumIndex {
         }
     }
 
+    /// Finds `immutable = attr.s(frozen=True)` and `frozen =
+    /// functools.partial(dataclass, frozen=True)` at the top of the module.
+    fn note_class_makers(&mut self, module: &str, m: &ParsedModule) {
+        let mut bound: HashMap<&str, u32> = HashMap::default();
+        let mut found = Vec::new();
+        for s in super::effective_body(&m.ast.body) {
+            let Stmt::Assign(a) = s else { continue };
+            let [Expr::Name(target)] = a.targets.as_slice() else {
+                continue;
+            };
+            *bound.entry(target.id.as_str()).or_default() += 1;
+            let Expr::Call(call) = a.value.as_ref() else {
+                continue;
+            };
+            let named = |e: &Expr| dotted(e).and_then(|p| self.resolve(module, &p));
+            let maker = match (named(&call.func), &*call.arguments.args) {
+                (maker, []) => maker,
+                (Some(f), [maker]) if f == "functools.partial" => named(maker),
+                _ => None,
+            };
+            let Some(maker) = maker.filter(|m| {
+                attrs_style(m).is_some()
+                    || matches!(
+                        m.as_str(),
+                        "dataclasses.dataclass" | "pydantic.dataclasses.dataclass"
+                    )
+            }) else {
+                continue;
+            };
+            let options = (call.arguments.keywords.iter()).map(|k| match (&k.arg, &k.value) {
+                (Some(a), Expr::BooleanLiteral(b)) => (a.id.to_string(), Some(b.value)),
+                (Some(a), _) => (a.id.to_string(), None),
+                (None, _) => ("**".to_owned(), None),
+            });
+            found.push((target.id.as_str(), maker, options.collect()));
+        }
+        for (name, maker, options) in found {
+            if bound[name] == 1 {
+                let full = format!("{module}.{name}");
+                self.class_makers.insert(full, (maker, options));
+            }
+        }
+    }
+
     /// What the evaluator knows about a class definition.
     /// `top`: the statements of the module; `around`: the names of the
     /// functions or of the class the class is defined in.
@@ -5422,13 +5497,37 @@ impl EnumIndex {
                 Expr::Call(call) => (call.func.as_ref(), Some(&call.arguments.keywords)),
                 other => (other, None),
             };
-            let resolved = dotted(func).and_then(|p| resolve(&p));
+            let mut resolved = dotted(func).and_then(|p| resolve(&p));
+            // `@immutable`, with `immutable = attr.s(frozen=True)`.
+            let mut preset = Vec::new();
+            if !self.class_makers.is_empty() {
+                let here = match func {
+                    Expr::Name(n) if !around.is_some_and(|l| l.names.contains(n.id.as_str())) => {
+                        Some(format!("{module}.{}", n.id))
+                    }
+                    _ => None,
+                };
+                let held = (here.iter().chain(&resolved)).find_map(|p| self.class_makers.get(p));
+                if let Some((maker, options)) = held {
+                    preset.clone_from(options);
+                    resolved = Some(maker.clone());
+                }
+            }
             if let Some(maker @ ("dataclasses.dataclass" | "pydantic.dataclasses.dataclass")) =
                 resolved.as_deref()
             {
                 def.kind = RecordKind::Dataclass;
                 def.validated = maker.starts_with("pydantic");
                 let mut flags: Vec<(&str, bool)> = Vec::new();
+                for (name, value) in &preset {
+                    match value {
+                        Some(v) => flags.push((name, *v)),
+                        None if name == "slots" => {}
+                        None => {
+                            def.opaque = Some("dataclass options other than literal flags".into());
+                        }
+                    }
+                }
                 for k in kwargs.into_iter().flatten() {
                     match (&k.arg, &k.value) {
                         (Some(a), Expr::BooleanLiteral(b)) => flags.push((a.id.as_str(), b.value)),
@@ -5483,13 +5582,18 @@ impl EnumIndex {
                 def.frozen = style == AttrsStyle::Frozen;
                 attrs_auto = (classic).then_some(false);
                 let mut order_given = false;
-                for k in kwargs.into_iter().flatten() {
-                    let flag = match (&k.arg, &k.value) {
-                        (Some(a), Expr::BooleanLiteral(b)) => (a.id.as_str(), b.value),
-                        _ => {
-                            def.opaque = Some("attrs options other than literal flags".into());
-                            continue;
-                        }
+                let preset = preset.iter().map(|(name, v)| v.map(|v| (name.as_str(), v)));
+                let written = kwargs
+                    .into_iter()
+                    .flatten()
+                    .map(|k| match (&k.arg, &k.value) {
+                        (Some(a), Expr::BooleanLiteral(b)) => Some((a.id.as_str(), b.value)),
+                        _ => None,
+                    });
+                for flag in preset.chain(written) {
+                    let Some(flag) = flag else {
+                        def.opaque = Some("attrs options other than literal flags".into());
+                        continue;
                     };
                     match flag {
                         ("frozen", v) => def.frozen = v,
@@ -5500,6 +5604,7 @@ impl EnumIndex {
                         ("eq", v) => def.eq = v,
                         ("auto_attribs", v) => attrs_auto = Some(v),
                         ("slots", v) => def.slots = v,
+                        ("kw_only", v) => kw_only = v,
                         ("weakref_slot" | "collect_by_mro" | "getstate_setstate", _) => {}
                         _ => def.opaque = Some(format!("attrs option {}", flag.0)),
                     }
@@ -5988,7 +6093,7 @@ impl EnumIndex {
                             name: n.id.to_string(),
                             default,
                             annotation: None,
-                            kw_only: false,
+                            kw_only,
                             no_init: false,
                             no_repr: false,
                             no_compare: false,
@@ -6670,6 +6775,7 @@ impl EnumIndex {
             dispatch: self.dispatch.clone(),
             rebound: self.rebound.clone(),
             flag_dicts: BTreeMap::new(),
+            class_makers: BTreeMap::new(),
             type_aliases: self.type_aliases.clone(),
             annotation_aliases: self.annotation_aliases.clone(),
             aliases,

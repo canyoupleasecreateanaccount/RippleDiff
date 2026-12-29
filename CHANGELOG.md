@@ -6,7 +6,11 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 ### Added
 
+- **Likely errors in the new version** (`likely_errors`): errors that no input avoids once the line runs. A call that does not fit the function, a name nothing defines, an attribute no code sets: when cases end with such an exception in the new version only and the line itself shows the cause, the command line, `summary.md`, the report, the verification prompt and the agent skill name the line before anything else. On 106 pull requests of the test corpus whose new version uses something that is missing it named 59 such errors, and all of them are real; several were fixed by the project later.
+
 - Explore says how many of the changed statements its cases ran and which lines none of them came to (`changed_lines` of an exploration, the column "Changed statements run" in the report). A function in which no case ran a changed line and nothing differed used to read as checked; now the CLI, `summary.md`, the verification prompt and the report say that its cases do not show what the change does.
+
+- Values the code compares with members of an `Enum` class get these members, also when nothing says what they are (`def run(mode): if mode is Mode.FAST: ...`): parameters, attributes and what a constructor stores. Before, such a parameter only got numbers and texts, and a changed branch looked the same in every case.
 
 - When no made-up input comes to one of the changed lines, Explore runs the function again on inputs that stand for any value, and adds the cases that come there.
 
@@ -101,6 +105,12 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
 
 ### Fixed
+
+- Errors that Python does not raise, found with the list of likely errors:
+  - `cli()` of a function decorated with `@click.command()` gave "missing 1 required positional argument". It is a call outside now, and a change of the command shows as code outside used differently.
+  - Classes decorated by a name for `attr.s(...)` or `partial(dataclass, ...)` (`frozen = partial(dataclass, frozen=True)`) had no constructor.
+  - Members set after an `Enum` class (`Gate.I = Gate(0)`), `__class__` in a method of a class with a private name, and names a module sets on itself (`this = sys.modules[__name__]; setattr(this, name, value)`) were missing.
+  - A dataclass whose base is outside the repository turned the fields of that base away.
 
 - A change in `_scale` was "same" for what calls `half = partial(_scale, by=2)` of the module, and for a function that the module replaces by a call of itself (`load = lru_cache(load)`, `twice = partial(twice, by=2)`).
 

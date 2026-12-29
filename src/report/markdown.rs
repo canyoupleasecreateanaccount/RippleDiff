@@ -176,6 +176,37 @@ fn configuration(out: &mut String, report: &AnalysisReport) {
     out.push('\n');
 }
 
+/// Errors of the new version that no input avoids (`likely_errors`).
+fn likely_errors(out: &mut String, report: &AnalysisReport) {
+    let list = &report.likely_errors;
+    if list.is_empty() {
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "#### Likely errors in the new version ({})\n\nCases end with these errors in the new version only, and the line itself is the cause, not the input.\n",
+        list.len()
+    );
+    for e in list.iter().take(MAX_TABLE_ROWS) {
+        let _ = writeln!(
+            out,
+            "- {}:{} in {}: {}",
+            code(&e.path),
+            e.line,
+            code(&e.function),
+            code(&e.error)
+        );
+    }
+    if list.len() > MAX_TABLE_ROWS {
+        let _ = writeln!(
+            out,
+            "- {} more in `analysis.json`.",
+            list.len() - MAX_TABLE_ROWS
+        );
+    }
+    out.push('\n');
+}
+
 /// Possible secrets on added lines (`secrets`), redacted.
 fn secrets(out: &mut String, report: &AnalysisReport) {
     let list = &report.secrets;
@@ -265,6 +296,7 @@ pub fn render(report: &AnalysisReport, artifact_url: Option<&str>) -> String {
         );
     }
     out.push('\n');
+    likely_errors(&mut out, report);
     let status: BTreeMap<&str, String> = report
         .changed_symbols
         .iter()

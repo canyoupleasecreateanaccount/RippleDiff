@@ -315,7 +315,7 @@ pub fn render(report: &AnalysisReport, before: &BundleData, after: &BundleData) 
     let _ = writeln!(out, "## Your task\n");
     let _ = writeln!(
         out,
-        "1. For each finding, trace both versions of the code below with the given inputs and stub values. Answer REAL if CPython would give the reported results, FALSE if it would not (a RippleDiff error: say what it got wrong), or UNSURE (say what is missing).\n\
+        "1. For each likely error and each finding, trace both versions of the code below with the given inputs and stub values. Answer REAL if CPython would give the reported results, FALSE if it would not (a RippleDiff error: say what it got wrong), or UNSURE (say what is missing).\n\
 2. For each REAL finding, say whether it looks intended (it matches the purpose of the change) or like a regression, and why.\n\
 3. List behavior changes the findings do not show, with an input that would reveal each: bugs in the changed code, and intended changes the generated inputs never reached.\n\n\
 Answer briefly: one line per finding, then the bugs.\n"
@@ -346,6 +346,34 @@ Answer briefly: one line per finding, then the bugs.\n"
         );
     }
     let _ = writeln!(out);
+
+    let errors = &report.likely_errors;
+    if !errors.is_empty() {
+        let _ = writeln!(out, "## Likely errors in the new version\n");
+        let _ = writeln!(
+            out,
+            "Cases end with these errors in the new version only, and the line itself is the cause, not the input: a call that does not fit the function, or a name or an attribute that nothing sets. Check each first.\n"
+        );
+        for e in errors.iter().take(MAX_ENTRIES) {
+            let _ = writeln!(
+                out,
+                "- {}:{} in {}: {} ({} case(s))",
+                code(&e.path),
+                e.line,
+                code(&e.function),
+                code(&e.error),
+                e.cases
+            );
+        }
+        if errors.len() > MAX_ENTRIES {
+            let _ = writeln!(
+                out,
+                "- {} more in `analysis.json`",
+                errors.len() - MAX_ENTRIES
+            );
+        }
+        let _ = writeln!(out);
+    }
 
     let _ = writeln!(out, "## Findings\n");
     if found.is_empty() {

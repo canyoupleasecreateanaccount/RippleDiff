@@ -70,6 +70,8 @@ input[aria-invalid="true"] { border-color: var(--removed); }
 .rd-crumbs a { color: var(--accent); }
 .rd-pager { margin-left: 12px; }
 .rd-overview { padding: 8px 16px 24px; }
+.rd-errors { padding: 8px 16px; border-bottom: 1px solid var(--border); }
+.rd-errors li { margin: 4px 0; overflow-wrap: anywhere; }
 .rd-sets td { vertical-align: top; }
 .rd-header { display: flex; justify-content: space-between; gap: 16px; align-items: center; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--panel); flex-wrap: wrap; }
 .rd-header-right { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }

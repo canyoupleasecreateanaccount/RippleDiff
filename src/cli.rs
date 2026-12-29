@@ -1529,6 +1529,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .cloned()
             .collect()
     };
+    let likely_errors = simulation::explore::broken::likely_errors(&explorations, &after);
     let classes: BTreeSet<String> = (explorations.iter())
         .flat_map(|e| &e.dimensions)
         .flat_map(|d| &d.values)
@@ -1600,6 +1601,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         change_sets,
         explorations,
         scenario_runs,
+        likely_errors,
         secrets,
         config_changes,
         completeness: Completeness {
@@ -2199,6 +2201,16 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
             model::followed_text(&report.completeness.flow),
             report.completeness.reasons.join("; ")
         ),
+    }
+    let errors = &report.likely_errors;
+    if !errors.is_empty() {
+        println!("Likely errors in the new version: {}", errors.len());
+        for e in errors.iter().take(5) {
+            println!("  {}:{} {}", e.path, e.line, e.error);
+        }
+        if errors.len() > 5 {
+            println!("  {} more in summary.md", errors.len() - 5);
+        }
     }
     let explored: Vec<&model::Exploration> = report
         .explorations

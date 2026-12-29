@@ -57,10 +57,11 @@ The command prints the paths of the files it wrote:
 python3 -I <directory of this SKILL.md>/scripts/findings.py /tmp/ripplediff-<repo>-<n>
 ```
 
-It prints, in this order: unresolved calls if the analysis is partial; the changed symbols; the UNKNOWN share; **Findings** (each function whose cases differ, the most trusted first, with sample cases, their confidence and the input values tried); **Code outside the repository used differently** (which calls the versions make differently); **Not comparable** (cases where both versions returned values the evaluator could not compare); **New code, run alone** (new functions: what they return or raise on generated inputs; nothing to compare); **Explored without a difference** (with the values tried); the top UNKNOWN reasons; functions not run because the code they run is the same in both versions; **Not explored** (with reasons, and for a changed module or class body or a changed test what it changes: old and new values with the functions that read them, checks removed, added or given another expected value). `--json` prints the same, `--cases N` shows more samples. If `verify-prompt.md` exists, read it too: it has the same findings with the source of both versions of each function.
+It prints, in this order: unresolved calls if the analysis is partial; the changed symbols; the UNKNOWN share; **Likely errors in the new version** (a call that does not fit its function, a name or an attribute that nothing sets); **Findings** (each function whose cases differ, the most trusted first, with sample cases, their confidence and the input values tried); **Code outside the repository used differently** (which calls the versions make differently); **Not comparable** (cases where both versions returned values the evaluator could not compare); **New code, run alone** (new functions: what they return or raise on generated inputs; nothing to compare); **Explored without a difference** (with the values tried); the top UNKNOWN reasons; functions not run because the code they run is the same in both versions; **Not explored** (with reasons, and for a changed module or class body or a changed test what it changes: old and new values with the functions that read them, checks removed, added or given another expected value). `--json` prints the same, `--cases N` shows more samples. If `verify-prompt.md` exists, read it too: it has the same findings with the source of both versions of each function.
 
 How to read a case:
 
+- **Likely errors in the new version** come first when there are any: Python raises them whenever the line runs, whatever the input. Read the line and what it calls or names; they are rarely intended.
 - `output changed`: both versions returned, with different values. `error changed`: one version raised and the other did not, or they raised different exceptions. `branch changed`: the versions took a different path. A case can count in more than one kind, so the counts of a function overlap.
 - Inputs are printed as Python reprs: `qty=50` is the int 50, `name='x'` a string.
 - `stubs` are values RippleDiff made up for calls it cannot simulate (code outside the repository, I/O, unmodeled libraries). A key like `?requests.get()#1.status_code == 200` is a yes/no answer it chose for a question about such a value. They are assumptions, not facts.
@@ -74,7 +75,7 @@ How to read a case:
 
 ## 5. Check every finding against the code
 
-For each function with a difference, take one or two sample cases of each kind and:
+Start with the likely errors: open each line at the after commit and look for the function, name or attribute it uses (`git grep -n <name> <after-sha>`). REAL when nothing defines it or the call does not fit. FALSE when something RippleDiff did not see sets it. Then for each function with a difference, take one or two sample cases of each kind and:
 
 1. Read both versions: `git show <before-sha>:<path>` and `git show <after-sha>:<path>` (the SHAs are in the first line of the output; `git diff <before> <after> -- <path>` shows the change).
 2. Trace the function by hand with the case's inputs and stub values, in both versions. Follow calls into changed callees.

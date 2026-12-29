@@ -1,0 +1,209 @@
+Values compared with the members of an Enum class are members of it, also without an annotation.
+=== base kinds.py
+from enum import Enum
+
+
+class Mode(Enum):
+    FAST = "fast"
+    SAFE = "safe"
+    DRY = "dry"
+
+
+class Level(str, Enum):
+    LOW = "low"
+    HIGH = "high"
+
+
+class Step(Enum):
+    A = 1
+    B = 2
+    C = 3
+    D = 4
+    E = 5
+    F = 6
+    G = 7
+    H = 8
+    I = 9
+    J = 10
+    K = 11
+    L = 12
+    M = 13
+
+
+LIMIT = 41
+=== base m.py
+import kinds
+from kinds import Level, Mode, Step
+
+
+def equal(mode):
+    if mode == Mode.FAST:
+        return 1
+    return 2
+
+
+def same(mode=None):
+    if mode is None:
+        return 0
+    return 1 if mode is kinds.Mode.FAST else 2
+
+
+def inside(mode, n: int):
+    if mode in (Mode.FAST,):
+        return n
+    return 0
+
+
+def matched(mode):
+    match mode:
+        case Mode.FAST:
+            return 1
+        case _:
+            return 2
+
+
+def table(mode):
+    return {Mode.FAST: 1, Mode.SAFE: 2, Mode.DRY: 3}[mode]
+
+
+def handed(mode):
+    return equal(mode) + 1
+
+
+def text(level: str):
+    if level == Level.LOW:
+        return 1
+    return 2
+
+
+def value(name: str):
+    return name == Mode.FAST.value
+
+
+def many(step: Step):
+    if step == Step.L:
+        return 1
+    return 2
+
+
+def limit(n: int):
+    if n == kinds.LIMIT:
+        return 1
+    return 2
+
+
+def held(job):
+    if job.mode == Mode.FAST:
+        return 1
+    return 2
+
+
+class Runner:
+    def __init__(self, mode):
+        self.mode = mode
+
+    def run(self):
+        if self.mode == Mode.FAST:
+            return 1
+        return 2
+
+
+def mixed(mode):
+    if mode == "all" or mode == Mode.FAST:
+        return 1
+    return 2
+=== head m.py
+import kinds
+from kinds import Level, Mode, Step
+
+
+def equal(mode):
+    if mode == Mode.DRY:
+        return 1
+    return 2
+
+
+def same(mode=None):
+    if mode is None:
+        return 0
+    return 1 if mode is kinds.Mode.DRY else 2
+
+
+def inside(mode, n: int):
+    if mode in (Mode.FAST, Mode.DRY):
+        return n
+    return 0
+
+
+def matched(mode):
+    match mode:
+        case Mode.DRY:
+            return 1
+        case _:
+            return 2
+
+
+def table(mode):
+    return {Mode.FAST: 1, Mode.SAFE: 2, Mode.DRY: 4}[mode]
+
+
+def handed(mode):
+    return equal(mode) + 1
+
+
+def text(level: str):
+    if level == Level.HIGH:
+        return 1
+    return 2
+
+
+def value(name: str):
+    return name == Mode.DRY.value
+
+
+def many(step: Step):
+    if step == Step.M:
+        return 1
+    return 2
+
+
+def limit(n: int):
+    if n == kinds.LIMIT + 1:
+        return 1
+    return 2
+
+
+def held(job):
+    if job.mode == Mode.DRY:
+        return 1
+    return 2
+
+
+class Runner:
+    def __init__(self, mode):
+        self.mode = mode
+
+    def run(self):
+        if self.mode == Mode.DRY:
+            return 1
+        return 2
+
+
+def mixed(mode):
+    if mode == "all" or mode == Mode.DRY:
+        return 1
+    return 2
+=== expect
+m.Runner.run: same output_changed branch_changed
+m.equal: same output_changed branch_changed
+m.handed: same output_changed branch_changed
+m.held: same output_changed branch_changed
+m.inside: same output_changed branch_changed
+m.limit: same output_changed branch_changed
+m.many: same output_changed branch_changed
+m.matched: same output_changed branch_changed
+m.mixed: same output_changed branch_changed
+m.same: same output_changed
+m.table: same output_changed
+m.text: same output_changed branch_changed
+m.value: same output_changed

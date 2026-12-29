@@ -1,6 +1,7 @@
 //! Names a module binds in ways its statements do not show: through
 //! `globals()`, `exec`, `setattr` on a module or on `builtins`.
 
+use ruff_python_ast::statement_visitor::{self, StatementVisitor};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{self as ast, Expr, Stmt};
 
@@ -20,6 +21,9 @@ pub(super) struct Dynamic {
     /// The variables of the function looked at that hold `globals()`, see
     /// [`super::global_names::held`].
     held: HashSet<String>,
+    /// The names of the module that hold a module of `sys.modules`
+    /// (`this = sys.modules[__name__]`).
+    modules: HashSet<String>,
 }
 
 /// See [`Dynamic`].
@@ -34,9 +38,26 @@ pub(super) fn dynamic(module: &ParsedModule) -> Dynamic {
         "locals",
     ];
     if words.iter().any(|w| module.text.contains(w)) {
+        let mut found = Modules(HashSet::default());
+        found.visit_body(&module.ast.body);
+        d.modules = found.0;
         d.visit_body(&module.ast.body);
     }
     d
+}
+
+struct Modules(HashSet<String>);
+
+impl<'a> StatementVisitor<'a> for Modules {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        if let Stmt::Assign(a) = stmt
+            && is_modules_item(&a.value)
+        {
+            let names = a.targets.iter().filter_map(Expr::as_name_expr);
+            self.0.extend(names.map(|n| n.id.to_string()));
+        }
+        statement_visitor::walk_stmt(self, stmt);
+    }
 }
 
 /// Functions that only read the names they are given.
@@ -71,6 +92,13 @@ impl Dynamic {
         c.arguments.is_empty()
             && (is_name(&c.func, &["globals"])
                 || self.depth == 0 && is_name(&c.func, &["vars", "locals"]))
+    }
+
+    /// `builtins`, or a module of `sys.modules`.
+    fn is_module(&self, e: &Expr) -> bool {
+        is_name(e, BUILTINS)
+            || is_modules_item(e)
+            || matches!(e, Expr::Name(n) if self.modules.contains(n.id.as_str()))
     }
 
     fn bind(&mut self, name: &Expr) {
@@ -176,7 +204,7 @@ impl<'a> Visitor<'a> for Dynamic {
                         a.attr.as_str(),
                         "get" | "keys" | "values" | "items" | "copy" | "__contains__"
                     ) => {}
-            Expr::Attribute(a) if !a.ctx.is_load() && is_name(&a.value, BUILTINS) => {
+            Expr::Attribute(a) if !a.ctx.is_load() && self.is_module(&a.value) => {
                 self.names.insert(a.attr.to_string());
             }
             Expr::Compare(c) => {
@@ -210,7 +238,7 @@ impl<'a> Visitor<'a> for Dynamic {
                 }
                 if is_name(&c.func, &["setattr"])
                     && let [of, name, value] = &args[..]
-                    && (is_name(of, BUILTINS) || is_modules_item(of))
+                    && self.is_module(of)
                 {
                     self.bind(name);
                     self.visit_expr(value);

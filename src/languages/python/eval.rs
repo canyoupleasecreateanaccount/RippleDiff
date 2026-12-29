@@ -646,6 +646,8 @@ pub struct RunResult {
     /// The changed statements the run came to (see
     /// [`super::changed_code::ChangedCode`]).
     pub changed_ran: std::collections::BTreeSet<u32>,
+    /// See [`crate::model::RaisedAt`].
+    pub raised_at: Option<crate::model::RaisedAt>,
     /// How far it came on the way it follows (see [`super::way`]).
     pub on_way: super::way::Progress,
     /// See [`crate::model::SideRun::may_raise`].
@@ -1105,6 +1107,12 @@ pub struct Interp<'s> {
     /// The type and the message of the last exception a `raise`, an
     /// `assert` or `sys.exit()` of the analyzed code raised.
     code_raise: Option<(String, String)>,
+    /// The function and the statement the last exception came from, with
+    /// its type and message.
+    raised_at: Option<(String, String, String, TextRange)>,
+    /// The function the arguments of a call did not fit last, with the
+    /// message of the exception.
+    misfit: Option<(String, String)>,
     /// What objects of the analyzed code inherit from a base class outside
     /// it, by object and attribute: every read gives the same value. The
     /// object is kept so that its address stays its own.
@@ -4366,6 +4374,8 @@ impl<'s> Interp<'s> {
             handlers: 0,
             own_raise: None,
             code_raise: None,
+            raised_at: None,
+            misfit: None,
             inherited: HashMap::default(),
             numbers: HashMap::default(),
             decorated_objects: HashMap::default(),
@@ -4722,6 +4732,20 @@ impl<'s> Interp<'s> {
             }
             _ => None,
         };
+        let raised_at = match (&result, self.raised_at.take()) {
+            (Err(Abort::Raise { exc, msg }), Some((e, m, function, at)))
+                if e == *exc
+                    && m == *msg
+                    && (self.code_raise.as_ref()).is_none_or(|(e, m)| (e, m) != (exc, msg)) =>
+            {
+                Some(crate::model::RaisedAt {
+                    function,
+                    statement: [at.start().into(), at.end().into()],
+                    callee: (self.misfit.take()).and_then(|(m, f)| (m == *msg).then_some(f)),
+                })
+            }
+            _ => None,
+        };
         let raised_class = match &result {
             Err(Abort::Raise { exc, .. }) => self.raised_classes.get(exc).cloned(),
             _ => None,
@@ -4745,6 +4769,7 @@ impl<'s> Interp<'s> {
             lookups: std::mem::take(&mut self.lookups),
             none_place,
             changed_ran: self.changed_ran,
+            raised_at,
             on_way: self.on_way,
             may_raise: self.raising.found,
             interrupted: self.endless.interrupted,
@@ -9125,7 +9150,45 @@ impl<'s> Interp<'s> {
                 self.begin_call(symbol, &given, named);
             }
         }
-        let r = self.invoke_body(symbol, binding, depth);
+        // What it is called with, for a function that decorators from
+        // outside call.
+        let given_to = match &binding {
+            Binding::Call { args, kwargs } if self.called_by_others(symbol) => {
+                Some((args.clone(), kwargs.clone()))
+            }
+            _ => None,
+        };
+        let mut r = self.invoke_body(symbol, binding, depth);
+        if let Err(Abort::Raise { exc, msg }) = &r
+            && exc == "TypeError"
+            && !self.body_ran
+        {
+            let misfit = msg.starts_with(&self.called_name(symbol));
+            self.misfit = Some((msg.clone(), symbol.to_owned()));
+            // `cli()` under `@click.command()`: the decorators give the
+            // function its arguments.
+            if let Some((args, kwargs)) = given_to
+                && misfit
+            {
+                // They run the function as it is written now.
+                let mut all = vec![Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                    symbol: symbol.to_owned(),
+                    captured: Vec::new(),
+                    bound: None,
+                    raw: true,
+                    lambda: None,
+                    partial: Vec::new(),
+                    partial_kwargs: Vec::new(),
+                    attrs: Default::default(),
+                })))];
+                if let Some((def, _, module)) = self.snap.function(symbol) {
+                    let texts = def.decorator_list.iter().map(|d| &module.text[d.range()]);
+                    all.push(Some(Value::str(&texts.collect::<Vec<_>>().join(" "))));
+                }
+                all.extend(args);
+                r = Ok(self.external_call(symbol, &all, &kwargs));
+            }
+        }
         // One that did not run at all stopped at its start.
         let ran = std::mem::replace(&mut self.body_ran, true);
         let blocked =
@@ -9889,6 +9952,30 @@ impl<'s> Interp<'s> {
                 )
             })
         })
+    }
+
+    /// Whether a decorator from outside the analyzed code stands on the
+    /// function.
+    fn called_by_others(&self, symbol: &str) -> bool {
+        self.snap.function(symbol).is_some_and(|(def, _, module)| {
+            (def.decorator_list.iter()).any(|d| {
+                !is_method_kind_decorator(&d.expression)
+                    && !self.is_identity(symbol, &d.expression)
+                    && self.outside_decorator(symbol, &module.text[d.expression.range()])
+            })
+        })
+    }
+
+    /// Whether the decorator `d` of `symbol` leaves what calling it gives.
+    fn is_identity(&self, symbol: &str, d: &Expr) -> bool {
+        let head = match d {
+            Expr::Call(c) => c.func.as_ref(),
+            other => other,
+        };
+        let module = self.snap.module_of(symbol).unwrap_or_default();
+        dotted(head)
+            .and_then(|p| self.snap.enums().resolve(module, &p))
+            .is_some_and(|full| is_identity_decorator(&full))
     }
 
     /// Whether the decorator of `symbol` written `text` is not a function,
@@ -10838,6 +10925,11 @@ impl<'s> Interp<'s> {
             return Some(self.unknown(why));
         }
         let snap = self.snap;
+        // `Gate.I = Gate(0)` after an enum: no member, and members of
+        // another enum do not have it.
+        if snap.enums().classes.contains_key(class) {
+            return self.stored_in(class, name, me);
+        }
         let rec = snap.enums().record_def(class)?;
         // Each class has its own of these.
         let bases = match name {
@@ -12807,6 +12899,15 @@ impl<'s> Interp<'s> {
             Err(Abort::Raise { exc, msg }) if self.about_outside_base(&exc, &msg) => {
                 Ok(Ctl::Blocked(self.outside_base_misuse(&msg)))
             }
+            Err(Abort::Raise { exc, msg }) => {
+                // The innermost function sees it first.
+                let known =
+                    (self.raised_at.as_ref()).is_some_and(|(e, m, ..)| (e, m) == (&exc, &msg));
+                if let (false, Some(at)) = (known, f.current_stmt) {
+                    self.raised_at = Some((exc.clone(), msg.clone(), f.symbol.clone(), at));
+                }
+                Err(Abort::Raise { exc, msg })
+            }
             other => other,
         }
     }
@@ -13673,6 +13774,7 @@ impl<'s> Interp<'s> {
                                         self.bind_local(f, name.id.as_str(), bound.clone());
                                     }
                                     let saved = f.handling.replace((exc, msg, bound));
+                                    self.raised_at = None;
                                     self.handlers += 1;
                                     let r = self.block(f, &h.body, depth);
                                     self.handlers -= 1;
@@ -21194,6 +21296,24 @@ impl<'s> Interp<'s> {
         let positional: Vec<usize> = (0..taken.len())
             .filter(|i| !taken[*i].kw_only && !taken[*i].no_init)
             .collect();
+        // `@dataclass class SparkColumn(Column)`: the base may have fields,
+        // which `__init__` takes too.
+        let fields_of = match def.kind {
+            RecordKind::Dataclass => {
+                let mut bases = self.outside_bases(class).into_iter();
+                bases.find(|b| {
+                    !is_builtin_class(b) && !is_known_exception(b) && !is_stdlib_path(self.snap, b)
+                })
+            }
+            _ => None,
+        };
+        if args.len() > positional.len()
+            && let Some(base) = &fields_of
+        {
+            return Ok(self.unknown(format!(
+                "{short}() takes the fields of {base}, a class outside the analyzed code, which are not known"
+            )));
+        }
         if args.len() > positional.len() {
             let least = positional
                 .iter()
@@ -21243,8 +21363,20 @@ impl<'s> Interp<'s> {
                 }
             }
         }
+        // Those of such a base, by the names the call gives.
+        let mut inherited = Vec::new();
         for (name, v) in kwargs {
             let Some(i) = taken.iter().position(|f| param(f) == name && !f.no_init) else {
+                if let Some(base) = &fields_of {
+                    let Some(v) = v else {
+                        return Ok(self.unknown(format!("field '{name}' of {short} is unknown")));
+                    };
+                    self.notes.insert(format!(
+                        "'{name}' given to {short}() is taken as a field of {base}, a class outside the analyzed code"
+                    ));
+                    inherited.push((name, v));
+                    continue;
+                }
                 return Err(Abort::Raise {
                     exc: "TypeError".into(),
                     msg: format!("{short}.{what}() got an unexpected keyword argument '{name}'"),
@@ -21277,7 +21409,7 @@ impl<'s> Interp<'s> {
                 ));
             }
         }
-        let mut attrs = Vec::new();
+        let mut attrs = inherited;
         // The `InitVar`s, which `__post_init__` gets.
         let mut handed = vec![Some(Value::Object(obj.clone()))];
         for (fd, v) in taken.iter().zip(values) {
@@ -26620,7 +26752,9 @@ impl<'s> Interp<'s> {
                 Some(Some(bound)) => bound,
                 // No statement that runs binds it.
                 Some(None) => {
+                    // `__class__(...)` in a method is no name of the module.
                     if !self.names_are_plain(&module, 4)
+                        || name == "__class__" && self.class_cell(&f.symbol).is_some()
                         || set_by_functions(parsed, &name)
                         || (module != f.module_name
                             && snap.function(&format!("{module}.__getattr__")).is_some())
@@ -28039,7 +28173,12 @@ impl<'s> Interp<'s> {
             Expr::Name(_) | Expr::Attribute(_) if module_value => {
                 Some(self.eval(f, &call.func, depth)?)
             }
-            Expr::Name(n) if shadowed(f, n.id.as_str()) => Some(self.eval(f, &call.func, depth)?),
+            Expr::Name(n)
+                if shadowed(f, n.id.as_str())
+                    || n.id.as_str() == "__class__" && self.class_cell(&f.symbol).is_some() =>
+            {
+                Some(self.eval(f, &call.func, depth)?)
+            }
             // Also `(lambda x: x + 1)(n)`, `(dumps if fast else slow)(n)`.
             Expr::Call(_)
             | Expr::Subscript(_)

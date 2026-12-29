@@ -29,12 +29,43 @@ pub struct AnalysisReport {
     pub change_sets: Vec<ChangeSet>,
     /// Automatic exploration results (`--explore`); empty otherwise.
     pub explorations: Vec<Exploration>,
+    /// Errors of the new version that no input explains.
+    pub likely_errors: Vec<LikelyError>,
     /// Possible secrets on lines the change adds, redacted.
     pub secrets: Vec<SecretFinding>,
     /// Deployment configuration the change makes different in YAML files.
     pub config_changes: Vec<ConfigChange>,
     pub diagnostics: Vec<Diagnostic>,
     pub completeness: Completeness,
+}
+
+/// An error Python raises in the new version alone whatever the input: a call
+/// that does not fit the function it calls, or a name or an attribute that
+/// nothing defines.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct LikelyError {
+    /// The exception as Python shows it.
+    pub error: String,
+    /// The function that is stopped by it, with the file and the 1-based
+    /// line of the statement, in the new version.
+    pub function: String,
+    pub path: String,
+    pub line: u32,
+    /// How many cases of Explore end with it, and the functions they ran.
+    pub cases: u32,
+    pub entries: Vec<String>,
+}
+
+/// Where Python itself, no `raise` of the analyzed code, raised the exception
+/// a run ended with.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RaisedAt {
+    pub function: String,
+    /// The statement of its module, by offsets.
+    pub statement: [u32; 2],
+    /// The function of the analyzed code the arguments of a call there do
+    /// not fit.
+    pub callee: Option<String>,
 }
 
 /// A possible secret on a line the change adds. The value is not kept:
@@ -633,6 +664,8 @@ pub struct SideRun {
     /// `changed_code::ChangedCode`.
     #[serde(skip)]
     pub changed_ran: std::collections::BTreeSet<u32>,
+    #[serde(skip)]
+    pub raised_at: Option<RaisedAt>,
     /// How far the run came on the way to a statement Explore looks for.
     #[serde(skip)]
     pub on_way: crate::languages::python::way::Progress,
@@ -1173,6 +1206,9 @@ pub struct ExploreCase {
     /// [`SideRun::changed_ran`]).
     #[serde(skip)]
     pub changed_ran: [std::collections::BTreeSet<u32>; 2],
+    /// [`SideRun::raised_at`] of the new version.
+    #[serde(skip)]
+    pub raised_at: Option<RaisedAt>,
     /// [`SideRun::may_raise`] of both versions.
     #[serde(skip)]
     pub may_raise: Vec<String>,
@@ -1304,6 +1340,10 @@ pub struct Exploration {
     /// Absent when the entry and what it calls have no changed statement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed_lines: Option<ChangedLines>,
+    /// What `AnalysisReport::likely_errors` is made of, with the number of
+    /// cases.
+    #[serde(skip)]
+    pub suspects: Vec<(crate::simulation::explore::broken::Suspect, u32)>,
     pub dimensions: Vec<ExploreDimension>,
     /// Number of value combinations; only `cases.len()` of them were run.
     pub combinations: u64,
@@ -1323,6 +1363,7 @@ impl Exploration {
             ran: Vec::new(),
             notes: Vec::new(),
             changed_lines: None,
+            suspects: Vec::new(),
             dimensions: Vec::new(),
             combinations: 0,
             counts: ExploreCounts::default(),

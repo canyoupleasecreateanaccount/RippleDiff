@@ -1,0 +1,55 @@
+Members an Enum class gets as attributes after its body (`Gate.I = Gate(0)`).
+=== base gates.py
+from __future__ import annotations
+
+from enum import Enum
+
+
+class Gate(Enum):
+    I: Gate
+    X: Gate
+
+    _0 = 0
+    _1 = 1
+
+    @property
+    def size(self):
+        return self.value + 1
+
+
+Gate.I = Gate(0)
+Gate.X = Gate(1)
+
+
+def kind(gate):
+    if gate == Gate.I:
+        return "same"
+    return "other"
+=== head gates.py
+from __future__ import annotations
+
+from enum import Enum
+
+
+class Gate(Enum):
+    I: Gate
+    X: Gate
+
+    _0 = 0
+    _1 = 1
+
+    @property
+    def size(self):
+        return self.value + 1
+
+
+Gate.I = Gate(0)
+Gate.X = Gate(1)
+
+
+def kind(gate):
+    if gate == Gate.X:
+        return "same"
+    return "other"
+=== expect
+gates.kind: output_changed branch_changed

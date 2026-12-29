@@ -471,10 +471,14 @@ defined again in a subclass keeps its place, and one without a value
 dataclass that defines `__init__` is built by that `__init__`, without
 `__post_init__`, as in CPython), `attrs` classes
 (`@define`, `@frozen`, `@mutable`, `@attr.s` with `attr.ib()` or
-`auto_attribs`: defaults, `factory=`/`Factory(...)`, `__attrs_post_init__`,
-`__init__` parameters without the leading underscore, slots; validators,
-converters, `kw_only`, `init=False` and a hand-written `__init__`,
-`__repr__` or comparison keep instances unknown), `NamedTuple`, plain
+`auto_attribs`: defaults, `factory=`/`Factory(...)`, also with
+`takes_self=True`, `@x.default` methods, `__attrs_post_init__`,
+`__init__` parameters without the leading underscore or named by `alias`,
+slots, `kw_only`, `init=False`, `repr=False`, `eq=False`, `order=False`,
+converters and validators with those of the library, `@x.validator`
+methods, `on_setattr`, `evolve`, `asdict`, `astuple` and `has`; a value from
+outside passes a validator, with a note; a hand-written `__init__`,
+`__repr__` or comparison keeps instances unknown), `NamedTuple`, plain
 classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, inheritance,
 `isinstance`, a base written as `namedtuple("Point", "x y")`,
@@ -1093,7 +1097,9 @@ reaches: the functions and methods it may call, the classes it uses with
 their bases, decorators and class bodies, the constants it reads, and what
 importing the modules does to them. Docstrings and annotations count only
 when some of that code reads them (`f.__doc__`, `get_type_hints(f)`,
-`inspect`). Such an exploration is `skipped` with `same_code: true`, and a
+`inspect`), and annotations below a decorator that may read them: those of
+Python that do not (`property`, `staticmethod`, `functools.wraps`,
+`contextmanager`, ...) leave them out. Such an exploration is `skipped` with `same_code: true`, and a
 changed symbol that differs only in this way is marked `same_code` too.
 When the code reads an attribute a changed class defines from an object
 nothing tells the class of, the reason names it: "unless it is given an
@@ -1295,7 +1301,9 @@ and the other file-system calls of `os` and `shutil`, `os.path`,
 `urllib.parse`, `shlex`, `hashlib`, `csv` readers and writers, `logging`
 handlers). A standard-library module named as a
 value (`if fcntl is None:` after a guarded import) is the module, as on
-Linux. The text of an input Explore made up for a class outside the
+Linux. An object of a class of the libraries (`argparse.ArgumentParser()`,
+`tkinter.Tk()`, `typing.List[str]`, `parser.parse_args()`) is never `None`:
+`is None` is answered without a question. The text of an input Explore made up for a class outside the
 analyzed code (`str(task_id)` for `task_id: UUID`) is an outside text,
 and `datetime.fromisoformat()` of an outside text an outside value, as
 is `dt.astimezone()`, which depends on the machine's time zone. A class
@@ -2098,8 +2106,9 @@ that says what was given and how many cases it added:
   case has it among its stubs under the name of the place, and a scenario
   can do the same: `"app.db.Pool._session (set before)"`,
   `"app.db.HANDLERS (set before)"`. The same goes for objects that a
-  constructor makes or takes from a module (`self.session = Session()`, whose
-  `cookie` other code sets), and for an attribute that is `None` in the
+  constructor makes, takes from a module or is given (`self.session =
+  Session()`, whose `cookie` other code sets), for those a function is given,
+  and for an attribute that is `None` in the
   constructor and set nowhere else in the class. Constants, names no code sets
   again and containers nothing fills keep what they have.
 - **A second item.** A loop over a value from outside runs once, for an item

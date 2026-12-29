@@ -41,6 +41,7 @@ pub mod mutation;
 #[cfg(feature = "cli")]
 mod named_calls;
 pub mod names;
+mod never_none;
 mod on_classes;
 pub mod paths;
 pub mod privates;

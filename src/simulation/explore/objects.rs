@@ -79,14 +79,13 @@ pub(super) fn built_objects(
     };
     let ctor = envs.iter().find_map(|e| {
         let (symbol, _) = e.enums().find_method(class, "__init__")?;
-        let (d, _, _) = e.function(&symbol)?;
-        Some((*e, symbol, d))
+        e.function(&symbol)?;
+        Some(*e)
     });
-    let Some((env, symbol, d)) = ctor else {
+    let Some(env) = ctor else {
         return Some(vec![make(Vec::new())]);
     };
-    let module = env.module_of(&symbol).unwrap_or_default().to_owned();
-    let p = &d.parameters;
+    let all = taken(env, class).unwrap_or_default();
     RECORD_DEPTH.with(|d| d.set(d.get() + 1));
     let values_in =
         |env: &dyn SimEnv, module: &str, d: &StmtFunctionDef, x: &ast::ParameterWithDefault| {
@@ -115,19 +114,15 @@ pub(super) fn built_objects(
             }
             (!values.is_empty()).then_some((name, values))
         };
-    let values_of = |x: &ast::ParameterWithDefault| values_in(env, &module, d, x);
-    let given: Option<Vec<(String, Vec<Value>)>> = (p.posonlyargs.iter().chain(&p.args).skip(1))
-        .chain(&p.kwonlyargs)
-        .filter(|x| x.default.is_none())
+    let values_of = |x: &Taken| values_in(env, &x.module, x.def, x.parameter);
+    let given: Option<Vec<(String, Vec<Value>)>> = (all.iter())
+        .filter(|x| x.parameter.default.is_none())
         .map(values_of)
         .collect();
     // `Database(url=None)`, which some constructors turn away.
-    let optional: Vec<&ast::ParameterWithDefault> = (p.posonlyargs.iter().chain(&p.args).skip(1))
-        .chain(&p.kwonlyargs)
-        .filter(|x| matches!(x.default.as_deref(), Some(Expr::NoneLiteral(_))))
-        .filter(|x| {
-            (envs.iter()).all(|e| constructor_accepts(*e, class, x.parameter.name.id.as_str()))
-        })
+    let optional: Vec<&Taken> = (all.iter())
+        .filter(|x| matches!(x.parameter.default.as_deref(), Some(Expr::NoneLiteral(_))))
+        .filter(|x| (envs.iter()).all(|e| constructor_accepts(*e, class, x.name())))
         .collect();
     if !optional.is_empty() {
         LEFT_OUT.with(|l| l.set(true));
@@ -145,14 +140,14 @@ pub(super) fn built_objects(
     for e in envs.iter().filter(|e| !std::ptr::addr_eq(**e, env)) {
         for one in only_there(class, env, *e) {
             let of = one.stands_for.as_ref();
-            let name = one.parameter.parameter.name.id.to_string();
+            let name = one.takes.name().to_owned();
             let same = |all: &Vec<(String, Vec<Value>)>| {
                 let (_, values) = all.iter().find(|(n, _)| Some(n) == of)?;
                 values.first().cloned()
             };
             let value = match of {
                 Some(_) => given.as_ref().and_then(same),
-                None => values_in(*e, &one.module, one.def, one.parameter)
+                None => values_in(*e, &one.takes.module, one.takes.def, one.takes.parameter)
                     .and_then(|(_, values)| values.into_iter().next()),
             };
             other.extend(value.map(|v| (name, of.cloned(), v)));
@@ -340,11 +335,222 @@ fn looks_up_names(def: &StmtFunctionDef) -> bool {
     looks.0
 }
 
-/// A parameter only the constructor of one version needs.
-pub(super) struct OnlyThere<'e> {
+/// A parameter a constructor takes, with the function that names it and the
+/// module of that.
+#[derive(Clone)]
+pub(super) struct Taken<'e> {
     pub module: String,
     pub def: &'e StmtFunctionDef,
     pub parameter: &'e ast::ParameterWithDefault,
+}
+
+impl Taken<'_> {
+    pub fn name(&self) -> &str {
+        self.parameter.parameter.name.id.as_str()
+    }
+}
+
+/// The call that hands on what a constructor is given with `**kwargs`.
+struct HandingOn<'a> {
+    kwargs: &'a str,
+    calls: Vec<&'a ast::ExprCall>,
+    /// Whether the name is used in another way too.
+    read: bool,
+}
+
+impl<'a> Visitor<'a> for HandingOn<'a> {
+    fn visit_stmt(&mut self, stmt: &'a Stmt) {
+        // Nested scopes do not run with the constructor.
+        if !matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+            walk_stmt(self, stmt);
+        }
+    }
+
+    fn visit_expr(&mut self, expr: &'a Expr) {
+        let name = self.kwargs;
+        let kwargs = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == name);
+        if kwargs(expr) {
+            self.read = true;
+            return;
+        }
+        if let Expr::Call(c) = expr
+            && matches!(c.func.as_ref(), Expr::Attribute(a) if a.attr.id.as_str() == "__init__")
+            && (c.arguments.keywords.iter()).any(|k| k.arg.is_none() && kwargs(&k.value))
+        {
+            self.calls.push(c);
+            walk_expr(self, &c.func);
+            c.arguments.args.iter().for_each(|a| self.visit_expr(a));
+            for k in c.arguments.keywords.iter().filter(|k| !kwargs(&k.value)) {
+                self.visit_expr(&k.value);
+            }
+            return;
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The constructor that gets what another one is given and does not name.
+struct HandedOn<'e> {
+    symbol: String,
+    module: String,
+    def: &'e StmtFunctionDef,
+    /// How many of its first parameters, with `self`, and which others the
+    /// call gives itself.
+    first: usize,
+    named: Vec<String>,
+    /// Whether the one that hands them on reads them too.
+    read: bool,
+}
+
+/// The constructor `def` (`symbol`, run for an object of `class`) hands its
+/// `**kwargs` to: `super().__init__(*args, **kwargs)` or
+/// `Base.__init__(self, **kwargs)`.
+fn handed_on<'e>(
+    env: &'e dyn SimEnv,
+    class: &str,
+    symbol: &str,
+    def: &'e StmtFunctionDef,
+) -> Option<HandedOn<'e>> {
+    let p = &def.parameters;
+    let mut on = HandingOn {
+        kwargs: p.kwarg.as_deref()?.name.id.as_str(),
+        calls: Vec::new(),
+        read: false,
+    };
+    def.body.iter().for_each(|stmt| on.visit_stmt(stmt));
+    let [call] = on.calls.as_slice() else {
+        return None;
+    };
+    let Expr::Attribute(func) = call.func.as_ref() else {
+        return None;
+    };
+    let owner = symbol.rsplit_once('.')?.0;
+    let enums = env.enums();
+    let of_super = |e: &Expr| {
+        matches!(e, Expr::Call(s)
+            if matches!(s.func.as_ref(), Expr::Name(n) if n.id.as_str() == "super"))
+    };
+    let (next, mut first) = match of_super(&func.value) {
+        true => {
+            let line = enums.line_of(class)?;
+            let mut after = line.iter().skip_while(|c| **c != owner).skip(1);
+            let shown = |c: &&&str| {
+                enums.module_record(c).is_none() || {
+                    let init = enums.find_method(c, "__init__");
+                    init.is_some_and(|(s, _)| s.rsplit_once('.').is_some_and(|(o, _)| o == **c))
+                }
+            };
+            (after.find(shown)?.to_string(), 1)
+        }
+        false => {
+            let module = enums.module_record(owner)?.module.clone();
+            (enums.resolve(&module, &dotted(&func.value)?)?, 0)
+        }
+    };
+    for a in &call.arguments.args {
+        match a {
+            Expr::Starred(star) => {
+                let own = p.vararg.as_deref().map(|v| v.name.id.as_str());
+                let same =
+                    matches!(star.value.as_ref(), Expr::Name(n) if Some(n.id.as_str()) == own);
+                if !same {
+                    return None;
+                }
+            }
+            _ => first += 1,
+        }
+    }
+    let named = (call.arguments.keywords.iter())
+        .filter_map(|k| Some(k.arg.as_ref()?.id.to_string()))
+        .collect();
+    let (symbol, _) = enums.find_method(&next, "__init__")?;
+    let (def, _, _) = env.function(&symbol)?;
+    Some(HandedOn {
+        module: env.module_of(&symbol).unwrap_or_default().to_owned(),
+        symbol,
+        def,
+        first,
+        named,
+        read: on.read,
+    })
+}
+
+/// Most constructors followed that hand their arguments on.
+const HANDS: usize = 8;
+
+/// The parameters the constructor of `class` takes: its own, and of the
+/// constructor it hands the others to (`super().__init__(*args, **kwargs)`)
+/// those that one cannot do without, or all when it has none of its own.
+/// `None` without a constructor in the analyzed code.
+pub(super) fn taken<'e>(env: &'e dyn SimEnv, class: &str) -> Option<Vec<Taken<'e>>> {
+    let (mut symbol, _) = env.enums().find_method(class, "__init__")?;
+    let (mut def, _, _) = env.function(&symbol)?;
+    let p = &def.parameters;
+    let module = env.module_of(&symbol).unwrap_or_default().to_owned();
+    let mut out: Vec<Taken> = (p.posonlyargs.iter().chain(&p.args).skip(1))
+        .chain(&p.kwonlyargs)
+        .map(|parameter| Taken {
+            module: module.clone(),
+            def,
+            parameter,
+        })
+        .collect();
+    let mut names: BTreeSet<String> = out.iter().map(|x| x.name().to_owned()).collect();
+    let none_of_its_own = out.is_empty();
+    for _ in 0..HANDS {
+        let Some(next) = handed_on(env, class, &symbol, def) else {
+            break;
+        };
+        let p = &next.def.parameters;
+        let by_place = p.posonlyargs.len();
+        let all = (p.posonlyargs.iter().chain(&p.args).enumerate())
+            .filter(|(i, _)| *i >= next.first && *i >= by_place)
+            .map(|(_, x)| x)
+            .chain(&p.kwonlyargs);
+        for parameter in all {
+            let name = parameter.parameter.name.id.to_string();
+            let wanted = none_of_its_own || parameter.default.is_none();
+            if !next.named.contains(&name) && names.insert(name) && wanted {
+                out.push(Taken {
+                    module: next.module.clone(),
+                    def: next.def,
+                    parameter,
+                });
+            }
+        }
+        (symbol, def) = (next.symbol, next.def);
+    }
+    Some(out)
+}
+
+/// Whether the constructor of `class` takes a keyword `name`, itself or
+/// through the one it hands `**kwargs` to. No constructor of the analyzed
+/// code: assumed to take it.
+pub(super) fn accepts(env: &dyn SimEnv, class: &str, name: &str) -> bool {
+    let Some((mut symbol, _)) = env.enums().find_method(class, "__init__") else {
+        return true;
+    };
+    for _ in 0..HANDS {
+        let Some((def, _, _)) = env.function(&symbol) else {
+            return true;
+        };
+        let p = &def.parameters;
+        let own = (p.posonlyargs.iter().chain(&p.args).chain(&p.kwonlyargs))
+            .any(|x| x.parameter.name.id.as_str() == name);
+        if own || p.kwarg.is_none() {
+            return own;
+        }
+        match handed_on(env, class, &symbol, def) {
+            Some(next) if !next.read => symbol = next.symbol,
+            _ => return true,
+        }
+    }
+    true
+}
+
+/// A parameter only the constructor of one version needs.
+pub(super) struct OnlyThere<'e> {
+    pub takes: Taken<'e>,
     /// The parameter of the other version it was before a renaming.
     pub stands_for: Option<String>,
 }
@@ -358,21 +564,11 @@ pub(super) fn only_there<'e>(
     other: &'e dyn SimEnv,
 ) -> Vec<OnlyThere<'e>> {
     let lone = |e: &'e dyn SimEnv, against: &dyn SimEnv| -> Vec<OnlyThere<'e>> {
-        let init = e.enums().find_method(class, "__init__");
-        let Some((symbol, (def, _, _))) =
-            init.and_then(|(symbol, _)| Some((symbol.clone(), e.function(&symbol)?)))
-        else {
-            return Vec::new();
-        };
-        let p = &def.parameters;
-        (p.posonlyargs.iter().chain(&p.args).skip(1))
-            .chain(&p.kwonlyargs)
-            .filter(|x| x.default.is_none())
-            .filter(|x| !constructor_accepts(against, class, x.parameter.name.id.as_str()))
-            .map(|parameter| OnlyThere {
-                module: e.module_of(&symbol).unwrap_or_default().to_owned(),
-                def,
-                parameter,
+        (taken(e, class).unwrap_or_default().into_iter())
+            .filter(|x| x.parameter.default.is_none())
+            .filter(|x| !constructor_accepts(against, class, x.name()))
+            .map(|takes| OnlyThere {
+                takes,
                 stands_for: None,
             })
             .collect()
@@ -383,14 +579,11 @@ pub(super) fn only_there<'e>(
         return there;
     }
     let kind = |e: &dyn SimEnv, x: &OnlyThere| {
-        let name = x.parameter.parameter.name.id.as_str();
-        telling(annotation_type(
-            e,
-            &x.module,
-            x.parameter.parameter.annotation.as_deref(),
-        ))
-        .or_else(|| infer_from_usage(x.def, name))
-        .or_else(|| ctor_param_usage(e, class, x.def, name))
+        let x = &x.takes;
+        let annotation = x.parameter.parameter.annotation.as_deref();
+        telling(annotation_type(e, &x.module, annotation))
+            .or_else(|| infer_from_usage(x.def, x.name()))
+            .or_else(|| ctor_param_usage(e, class, x.def, x.name()))
     };
     let alike = |(x, y): (&OnlyThere, &OnlyThere)| match (kind(other, x), kind(first, y)) {
         (Some(k), Some(l)) => k == l,
@@ -400,21 +593,15 @@ pub(super) fn only_there<'e>(
         return Vec::new();
     }
     for (x, y) in there.iter_mut().zip(&here) {
-        x.stands_for = Some(y.parameter.parameter.name.id.to_string());
+        x.stands_for = Some(y.takes.name().to_owned());
     }
     there
 }
 
 /// The parameters the constructor of `class` cannot be called without.
 pub(in crate::simulation) fn required_parameters(env: &dyn SimEnv, class: &str) -> Vec<String> {
-    let init = env.enums().find_method(class, "__init__");
-    let Some((def, _, _)) = init.and_then(|(symbol, _)| env.function(&symbol)) else {
-        return Vec::new();
-    };
-    let p = &def.parameters;
-    (p.posonlyargs.iter().chain(&p.args).skip(1))
-        .chain(&p.kwonlyargs)
-        .filter(|x| x.default.is_none())
-        .map(|x| x.parameter.name.id.to_string())
+    (taken(env, class).unwrap_or_default().iter())
+        .filter(|x| x.parameter.default.is_none())
+        .map(|x| x.name().to_owned())
         .collect()
 }

@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{CmpOp, Expr, Stmt, StmtFunctionDef};
+use ruff_python_ast::{CmpOp, Expr, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_text_size::Ranged;
 
 use super::eval::SimEnv;
@@ -22,6 +22,8 @@ use crate::simulation::explore::is_test_or_example;
 /// Values followed from one change, and functions found.
 const MAX_VALUES: usize = 2_000;
 const MAX_FUNCTIONS: usize = 400;
+/// Classes below one whose constructor runs the same code.
+const MAX_DERIVED: usize = 50;
 
 /// What reads names.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -579,34 +581,28 @@ impl<'a> Readers<'a> {
         under: &[&'a Expr],
     ) {
         for s in body {
+            let binds = place.in_body;
             match s {
-                Stmt::Assign(a) => self.makes(&a.targets, &a.value, symbol, place, under),
+                Stmt::Assign(a) => {
+                    self.makes(&a.targets, &a.value, symbol, place, under, binds);
+                }
                 Stmt::AnnAssign(a) => {
                     if let Some(v) = &a.value {
-                        self.makes(std::slice::from_ref(&*a.target), v, symbol, place, under);
+                        let target = std::slice::from_ref(&*a.target);
+                        self.makes(target, v, symbol, place, under, binds);
                     }
                 }
                 Stmt::AugAssign(a) => {
-                    self.makes(
-                        std::slice::from_ref(&*a.target),
-                        &a.value,
-                        symbol,
-                        place,
-                        under,
-                    );
+                    let target = std::slice::from_ref(&*a.target);
+                    self.makes(target, &a.value, symbol, place, under, binds);
                 }
                 // `LIMITS.update(...)`
                 Stmt::Expr(e) => {
                     if let Expr::Call(c) = e.value.as_ref()
                         && let Expr::Attribute(f) = c.func.as_ref()
                     {
-                        self.makes(
-                            std::slice::from_ref(&*f.value),
-                            &e.value,
-                            symbol,
-                            place,
-                            under,
-                        );
+                        let target = std::slice::from_ref(&*f.value);
+                        self.makes(target, &e.value, symbol, place, under, false);
                     }
                 }
                 Stmt::If(i) => {
@@ -672,6 +668,7 @@ impl<'a> Readers<'a> {
                         typed: BTreeMap::new(),
                         ..*place
                     };
+                    self.generated(class, c, &inner);
                     let body = class_statements(c, &place.parsed.ast.body);
                     self.body(body, class, &inner, &[]);
                 }
@@ -680,7 +677,55 @@ impl<'a> Readers<'a> {
         }
     }
 
-    /// `targets` are made from `value`.
+    /// What making an object of `class` runs and reads when its constructor
+    /// is a generated one: the default values, converters and validators of
+    /// its fields, `__post_init__`, and the methods `attrs` and `pydantic`
+    /// call. The call graph has no edge to them.
+    fn generated(&mut self, class: &str, c: &'a StmtClassDef, place: &Place<'a>) {
+        let mut reads = Reads::default();
+        let mut runs = Vec::new();
+        let fields = self.snap.enums.record_def(class).is_some_and(|d| {
+            matches!(
+                d.kind,
+                enums::RecordKind::Dataclass | enums::RecordKind::NamedTuple
+            )
+        });
+        for s in &c.body {
+            match s {
+                Stmt::Assign(a) if fields => reads.visit_expr(&a.value),
+                Stmt::AnnAssign(a) if fields => {
+                    a.value.iter().for_each(|v| reads.visit_expr(v));
+                }
+                Stmt::FunctionDef(f) if run_by_constructor(f) => {
+                    runs.push(format!("{class}.{}()", f.name));
+                }
+                _ => {}
+            }
+        }
+        if reads.chains.is_empty() && runs.is_empty() {
+            return;
+        }
+        let mut made = vec![class.to_owned()];
+        let mut at = 0;
+        while at < made.len() && made.len() < MAX_DERIVED {
+            for d in self.snap.enums.derived_from(&made[at]) {
+                if !made.contains(&d) {
+                    made.push(d);
+                }
+            }
+            at += 1;
+        }
+        for class in made {
+            let unit = self.unit(Unit::Value(format!("{class}()")));
+            self.register(&reads, place, unit);
+            for f in &runs {
+                self.add(f.clone(), unit);
+            }
+        }
+    }
+
+    /// `targets` are made from `value`; `binds`: a name among them is one of
+    /// a class body, whatever the module calls by it.
     fn makes(
         &mut self,
         targets: &'a [Expr],
@@ -688,6 +733,7 @@ impl<'a> Readers<'a> {
         symbol: &str,
         place: &Place<'a>,
         under: &[&'a Expr],
+        binds: bool,
     ) {
         let mut reads = Reads::default();
         reads.visit_expr(value);
@@ -700,7 +746,7 @@ impl<'a> Readers<'a> {
         for parts in names {
             let name = match parts.as_slice() {
                 // Bound here, whatever an import of the module binds.
-                [name] if self.snap.enums.alias(place.module, name).is_none() => {
+                [name] if binds || self.snap.enums.alias(place.module, name).is_none() => {
                     Some(format!("{symbol}.{name}"))
                 }
                 _ => self.full(&parts, place, &BTreeMap::new()),
@@ -748,6 +794,28 @@ impl<'a> Readers<'a> {
         }
         out
     }
+}
+
+/// Whether a generated constructor runs the method.
+fn run_by_constructor(f: &StmtFunctionDef) -> bool {
+    matches!(
+        f.name.as_str(),
+        "__post_init__" | "__attrs_post_init__" | "model_post_init"
+    ) || f.decorator_list.iter().any(|d| match &d.expression {
+        // `@size.validator` of `attrs`.
+        Expr::Attribute(a) if a.value.is_name_expr() => {
+            matches!(a.attr.as_str(), "default" | "validator")
+        }
+        // `@field_validator("size")` of `pydantic`.
+        Expr::Call(c) => chain(&c.func).0.last().is_some_and(|name| {
+            matches!(
+                *name,
+                "field_validator" | "model_validator" | "root_validator" | "validator"
+            )
+        }),
+        Expr::Name(n) => n.id.as_str() == "root_validator",
+        _ => false,
+    })
 }
 
 /// The names assigned to, as chains: `A.limit = 5` sets `A.limit`, and an

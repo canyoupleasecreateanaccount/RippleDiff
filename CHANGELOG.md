@@ -38,6 +38,14 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 - [`docs/INTERFACE.md`](docs/INTERFACE.md): what stays the same through every 1.x version (options, exit codes, fields, diagnostic codes, scenario files) and what may change. Every field of the schema has a description.
 
+- Classes of `attrs` with any options of their fields: converters and validators, own ones and those of the library, `@x.default` and `@x.validator` methods, defaults made from the object, `init=False`, `kw_only`, `alias`, `on_setattr`, and `evolve`, `asdict`, `astuple`. Every function that met such a class was UNKNOWN: on a pull request of Qualtran 50 functions had nothing but UNKNOWN cases, now 1 has.
+
+- What makes an object is run when code changes that its generated constructor runs: the factory or the default value of a field, a converter, a validator, `__post_init__`. `def make(size): return Rows(size)` was not named when the `default_factory` of a field of `Rows` changed.
+
+- Constructors that hand their arguments on (`def __init__(self, name, **kwargs): super().__init__(**kwargs)`) get what the next one requires. Methods of such classes failed on every input.
+
+- An object the code is given, or gives to a constructor, gets what other code sets on it, as the objects a constructor makes do.
+
 - More of Python is run, each compared with CPython 3.13:
   - `super().method()` of a mixin, and of a class whose base is outside the repository: Explore asks what comes next and names it. Keywords that a PyQt constructor hands on to the next class are handed on.
   - `shlex.split`, `shlex.join` and `shlex.quote`; `pow` with three arguments; `timedelta` with fractions, and its errors; `isinstance` and `issubclass` with something that is no type.
@@ -85,6 +93,7 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - Objects of a class whose base is outside the repository are compared by asking (`a == b` may be the base's `__eq__`): the case was UNKNOWN.
 - When a changed line is not reached because calls of the same outside code (`a = get("a")`, `b = get("b")`) have the same answers, Explore tries cases in which they differ; a note says how many.
 - An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
+- Objects of the libraries (`argparse.ArgumentParser()`, `tkinter.Tk()`, `typing.List[str]`) are never `None`: no question and no case for it.
 - Texts that the code reads as dates (`datetime.strptime(text, "%d.%m.%Y")`) are dates in that format, one of them a leap day, or a text that does not fit. An input used as a date (`day.replace(day=1).isoformat()`) is one.
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
 - More changed lines are reached. Explore now also:
@@ -110,6 +119,10 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
 
 ### Fixed
+
+- An annotation added to a property, a static or a class method, or below `functools.wraps`, `contextmanager` or `lru_cache` counted as changed code. Code outside that was given such a function was named as used differently.
+
+- A module function with the name of a field (`def rows(size): return Rows(size).rows`) was left out when what the field is made from changed.
 
 - `ripplediff ... | head` ended with a panic ("failed printing to stdout: Broken pipe"). A reader that closes the output early is no error now.
 

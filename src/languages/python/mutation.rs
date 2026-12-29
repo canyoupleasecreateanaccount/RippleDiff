@@ -364,6 +364,7 @@ fn readonly_stdlib(full: &str) -> bool {
     (super::eval::PURE_STDLIB_CALLS.contains(&full)
         && full != "functools.reduce"
         && !full.starts_with("itertools.")
+        && !full.ends_with(".evolve")
         && full != "dataclasses.replace")
         || super::eval::NOOP_CALLS.contains(&full)
         || NAMES.contains(&full)

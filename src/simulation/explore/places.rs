@@ -163,6 +163,12 @@ pub(super) fn state(entry: &str, envs: &[&dyn SimEnv], own: bool) -> BTreeSet<St
                 out.extend(read_of(*env, &class, &reached(*env, entry)));
             }
         }
+        // `def report(db: Database)`, connected by `db.initialize()`.
+        if !own && let Some(module) = env.module_of(entry) {
+            for class in classes_given(*env, module, def) {
+                out.extend(read_of(*env, &class, &reached(*env, entry)));
+            }
+        }
         let functions = match own {
             true => vec![entry.to_owned()],
             false => reached(*env, entry),
@@ -274,12 +280,18 @@ fn set_by_others(env: &dyn SimEnv, function: &str, class: &str, name: &str) -> O
 }
 
 /// The class of the object that a constructor makes for the attribute
-/// `place`, or takes from a module: `self.session = Session()`,
-/// `= Session.load()`, `= the_session`.
+/// `place`, takes from a module or is given: `self.session = Session()`,
+/// `= Session.load()`, `= the_session`, `= session` for a parameter
+/// `session: Session`.
 fn made_for(env: &dyn SimEnv, place: &str) -> Option<String> {
     let index = env.enums();
     let mut classes = stores(env, place).into_iter().map(|s| {
         let value = s.value?;
+        if value.is_name_expr()
+            && let Some(ty) = made_type(env, &s)
+        {
+            return class_of_type(&ty);
+        }
         let Expr::Call(call) = value else {
             let name = dotted(value)?;
             let full = index.resolve(&s.module, &name);
@@ -296,6 +308,24 @@ fn made_for(env: &dyn SimEnv, place: &str) -> Option<String> {
     });
     let first = classes.next()??;
     classes.all(|c| c.as_ref() == Some(&first)).then_some(first)
+}
+
+/// `pkg.db.Database` of `object:pkg.db.Database`.
+fn class_of_type(ty: &str) -> Option<String> {
+    let ty = ty.strip_prefix("optional:").unwrap_or(ty);
+    ty.strip_prefix("object:").map(str::to_owned)
+}
+
+/// The classes of the analyzed code the parameters of `def` are written to
+/// take.
+fn classes_given(env: &dyn SimEnv, module: &str, def: &StmtFunctionDef) -> BTreeSet<String> {
+    let p = &def.parameters;
+    (p.posonlyargs.iter().chain(&p.args).chain(&p.kwonlyargs))
+        .filter_map(|p| {
+            let annotation = p.parameter.annotation.as_deref()?;
+            class_of_type(&annotation_type(env, module, Some(annotation))?)
+        })
+        .collect()
 }
 
 /// The attributes statements set on objects, but for `self.x = ...`.

@@ -1,0 +1,9 @@
+[
+["VALUE","bytes","b'h\\xc3\\xa9llo'"],
+["VALUE","str","\"not expecting type '<class 'int'>'\""],
+["VALUE","tuple","('abc', 'abc')"],
+["VALUE","tuple","(True, True, True, False)"],
+["VALUE","tuple","(False, False, True, False)"],
+["VALUE","tuple","([('a', 2), ('b', 3)], ['a', 'b'], 5)"],
+["VALUE","tuple","(b'abc', 'abc')"]
+]

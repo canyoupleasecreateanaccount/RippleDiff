@@ -1,0 +1,154 @@
+Fields of `attrs` classes with converters, validators and defaults made from
+the object. Code that makes such an object runs them.
+=== base m.py
+import attr
+import attrs
+from attrs import define, field, frozen
+
+
+def as_tuple(xs):
+    return tuple(xs)
+
+
+def positive(instance, attribute, value):
+    if value < 0:
+        raise ValueError(f"{attribute.name} must not be negative")
+
+
+@frozen
+class Rows:
+    items: tuple = field(converter=as_tuple)
+    limit: int = field(default=3, validator=positive)
+
+
+def first(xs):
+    return Rows(xs).items[:1]
+
+
+def limited(xs, n: int):
+    return len(Rows(xs, limit=n).items)
+
+
+@define
+class Part:
+    size: int = field(converter=int)
+    name: str = field(default="p", kw_only=True)
+    label: str = field(init=False)
+
+    @label.default
+    def _label(self):
+        return f"{self.name}-{self.size}"
+
+    @size.validator
+    def _size(self, attribute, value):
+        if value > 100:
+            raise ValueError("too big")
+
+    def grown(self, by: int):
+        self.size = self.size + by
+        return self.size
+
+
+def label(size: int):
+    return Part(size).label
+
+
+def total(parts: list[Part]):
+    return sum(p.size for p in parts)
+
+
+@attr.s
+class Old:
+    x = attr.ib(converter=lambda v: v + 1)
+
+    def shown(self):
+        return self.x
+
+
+def old(x: int):
+    return Old(x).shown()
+
+
+def low(size: int):
+    return attrs.evolve(Part(size), name="low").label
+=== head m.py
+import attr
+import attrs
+from attrs import define, field, frozen
+
+
+def as_tuple(xs):
+    return tuple(reversed(xs))
+
+
+def positive(instance, attribute, value):
+    if value <= 0:
+        raise ValueError(f"{attribute.name} must be positive")
+
+
+@frozen
+class Rows:
+    items: tuple = field(converter=as_tuple)
+    limit: int = field(default=3, validator=positive)
+
+
+def first(xs):
+    return Rows(xs).items[:1]
+
+
+def limited(xs, n: int):
+    return len(Rows(xs, limit=n).items)
+
+
+@define
+class Part:
+    size: int = field(converter=int)
+    name: str = field(default="p", kw_only=True)
+    label: str = field(init=False)
+
+    @label.default
+    def _label(self):
+        return f"{self.name}:{self.size}"
+
+    @size.validator
+    def _size(self, attribute, value):
+        if value > 10:
+            raise ValueError("too big")
+
+    def grown(self, by: int):
+        self.size = self.size + by
+        return self.size
+
+
+def label(size: int):
+    return Part(size).label
+
+
+def total(parts: list[Part]):
+    return sum(p.size for p in parts)
+
+
+@attr.s
+class Old:
+    x = attr.ib(converter=lambda v: v + 2)
+
+    def shown(self):
+        return self.x
+
+
+def old(x: int):
+    return Old(x).shown()
+
+
+def low(size: int):
+    return attrs.evolve(Part(size), name="low").label
+=== expect
+m.as_tuple: same output_changed
+m.first: same outside_changed
+m.positive: same same_error branch_changed error_changed
+m.limited: same same_error outside_changed
+m.Part._label: output_changed
+m.Part._size: same branch_changed error_changed
+m.label: output_changed branch_changed error_changed
+m.old: output_changed
+m.low: output_changed branch_changed error_changed

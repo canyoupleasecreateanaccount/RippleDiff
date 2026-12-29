@@ -73,6 +73,13 @@ const TEXTS: &[(&str, &[&str])] = &[
     (
         "ValueError",
         &[
+            // The validators of `attrs`.
+            "'*' must be < *: *",
+            "'*' must be <= *: *",
+            "'*' must be >= *: *",
+            "'*' must be > *: *",
+            "Length of '*' must be >= *: *",
+            "Length of '*' must be <= *: *",
             "No closing quotation",
             "No escaped character",
             "base is not invertible for the given modulus",
@@ -239,8 +246,14 @@ const TEXTS: &[(&str, &[&str])] = &[
     ),
     (
         "FrozenInstanceError",
-        &["cannot assign to field '*'", "cannot delete field '*'"],
+        &[
+            "cannot assign to field '*'",
+            "cannot delete field '*'",
+            // Of `attrs`.
+            "can't set attribute",
+        ],
     ),
+    ("FrozenAttributeError", &["can't set attribute"]),
     (
         "JSONDecodeError",
         &[

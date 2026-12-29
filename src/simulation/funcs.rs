@@ -3173,6 +3173,10 @@ fn same_definition(before: &dyn SimEnv, after: &dyn SimEnv, class: &str) -> bool
                 texts.push(text(module, *start, *end)?);
                 (*start, *end) = (0, 0);
             }
+            for w in f.hooks.iter_mut().flat_map(|h| h.written()) {
+                texts.push(text(&w.module, w.start, w.end)?);
+                (w.start, w.end) = (0, 0);
+            }
         }
         Some((def, texts))
     }

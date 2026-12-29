@@ -1,0 +1,184 @@
+Objects given to a constructor or to the function itself, with attributes that other code sets before (`db.open()`).
+=== base db.py
+import sqlite3
+from typing import Optional
+
+
+class Database:
+    def __init__(self, path: str):
+        self.path = path
+        self.conn: Optional[sqlite3.Connection] = None
+
+    def open(self):
+        self.conn = sqlite3.connect(self.path)
+
+    def rows(self, kind: str):
+        cursor = self.conn.cursor()
+        cursor.execute("SELECT * FROM rows WHERE kind = ?", (kind,))
+        return [dict(r) for r in cursor.fetchall()]
+
+
+class Row:
+    def __init__(self, size: int, name: str):
+        self.size = size
+        self.name = name
+=== base m.py
+import logging
+from typing import Optional
+
+from db import Database
+
+log = logging.getLogger(__name__)
+
+
+class Report:
+    def __init__(self, title: str, db: Database):
+        self.title = title
+        self.db = db
+
+    def names(self):
+        try:
+            rows = self.db.rows(self.title)
+            if not rows:
+                return []
+            return [r["name"] for r in rows]
+        except Exception as e:
+            log.error("no rows: %s", e)
+            return []
+
+
+def largest(db: Database):
+    try:
+        rows = db.rows("all")
+        if not rows:
+            return None
+        return max(r["size"] for r in rows)
+    except AttributeError:
+        return None
+
+
+def count(*, db: Database, kind: str = "all"):
+    try:
+        return len(db.rows(kind))
+    except AttributeError:
+        return None
+
+
+class Pool:
+    def __init__(self, db: Database):
+        self.db = db
+        self.workers = {}
+
+    def add(self, name):
+        self.workers[name] = {"status": "idle"}
+
+    def status(self):
+        return {k: v["status"] for k, v in self.workers.items()}
+
+
+class Lead:
+    def __init__(self, project: int, db: Database, title: Optional[str] = None):
+        if not title:
+            raise ValueError("title is required")
+        self.title = title
+        self.db = db
+        self.pool = Pool(db)
+        self.known = len(self.db.rows("known"))
+
+    def idle(self):
+        try:
+            rows = self.db.rows(self.title)
+            status = self.pool.status()
+            if not rows or not status:
+                return []
+            found = []
+            for r in rows:
+                if r["state"] == "open":
+                    found.append(r)
+            return found
+        except Exception as e:
+            log.error("no rows: %s", e)
+            return []
+=== head m.py
+import logging
+from typing import Optional
+
+from db import Database
+
+log = logging.getLogger(__name__)
+
+
+class Report:
+    def __init__(self, title: str, db: Database):
+        self.title = title
+        self.db = db
+
+    def names(self):
+        try:
+            rows = self.db.rows(self.title)
+            if not rows:
+                return []
+            return [r["title"] for r in rows]
+        except Exception as e:
+            log.error("no rows: %s", e)
+            return []
+
+
+def largest(db: Database):
+    try:
+        rows = db.rows("all")
+        if not rows:
+            return None
+        return min(r["size"] for r in rows)
+    except AttributeError:
+        return None
+
+
+def count(*, db: Database, kind: str = "all"):
+    try:
+        found = db.rows(kind)
+        return len(found) + 1
+    except AttributeError:
+        return None
+
+
+class Pool:
+    def __init__(self, db: Database):
+        self.db = db
+        self.workers = {}
+
+    def add(self, name):
+        self.workers[name] = {"status": "idle"}
+
+    def status(self):
+        return {k: v["status"] for k, v in self.workers.items()}
+
+
+class Lead:
+    def __init__(self, project: int, db: Database, title: Optional[str] = None):
+        if not title:
+            raise ValueError("title is required")
+        self.title = title
+        self.db = db
+        self.pool = Pool(db)
+        self.known = len(self.db.rows("known"))
+
+    def idle(self):
+        try:
+            rows = self.db.rows(self.title)
+            status = self.pool.status()
+            if not rows or not status:
+                return []
+            found = []
+            for r in rows:
+                if r["status"] == "open":
+                    found.append(r)
+            return found
+        except Exception as e:
+            log.error("no rows: %s", e)
+            return []
+=== expect
+m.Report.names: same outside_changed
+m.largest: same outside_changed
+m.count: same output_changed
+m.Lead.idle: same outside_changed

@@ -399,7 +399,10 @@ impl<'a> Levels<'a> {
     ) -> BTreeMap<String, u32> {
         let calls: Vec<String> = functions
             .flat_map(|f| {
-                [Some(f.to_owned()), constructed(f)]
+                // The readers know who makes an object with a generated
+                // constructor, which the call graph does not.
+                let class = constructed(f).filter(|_| !f.ends_with(".__post_init__"));
+                [Some(f.to_owned()), class]
                     .into_iter()
                     .flatten()
                     .map(|n| format!("{n}()"))

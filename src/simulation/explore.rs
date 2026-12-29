@@ -1871,15 +1871,10 @@ fn made_by_call(class: &str, def: &RecordDef, envs: &[&dyn SimEnv]) -> bool {
 /// what fails in it.
 fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: Option<bool>) -> Value {
     if let Some(unfinished) = call {
-        // `attrs` names a parameter without the underscores of its field.
-        let name = |f: &crate::languages::python::enums::FieldDef| match def.attrs {
-            true => f.name.trim_start_matches('_').to_owned(),
-            false => f.name.clone(),
-        };
         let taken = def.fields.iter().zip(values).filter(|(f, _)| !f.no_init);
         return Value::New(std::rc::Rc::new(crate::languages::python::value::NewVal {
             class: class.to_owned(),
-            args: taken.map(|(f, v)| (name(f), v)).collect(),
+            args: taken.map(|(f, v)| (f.parameter(def.attrs), v)).collect(),
             unfinished,
         }));
     }
@@ -5115,7 +5110,11 @@ fn built_apart(e: &Exploration) -> Option<String> {
     };
     let mut why = None;
     for c in &e.cases {
-        why = Some(lacks(&c.before).or_else(|| lacks(&c.after))?);
+        why = Some(match (lacks(&c.before), lacks(&c.after)) {
+            // The same in both: not for a difference between them.
+            (Some(old), Some(new)) if old == new => return None,
+            (old, new) => old.or(new)?,
+        });
     }
     why
 }
@@ -6640,24 +6639,23 @@ fn explore_round(
                 });
                 let mut renamed: Vec<objects::OnlyThere> = Vec::new();
                 let (mut given, mut shared) = (Vec::new(), 0);
-                if let Some((env, symbol, d)) = &ctor {
-                    let (env, d) = (*env, *d);
-                    let module = env.module_of(symbol).unwrap_or_default().to_owned();
-                    let p = &d.parameters;
-                    let all = (p.posonlyargs.iter().chain(&p.args).skip(1)).chain(&p.kwonlyargs);
-                    given.extend(all.map(|pd| (env, module.clone(), d, pd)));
+                if let Some((env, ..)) = &ctor {
+                    let env = *env;
+                    let all = objects::taken(env, class).unwrap_or_default();
+                    given.extend(all.into_iter().map(|x| (env, x)));
                     shared = given.len();
                     // What the constructor of the other version cannot do
                     // without (`loop` before the change).
                     for one in objects::only_there(class, env, before) {
                         match one.stands_for {
                             Some(_) => renamed.push(one),
-                            None => given.push((before, one.module, one.def, one.parameter)),
+                            None => given.push((before, one.takes)),
                         }
                     }
                 }
                 if !given.is_empty() {
-                    for (at, (env, module, d, pd)) in given.into_iter().enumerate() {
+                    for (at, (env, takes)) in given.into_iter().enumerate() {
+                        let (module, d, pd) = (takes.module, takes.def, takes.parameter);
                         lits.visit_body(&d.body);
                         let pname = pd.parameter.name.id.to_string();
                         // A parameter only one version's constructor takes:
@@ -6790,7 +6788,7 @@ fn explore_round(
                         .iter()
                         .find(|(n, _)| Some(n) == one.stands_for.as_ref())
                         .map(|(_, at)| *at);
-                    let name = one.parameter.parameter.name.id.to_string();
+                    let name = one.takes.name().to_owned();
                     args.extend(of.map(|at| (name, at)));
                 }
                 if unavailable.is_some() || args.is_empty() {
@@ -9279,19 +9277,10 @@ fn holds_type(v: &Value, ty: &str, depth: usize) -> bool {
 }
 
 fn constructor_parameter_has_default(env: &dyn SimEnv, class: &str, name: &str) -> bool {
-    let Some((symbol, _)) = env.enums().find_method(class, "__init__") else {
-        return true;
+    let Some(taken) = objects::taken(env, class) else {
+        return env.enums().find_method(class, "__init__").is_none();
     };
-    let Some((def, _, _)) = env.function(&symbol) else {
-        return false;
-    };
-    let p = &def.parameters;
-    p.posonlyargs
-        .iter()
-        .chain(p.args.iter())
-        .chain(p.kwonlyargs.iter())
-        .find(|param| param.parameter.name.id.as_str() == name)
-        .is_none_or(|param| param.default.is_some())
+    (taken.iter().find(|x| x.name() == name)).is_none_or(|x| x.parameter.default.is_some())
 }
 
 /// Whether `entry` in `env` takes a keyword `name` (or any keyword through
@@ -9313,25 +9302,14 @@ fn function_accepts(env: &dyn SimEnv, entry: &str, name: &str) -> bool {
 /// any keyword through `**kwargs`). No constructor of the analyzed code:
 /// assumed to take it.
 pub(super) fn constructor_accepts(env: &dyn SimEnv, class: &str, name: &str) -> bool {
-    let Some((symbol, _)) = env.enums().find_method(class, "__init__") else {
-        return true;
-    };
-    function_accepts(env, &symbol, name)
+    objects::accepts(env, class, name)
 }
 
 /// Whether the class's constructor in `env` cannot be called without the
 /// parameter `name`.
 pub(super) fn constructor_requires(env: &dyn SimEnv, class: &str, name: &str) -> bool {
-    let init = env.enums().find_method(class, "__init__");
-    init.and_then(|(symbol, _)| env.function(&symbol))
-        .is_some_and(|(def, _, _)| {
-            let p = &def.parameters;
-            p.posonlyargs
-                .iter()
-                .chain(p.args.iter())
-                .chain(p.kwonlyargs.iter())
-                .any(|param| param.parameter.name.id.as_str() == name && param.default.is_none())
-        })
+    let taken = objects::taken(env, class).unwrap_or_default();
+    (taken.iter()).any(|x| x.name() == name && x.parameter.default.is_none())
 }
 
 /// `self` built by a constructor: parameter, class, argument dimensions.

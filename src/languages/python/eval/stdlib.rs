@@ -91,7 +91,36 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "dataclasses.astuple",
     "dataclasses.fields",
     "dataclasses.is_dataclass",
+    "attr.asdict",
+    "attr.astuple",
+    "attr.evolve",
+    "attr.has",
+    "attrs.asdict",
+    "attrs.astuple",
+    "attrs.evolve",
+    "attrs.has",
 ];
+
+/// What `asdict` and `astuple` make of objects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Plain {
+    Dict,
+    Tuple,
+    /// Those of `attrs`; `keeps`: tuples stay tuples (`attrs.asdict`, not
+    /// `attr.asdict`).
+    AttrsDict {
+        keeps: bool,
+    },
+    AttrsTuple {
+        keeps: bool,
+    },
+}
+
+impl Plain {
+    fn of_attrs(self) -> bool {
+        matches!(self, Plain::AttrsDict { .. } | Plain::AttrsTuple { .. })
+    }
+}
 
 /// Combinatoric results larger than this are unknown.
 const MAX_COMBINATIONS: usize = 10_000;
@@ -239,6 +268,8 @@ impl Interp<'_> {
             ],
             "json.loads" => &JSON_HOOKS,
             "dataclasses.replace" => &["*"],
+            // Options that are not followed leave the call outside.
+            name if name.starts_with("attr") => &["*"],
             "urllib.parse.urlsplit" | "urllib.parse.urlparse" => &["scheme", "allow_fragments"],
             "urllib.parse.quote" | "urllib.parse.quote_plus" => &["safe", "encoding", "errors"],
             "urllib.parse.unquote" | "urllib.parse.unquote_plus" => &["encoding", "errors"],
@@ -1385,6 +1416,7 @@ impl Interp<'_> {
                     }
                 }
             }
+            name if name.starts_with("attr") => self.attrs_function(name, args, kwargs, depth),
             "dataclasses.asdict" | "dataclasses.astuple" => {
                 let [v] = args.as_slice() else {
                     return Err(type_error(format!("{}() takes 1 argument", &name[12..])));
@@ -1395,7 +1427,11 @@ impl Interp<'_> {
                         &name[12..]
                     )));
                 }
-                self.as_plain(v, name == "dataclasses.asdict", 0)
+                let into = match name {
+                    "dataclasses.asdict" => Plain::Dict,
+                    _ => Plain::Tuple,
+                };
+                self.as_plain(v, into, 0)
             }
             "dataclasses.replace" => {
                 let [obj] = args.as_slice() else {
@@ -1541,6 +1577,18 @@ impl Interp<'_> {
             out.push(made);
         }
         Some(out)
+    }
+
+    /// The fields of `v` when it is an object the function turns into a
+    /// plain one.
+    fn fields_made_plain(&self, v: &Value, into: Plain) -> Option<Vec<String>> {
+        if !into.of_attrs() {
+            return self.dataclass_fields(v);
+        }
+        let Value::Object(o) = v else { return None };
+        let def = self.snap.enums().record_def(&o.class)?;
+        def.attrs
+            .then(|| def.fields.iter().map(|f| f.name.clone()).collect())
     }
 
     /// Field names of a dataclass instance.
@@ -1700,15 +1748,16 @@ impl Interp<'_> {
     }
 
     /// `asdict`/`astuple`: dataclasses become dicts (tuples), recursively
-    /// through lists, tuples and dicts; other values are deep-copied.
-    fn as_plain(&mut self, v: &Value, dict: bool, level: usize) -> R<Val> {
+    /// through lists, tuples and dicts; other values are deep-copied. The
+    /// functions of `attrs` do that for its classes, and keep the others.
+    pub(super) fn as_plain(&mut self, v: &Value, into: Plain, level: usize) -> R<Val> {
         if level > 50 {
             return Ok(self.unknown(value::TOO_DEEP));
         }
         if !value::visit(1) {
             return Ok(self.unknown(value::Stop::Items.reason()));
         }
-        if let Some(fields) = self.dataclass_fields(v) {
+        if let Some(fields) = self.fields_made_plain(v, into) {
             let Value::Object(o) = v else { unreachable!() };
             let mut items = Vec::new();
             for f in fields {
@@ -1727,23 +1776,25 @@ impl Interp<'_> {
                         }),
                     };
                 };
-                let Some(x) = self.as_plain(&x, dict, level + 1)? else {
+                let Some(x) = self.as_plain(&x, into, level + 1)? else {
                     return Ok(None);
                 };
                 items.push((Value::str(&f), x));
             }
-            return Ok(Some(if dict {
-                Value::dict(items)
-            } else {
-                Value::tuple(items.into_iter().map(|(_, x)| x).collect())
-            }));
+            return Ok(Some(
+                if !matches!(into, Plain::Tuple | Plain::AttrsTuple { .. }) {
+                    Value::dict(items)
+                } else {
+                    Value::tuple(items.into_iter().map(|(_, x)| x).collect())
+                },
+            ));
         }
         match v {
-            Value::List(l) => {
+            Value::List(l) if l.kind == ListKind::Plain => {
                 let items = l.borrow().clone();
                 let mut out = Vec::new();
                 for x in &items {
-                    let Some(x) = self.as_plain(x, dict, level + 1)? else {
+                    let Some(x) = self.plain_item(x, into, level + 1)? else {
                         return Ok(None);
                     };
                     out.push(x);
@@ -1753,12 +1804,17 @@ impl Interp<'_> {
             Value::Tuple(items) => {
                 let mut out = Vec::new();
                 for x in items.iter() {
-                    let Some(x) = self.as_plain(x, dict, level + 1)? else {
+                    let Some(x) = self.plain_item(x, into, level + 1)? else {
                         return Ok(None);
                     };
                     out.push(x);
                 }
-                Ok(Some(Value::tuple(out)))
+                Ok(Some(match into {
+                    Plain::AttrsDict { keeps: false } | Plain::AttrsTuple { keeps: false } => {
+                        Value::list(out)
+                    }
+                    _ => Value::tuple(out),
+                }))
             }
             Value::Object(o) if o.kind == ObjectKind::NamedTuple => {
                 Ok(self.unknown("asdict() of a NamedTuple field is outside the simulation subset"))
@@ -1767,18 +1823,36 @@ impl Interp<'_> {
                 let pairs = d.borrow().clone();
                 let mut out = Vec::new();
                 for (k, x) in &pairs {
-                    let Some(k) = self.as_plain(k, dict, level + 1)? else {
+                    let key = match into {
+                        // A key stays what can be one.
+                        Plain::AttrsDict { .. } => Plain::AttrsDict { keeps: true },
+                        _ => into,
+                    };
+                    let Some(k) = self.plain_item(k, key, level + 1)? else {
                         return Ok(None);
                     };
-                    let Some(x) = self.as_plain(x, dict, level + 1)? else {
+                    let Some(x) = self.plain_item(x, into, level + 1)? else {
                         return Ok(None);
                     };
                     out.push((k, x));
                 }
                 Ok(Some(Value::dict(out)))
             }
+            Value::Set(..) if into.of_attrs() => {
+                Ok(self.unknown("a set in a field that attrs makes plain is outside the subset"))
+            }
+            other if into.of_attrs() => Ok(Some(other.clone())),
             other => self.copy_value(other, true, None),
         }
+    }
+
+    /// [`Self::as_plain`] for an item of a container: `astuple` of `attrs`
+    /// looks at the items of a field, not into them.
+    fn plain_item(&mut self, v: &Value, into: Plain, level: usize) -> R<Val> {
+        if matches!(into, Plain::AttrsTuple { .. }) && self.fields_made_plain(v, into).is_none() {
+            return Ok(Some(v.clone()));
+        }
+        self.as_plain(v, into, level)
     }
 
     /// A new container or object with the same items or attributes.

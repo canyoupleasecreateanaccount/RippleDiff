@@ -1,0 +1,128 @@
+What makes an object runs what its generated constructor runs: factories and
+default values of the fields, `__post_init__`, validators.
+=== base m.py
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+LIMIT = 1
+
+
+def fresh():
+    return [1]
+
+
+def mark(n):
+    return f"{n}-"
+
+
+@dataclass
+class Rows:
+    size: int
+    rows: list = field(default_factory=fresh)
+
+
+# The name of a field and of a function.
+def rows(size: int):
+    return Rows(size).rows
+
+
+def made(size: int):
+    return Rows(size)
+
+
+@dataclass
+class Named:
+    size: int
+    label: str = ""
+
+    def __post_init__(self):
+        self.label = mark(self.size)
+
+
+@dataclass
+class Longer(Named):
+    more: int = 1
+
+
+def named(size: int):
+    return Named(size)
+
+
+def longer(size: int):
+    return [Longer(size)]
+
+
+class Bounds(NamedTuple):
+    low: int
+    high: int = LIMIT
+
+
+def bounds(low: int):
+    return Bounds(low)
+=== head m.py
+from dataclasses import dataclass, field
+from typing import NamedTuple
+
+LIMIT = 2
+
+
+def fresh():
+    return [2]
+
+
+def mark(n):
+    return f"{n}:"
+
+
+@dataclass
+class Rows:
+    size: int
+    rows: list = field(default_factory=fresh)
+
+
+# The name of a field and of a function.
+def rows(size: int):
+    return Rows(size).rows
+
+
+def made(size: int):
+    return Rows(size)
+
+
+@dataclass
+class Named:
+    size: int
+    label: str = ""
+
+    def __post_init__(self):
+        self.label = mark(self.size)
+
+
+@dataclass
+class Longer(Named):
+    more: int = 1
+
+
+def named(size: int):
+    return Named(size)
+
+
+def longer(size: int):
+    return [Longer(size)]
+
+
+class Bounds(NamedTuple):
+    low: int
+    high: int = LIMIT
+
+
+def bounds(low: int):
+    return Bounds(low)
+=== expect
+m.fresh: output_changed
+m.mark: output_changed
+m.rows: output_changed
+m.made: output_changed
+m.named: output_changed
+m.longer: output_changed
+m.bounds: output_changed

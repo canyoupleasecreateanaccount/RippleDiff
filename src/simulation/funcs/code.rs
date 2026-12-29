@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use ruff_python_ast::comparable::ComparableStmt;
 use ruff_python_ast::visitor::transformer::{self, Transformer};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Stmt, StmtClassDef, StmtFunctionDef};
+use ruff_python_ast::{Decorator, Expr, Stmt, StmtClassDef, StmtFunctionDef};
 use ruff_text_size::{Ranged, TextRange};
 
 use super::{Cause, Cx, Name, State, class_source, name_of_module};
@@ -37,9 +37,13 @@ pub(crate) enum Code {
 
 /// Leaves out of a definition what running it does not execute: docstrings,
 /// annotations of local variables and those of functions nothing decorates
-/// (a decorator may read them). An annotation that calls something stays.
-struct Executed {
+/// but what does not look at them (see `ignores_annotations`). An annotation
+/// that calls something stays.
+struct Executed<'e> {
     in_class: Cell<bool>,
+    /// Where the names of decorators are looked up.
+    env: &'e dyn SimEnv,
+    module: &'e str,
 }
 
 fn drop_docstring(body: &mut ruff_python_ast::Suite) {
@@ -47,6 +51,52 @@ fn drop_docstring(body: &mut ruff_python_ast::Suite) {
         && e.value.is_string_literal_expr()
     {
         body.remove(0);
+    }
+}
+
+/// Decorators of Python that do not read the annotations of what they
+/// decorate, as a decorator in general may.
+const IGNORE_ANNOTATIONS: &[&str] = &[
+    "abc.abstractmethod",
+    "contextlib.asynccontextmanager",
+    "contextlib.contextmanager",
+    "functools.cache",
+    "functools.cached_property",
+    "functools.lru_cache",
+    "functools.wraps",
+    "typing.final",
+    "typing.override",
+    "typing_extensions.final",
+    "typing_extensions.override",
+];
+
+impl Executed<'_> {
+    fn ignores_annotations(&self, d: &Decorator) -> bool {
+        let named = match &d.expression {
+            Expr::Call(c) => &*c.func,
+            e => e,
+        };
+        let full = match named {
+            Expr::Name(n) => {
+                let name = n.id.as_str();
+                match name_of_module(self.env, self.module, name) {
+                    Some(full) => full,
+                    None => return matches!(name, "classmethod" | "property" | "staticmethod"),
+                }
+            }
+            Expr::Attribute(a) => {
+                let Expr::Name(of) = &*a.value else {
+                    return false;
+                };
+                match name_of_module(self.env, self.module, of.id.as_str()) {
+                    Some(module) => format!("{module}.{}", a.attr),
+                    // `@size.setter` below the property `size`.
+                    None => return matches!(a.attr.as_str(), "deleter" | "getter" | "setter"),
+                }
+            }
+            _ => return false,
+        };
+        IGNORE_ANNOTATIONS.contains(&full.as_str())
     }
 }
 
@@ -63,12 +113,12 @@ fn calls(e: &Expr) -> bool {
     c.0
 }
 
-impl Transformer for Executed {
+impl Transformer for Executed<'_> {
     fn visit_stmt(&self, stmt: &mut Stmt) {
         match stmt {
             Stmt::FunctionDef(f) => {
                 drop_docstring(&mut f.body);
-                if f.decorator_list.is_empty() {
+                if f.decorator_list.iter().all(|d| self.ignores_annotations(d)) {
                     f.returns = f.returns.take().filter(|r| calls(r));
                     let p = f.parameters.as_mut();
                     for a in p
@@ -102,15 +152,31 @@ impl Transformer for Executed {
     }
 }
 
-fn compare(mut b: Stmt, mut a: Stmt) -> Code {
+/// The module that has `symbol`, or that is it.
+fn module_with<'s>(env: &dyn SimEnv, symbol: &'s str) -> &'s str {
+    let mut module = symbol;
+    while env.parsed_module(module).is_none() {
+        let Some((outer, _)) = module.rsplit_once('.') else {
+            return "";
+        };
+        module = outer;
+    }
+    module
+}
+
+/// The statements are of the definition `symbol` of each version.
+fn compare(mut b: Stmt, mut a: Stmt, envs: [&dyn SimEnv; 2], symbol: &str) -> Code {
     if ComparableStmt::from(&b) == ComparableStmt::from(&a) {
         return Code::Same;
     }
-    let executed = Executed {
-        in_class: Cell::new(false),
-    };
-    executed.visit_stmt(&mut b);
-    executed.visit_stmt(&mut a);
+    for (stmt, env) in [&mut b, &mut a].into_iter().zip(envs) {
+        let executed = Executed {
+            in_class: Cell::new(false),
+            env,
+            module: module_with(env, symbol),
+        };
+        executed.visit_stmt(stmt);
+    }
     if ComparableStmt::from(&b) == ComparableStmt::from(&a) {
         Code::Described
     } else {
@@ -128,7 +194,12 @@ pub(crate) fn function_code(before: &dyn SimEnv, after: &dyn SimEnv, symbol: &st
     if bm.text[b.range()] == am.text[a.range()] {
         return Code::Same;
     }
-    compare(Stmt::FunctionDef(b.clone()), Stmt::FunctionDef(a.clone()))
+    compare(
+        Stmt::FunctionDef(b.clone()),
+        Stmt::FunctionDef(a.clone()),
+        [before, after],
+        symbol,
+    )
 }
 
 /// How the class statement `full` compares, without the bodies of its
@@ -151,6 +222,8 @@ pub(super) fn class_code(before: &dyn SimEnv, after: &dyn SimEnv, full: &str) ->
     Some(compare(
         header(class_statement(before, full)?),
         header(class_statement(after, full)?),
+        [before, after],
+        full,
     ))
 }
 
@@ -181,7 +254,7 @@ pub(crate) fn definition_code(
                 Some(Stmt::ClassDef(class))
             };
             match (of(before), of(after)) {
-                (Some(b), Some(a)) => compare(b, a),
+                (Some(b), Some(a)) => compare(b, a, [before, after], symbol),
                 _ => Code::Changed,
             }
         }
@@ -198,7 +271,7 @@ pub(crate) fn definition_code(
             if b.len() == a.len()
                 && b.into_iter()
                     .zip(a)
-                    .all(|(b, a)| compare(b, a) != Code::Changed)
+                    .all(|(b, a)| compare(b, a, [before, after], symbol) != Code::Changed)
             {
                 Code::Described
             } else {

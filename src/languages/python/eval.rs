@@ -28,6 +28,7 @@ use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, Una
 use ruff_text_size::{Ranged, TextRange};
 
 mod asyncprim;
+mod attrs_classes;
 mod branches;
 mod bytearrays;
 pub(super) mod class_keepers;
@@ -86,6 +87,7 @@ pub use stdlib::{COLLECTION_CALLS, PURE_STDLIB_CALLS};
 
 use super::ParsedModule;
 use super::enums::{EnumIndex, dotted};
+use super::never_none;
 use super::paths::find_path;
 use super::value::{self, BinOp, CmpOp, Flow, Value, as_str};
 use super::watch;
@@ -3560,9 +3562,9 @@ impl<'s> Interp<'s> {
         let owner = classes.find(here).map(str::to_owned);
         let v = self.class_value(name, module_name, start, end, owner.as_deref(), depth)?;
         // `dataclass` refuses such a default when the class is defined.
-        // The objects of a `NamedTuple` share it.
+        // The objects of a `NamedTuple` or an `attrs` class share it.
         let shared = (self.snap.enums().record_def(class))
-            .is_some_and(|r| r.kind == super::enums::RecordKind::NamedTuple);
+            .is_some_and(|r| r.attrs || r.kind == super::enums::RecordKind::NamedTuple);
         if !shared
             && matches!(
                 v,
@@ -8536,6 +8538,13 @@ impl<'s> Interp<'s> {
             self.known_equal.insert(x, crate::model::Lit::None);
             let other = if label(l).is_some() { r } else { l };
             return Flow::Value(Value::Bool(matches!(other, Value::None) != negate));
+        }
+        // An object of the library that is never `None`.
+        let there = |v: &Value| label(v).is_some_and(|x| never_none::never_none(&x));
+        if matches!(word, "==" | "is")
+            && (there(l) && r == &Value::None || there(r) && l == &Value::None)
+        {
+            return Flow::Value(Value::Bool(negate));
         }
         let question = format!("{a} {word} {b}");
         // `x < y` and `x == y` of two values from outside: what was answered
@@ -21082,6 +21091,15 @@ impl<'s> Interp<'s> {
                 ));
                 Ok(false)
             }
+            value::ObjectKind::Dataclass
+                if !force && let Some(made) = self.attrs_assigned(o, name, &v, depth)? =>
+            {
+                let Some(v) = made else {
+                    return Ok(false);
+                };
+                o.set(name, v);
+                Ok(true)
+            }
             _ => {
                 o.set(name, v);
                 Ok(true)
@@ -21456,13 +21474,7 @@ impl<'s> Interp<'s> {
             values[positional[i]] = Some(a);
         }
         // attrs drops leading underscores from `__init__` parameters.
-        let param = |f: &super::enums::FieldDef| -> String {
-            if def.attrs {
-                f.name.trim_start_matches('_').to_owned()
-            } else {
-                f.name.clone()
-            }
-        };
+        let param = |f: &super::enums::FieldDef| f.parameter(def.attrs);
         let mut kwargs = kwargs;
         if let Some(i) = kwargs.iter().position(|(k, _)| k == SPREAD)
             && let Some(Value::Object(m)) = kwargs.remove(i).1
@@ -21532,8 +21544,16 @@ impl<'s> Interp<'s> {
         let mut handed = vec![Some(Value::Object(obj.clone()))];
         for (fd, v) in taken.iter().zip(values) {
             let given = v.is_some();
+            let from_self = fd.hooks.as_ref().and_then(|h| h.from_self.as_ref());
             let v = match (v, &fd.default) {
                 (Some(v), _) => v,
+                (None, _) if let Some(from) = from_self => {
+                    // It sees what is set so far, and may set more.
+                    *obj.attrs.borrow_mut() = attrs;
+                    let made = self.attrs_from_self(class, fd, from, &obj, depth)?;
+                    attrs = obj.attrs.borrow().clone();
+                    made
+                }
                 (None, FieldDefault::Literal(l)) => Some(Value::from_json_lit(l)),
                 (None, FieldDefault::Factory(name)) => {
                     // A static or class method of a class (`Type.any`).
@@ -21615,12 +21635,26 @@ impl<'s> Interp<'s> {
                     "the values given to the fields of {short}, a pydantic dataclass, are taken as they are"
                 ));
             }
+            let v = match fd.hooks.is_some() {
+                true => match self.attrs_converted(class, fd, v, depth)? {
+                    Some(v) => v,
+                    None => return Ok(None),
+                },
+                false => v,
+            };
             match fd.init_only {
                 true => handed.push(Some(v)),
                 false => attrs.push((fd.name.clone(), v)),
             }
         }
         *obj.attrs.borrow_mut() = attrs;
+        for fd in taken.iter().filter(|f| f.hooks.is_some()) {
+            if let Some(v) = obj.get(&fd.name)
+                && self.attrs_checked(class, fd, &obj, &v, depth)?.is_none()
+            {
+                return Ok(None);
+            }
+        }
         if def.kind == RecordKind::Dataclass
             && let Some((symbol, "")) = self
                 .snap
@@ -33403,7 +33437,7 @@ pub(super) fn exception_parents(name: &str) -> &'static [&'static str] {
         | "BytesWarning"
         | "ResourceWarning"
         | "EncodingWarning" => &["Warning"],
-        "FrozenInstanceError" => &["AttributeError"],
+        "FrozenInstanceError" | "FrozenAttributeError" => &["AttributeError"],
         "DivisionByZero" => &["DecimalException", "ZeroDivisionError"],
         "InvalidOperation" => &["DecimalException"],
         "DecimalException" => &["ArithmeticError"],

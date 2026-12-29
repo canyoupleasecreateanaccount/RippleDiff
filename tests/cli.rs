@@ -4949,6 +4949,48 @@ fn values_after_unfinished_calls_match_cpython() {
 /// The cases of one file of `tests/batteries` whose outcome is not the one
 /// CPython has.
 fn battery_file(file: &Path) -> Vec<String> {
+    let (module, params, cases) = read_battery(file);
+    battery(&module, &cases, &|e| params[e].clone())
+}
+
+/// `tests/batteries/third_party`: modules that need packages. The answers
+/// of CPython are saved next to them, so that the packages are needed only
+/// to write them again (`RIPPLEDIFF_SAVE_ANSWERS=1`).
+#[test]
+fn batteries_with_packages_match_saved_answers() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/batteries/third_party");
+    let mut wrong = Vec::new();
+    for file in std::fs::read_dir(&dir).unwrap() {
+        let file = file.unwrap().path();
+        if file.extension().is_none_or(|e| e != "py") {
+            continue;
+        }
+        let (module, params, cases) = read_battery(&file);
+        let saved = file.with_extension("json");
+        if std::env::var_os("RIPPLEDIFF_SAVE_ANSWERS").is_some() {
+            let answers = cpython_answers(&module, &cases);
+            let lines: Vec<String> = answers
+                .iter()
+                .map(|a| serde_json::to_string(a).unwrap())
+                .collect();
+            std::fs::write(&saved, format!("[\n{}\n]\n", lines.join(",\n"))).unwrap();
+        }
+        let wants = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+        let name = file.file_stem().unwrap().to_string_lossy();
+        wrong.extend(
+            battery_with(&module, &cases, &|e| params[e].clone(), wants)
+                .into_iter()
+                .map(|w| format!("{name}: {w}")),
+        );
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The parameters of each function.
+type Params = std::collections::HashMap<String, Vec<&'static str>>;
+
+/// The text of a battery, the parameters of its functions and its cases.
+fn read_battery(file: &Path) -> (String, Params, Vec<(&'static str, Value)>) {
     let module = std::fs::read_to_string(file).unwrap();
     let meta = Command::new("python3")
             .args(["-I", "-c"])
@@ -4958,7 +5000,7 @@ fn battery_file(file: &Path) -> Vec<String> {
             .unwrap();
     let meta: Value =
         serde_json::from_slice(&meta.stdout).unwrap_or_else(|_| panic!("{}", file.display()));
-    let params: std::collections::HashMap<String, Vec<&'static str>> = meta[0]
+    let params: Params = meta[0]
         .as_object()
         .unwrap()
         .iter()
@@ -4972,7 +5014,7 @@ fn battery_file(file: &Path) -> Vec<String> {
             (k.clone(), names)
         })
         .collect();
-    let cases: Vec<(&str, Value)> = meta[1]
+    let cases = meta[1]
         .as_array()
         .unwrap()
         .iter()
@@ -4983,27 +5025,13 @@ fn battery_file(file: &Path) -> Vec<String> {
             )
         })
         .collect();
-    battery(&module, &cases, &|e| params[e].clone())
+    (module, params, cases)
 }
 
-/// Like `differential`, with one CPython process for all cases.
-fn battery(
-    module: &str,
-    cases: &[(&str, Value)],
-    params: &dyn Fn(&str) -> Vec<&'static str>,
-) -> Vec<String> {
-    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+/// What CPython gives for each case: `VALUE`, the type and the text of the
+/// value, or `ERROR` and the type of the exception.
+fn cpython_answers(module: &str, cases: &[(&str, Value)]) -> Vec<Vec<String>> {
     let out = tempfile::tempdir().unwrap();
-    let mut files = Vec::new();
-    for (i, (entry, args)) in cases.iter().enumerate() {
-        let inputs: serde_json::Map<String, Value> = params(entry)
-            .iter()
-            .zip(args.as_array().unwrap())
-            .map(|(k, v)| (k.to_string(), v.clone()))
-            .collect();
-        files.push(write_scenario(out.path(), &format!("c{i}.json"), &serde_json::json!({"scenario_version": "0.1", "id": format!("c{i}"), "entry": format!("m.{entry}"), "inputs": inputs})));
-    }
-    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
     std::fs::write(out.path().join("m.py"), module).unwrap();
     let calls: Vec<Value> = cases
         .iter()
@@ -5052,8 +5080,39 @@ print(json.dumps(out))
         .arg(out.path().join("cases.json"))
         .output()
         .unwrap();
-    let wants: Vec<Vec<String>> = serde_json::from_slice(&py.stdout)
-        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&py.stderr)));
+    serde_json::from_slice(&py.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&py.stderr)))
+}
+
+/// Like `differential`, with one CPython process for all cases.
+fn battery(
+    module: &str,
+    cases: &[(&str, Value)],
+    params: &dyn Fn(&str) -> Vec<&'static str>,
+) -> Vec<String> {
+    let wants = cpython_answers(module, cases);
+    battery_with(module, cases, params, wants)
+}
+
+/// The cases whose outcome is not the wanted one.
+fn battery_with(
+    module: &str,
+    cases: &[(&str, Value)],
+    params: &dyn Fn(&str) -> Vec<&'static str>,
+    wants: Vec<Vec<String>>,
+) -> Vec<String> {
+    let repo = scenario_repo(module, &format!("{module}\n# head\n"));
+    let out = tempfile::tempdir().unwrap();
+    let mut files = Vec::new();
+    for (i, (entry, args)) in cases.iter().enumerate() {
+        let inputs: serde_json::Map<String, Value> = params(entry)
+            .iter()
+            .zip(args.as_array().unwrap())
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect();
+        files.push(write_scenario(out.path(), &format!("c{i}.json"), &serde_json::json!({"scenario_version": "0.1", "id": format!("c{i}"), "entry": format!("m.{entry}"), "inputs": inputs})));
+    }
+    let (_, r) = run_scenarios(&repo, &out.path().join("r"), &files);
     assert_eq!(wants.len(), cases.len());
     let mut wrong = Vec::new();
     for (i, ((entry, args), want)) in cases.iter().zip(wants).enumerate() {
@@ -5987,8 +6046,8 @@ fn six_compat_calls_are_computed() {
 
 #[test]
 fn attrs_classes_are_records() {
-    // Expected values from CPython with attrs 26.1 (the full battery is
-    // tests/batteries/third_party/attrs_classes.py).
+    // Expected values from CPython with attrs 26.1 (the full batteries are
+    // tests/batteries/third_party/attrs_*.py).
     let module = r#"import attr
 from attrs import define, field, frozen
 

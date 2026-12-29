@@ -1,0 +1,118 @@
+Annotations below decorators of Python that do not read them are no code a
+run executes. One of the analyzed code with such a name may read them.
+=== base m.py
+import functools
+from contextlib import contextmanager
+from functools import wraps
+
+
+class Box:
+    def __init__(self, n: int):
+        self.n = n
+
+    @property
+    def size(self):
+        return self.n
+
+    @size.setter
+    def size(self, value):
+        self.n = value
+
+    @staticmethod
+    def make(n):
+        return Box(n)
+
+
+def logged(f):
+    @wraps(f)
+    def inner(x):
+        return f(x)
+
+    return inner
+
+
+@functools.lru_cache(maxsize=None)
+def twice(n):
+    return n * 2
+
+
+@contextmanager
+def opened(n):
+    yield n
+
+
+def used(n: int):
+    with opened(n) as m:
+        return Box.make(m).size + twice(n)
+
+=== head m.py
+import functools
+from contextlib import contextmanager
+from functools import wraps
+from typing import Iterator
+
+
+class Box:
+    def __init__(self, n: int):
+        self.n = n
+
+    @property
+    def size(self) -> int:
+        return self.n
+
+    @size.setter
+    def size(self, value: int) -> None:
+        self.n = value
+
+    @staticmethod
+    def make(n: int) -> "Box":
+        return Box(n)
+
+
+def logged(f):
+    @wraps(f)
+    def inner(x: int) -> int:
+        return f(x)
+
+    return inner
+
+
+@functools.lru_cache(maxsize=None)
+def twice(n: int) -> int:
+    return n * 2
+
+
+@contextmanager
+def opened(n: int) -> Iterator[int]:
+    yield n
+
+
+def used(n: int):
+    with opened(n) as m:
+        return Box.make(m).size + twice(n)
+=== base own.py
+def final(f):
+    f.kinds = f.__annotations__
+    return f
+=== base kept.py
+from own import final
+
+
+@final
+def shrunk(n):
+    return n - 1
+=== head kept.py
+from own import final
+
+
+@final
+def shrunk(n: int):
+    return n - 1
+=== expect
+m.Box.size: same_code
+m.Box.make: same_code
+m.logged: same_code
+m.twice: same_code
+m.opened: same_code
+m.used: same_code
+kept.shrunk: outside_changed

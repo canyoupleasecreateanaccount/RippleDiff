@@ -1,0 +1,94 @@
+Objects of classes of the libraries are never None: code after such a check
+runs without a question.
+=== base m.py
+import argparse
+import threading
+import tkinter
+import typing
+
+_root = None
+_args = None
+
+
+def init(args):
+    global _root, _args
+    assert _root is None and _args is None
+    assert args is not None
+    _args = args
+    _root = tkinter.Tk(className="P")
+
+
+def window():
+    if _root is None:
+        raise RuntimeError("not running")
+    return _root
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("files", nargs="*")
+    init(parser.parse_args())
+    window().title("P")
+    print("open")
+
+
+def kind(x):
+    y = typing.List[str]
+    if y is None:
+        return 1
+    return x
+
+
+def locked(x):
+    lock = threading.Lock()
+    if lock is None:
+        return None
+    return x
+=== head m.py
+import argparse
+import threading
+import tkinter
+import typing
+
+_root = None
+_args = None
+
+
+def init(args):
+    global _root, _args
+    assert _root is None and _args is None
+    assert args is not None
+    _args = args
+    _root = tkinter.Tk(className="P")
+
+
+def window():
+    if _root is None:
+        raise RuntimeError("not running")
+    return _root
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("files", nargs="*")
+    init(parser.parse_args())
+    window().title("Q")
+    print("open")
+
+
+def kind(x):
+    y = typing.List[str]
+    if y is None:
+        return 1
+    return [x]
+
+
+def locked(x):
+    lock = threading.Lock()
+    if lock is None:
+        return None
+    return (x,)
+=== expect
+m.main: outside_changed
+m.kind: output_changed
+m.locked: output_changed

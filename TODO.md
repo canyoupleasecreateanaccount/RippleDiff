@@ -146,6 +146,8 @@ From the final rerun for 0.9.0 (docs/BACKLOG.md has the details):
 - [x] The acceptance list A01 to A13 of the design document, each with the
       test that shows it ([docs/TEST_PLAN.md](docs/TEST_PLAN.md)). A09 also
       in Firefox.
+- [x] Version 1.0.0 in `Cargo.toml`, both lock files, the report's
+      simulator, the CI examples and the plugin.
 - [x] `Development Status :: 5 - Production/Stable` in `pyproject.toml`, the
       status line of the README, and what "supported" means (which versions
       get fixes: [SECURITY.md](SECURITY.md); how to report a wrong result:

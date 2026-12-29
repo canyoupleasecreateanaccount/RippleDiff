@@ -1,6 +1,6 @@
 {
   "name": "ripplediff",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "Run RippleDiff on a Python change, check every reported difference against the code and write a short report",
   "author": {
     "name": "Yurii Abramenko"

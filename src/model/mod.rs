@@ -1,9 +1,10 @@
-//! Public report model (`analysis.json`), schema version 0.9.
+//! Public report model (`analysis.json`), schema version 1.0.
 //!
 //! Language-neutral and serialized independently of internal indexes
 //! (SDD §8). All collections are sorted before serialization so identical
 //! inputs give byte-identical output (N01). The JSON Schema lives in
-//! `docs/schema/analysis.schema.json`; it is unstable before 1.0.
+//! `docs/schema/analysis.schema.json`; `docs/INTERFACE.md` says what stays
+//! the same in every 1.x version.
 
 use std::collections::BTreeMap;
 

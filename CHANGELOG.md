@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes are listed here. Versions before 1.0 are development milestones; 0.5.0 and later are published on PyPI.
+All notable changes are listed here. From 1.0.0 on, options, exit codes, scenario files and the fields of `analysis.json` keep their meaning in every 1.x version ([docs/INTERFACE.md](docs/INTERFACE.md)). Versions before 1.0 were development milestones; 0.5.0 and later are published on PyPI.
 
 ## Unreleased
 

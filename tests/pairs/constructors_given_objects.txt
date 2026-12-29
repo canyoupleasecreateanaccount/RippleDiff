@@ -122,4 +122,4 @@ m.Loose.clear: same outside_changed
 m.Loose.mode: same outside_changed
 m.Store.load: same output_changed
 m.Cached.all: same same_error outside_changed
-m.grow: same_error
+m.grow: same_error outside_changed

@@ -2935,7 +2935,13 @@ fn repr_at(v: &Value, depth: usize) -> String {
             n.class,
             n.args
                 .iter()
-                .map(|(k, v)| format!("{k}={}", repr_at(v, depth + 1)))
+                .map(
+                    |(k, v)| match k.chars().all(|c| c.is_alphanumeric() || c == '_') {
+                        true => format!("{k}={}", repr_at(v, depth + 1)),
+                        // A key of `**config` that is no name.
+                        false => format!("**{{{}: {}}}", Value::str(k), repr_at(v, depth + 1)),
+                    }
+                )
                 .collect::<Vec<_>>()
                 .join(", "),
             if n.unfinished { GOES_ON } else { "" }

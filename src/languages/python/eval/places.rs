@@ -2,27 +2,42 @@
 //! part of the run sets them (`self.model = None` in a constructor,
 //! `self.model = build()` in `fit()`): a scenario may say what they hold
 //! when the entry is called, with a stub named like the place
-//! (`pkg.models.Predictor.model`).
+//! (`pkg.models.Predictor.model`). What a constructor or the module leaves
+//! there is replaced as well when the name says so (see [`SET_BEFORE`]):
+//! other code had its turn since.
 
 use super::*;
 
 /// Most objects looked at for attributes to fill in.
 const MOST_OBJECTS: usize = 2_000;
 
+/// After the name of a place whose value replaces also one that is not
+/// `None` (`pkg.models.Queue.items (set before)`).
+pub const SET_BEFORE: &str = " (set before)";
+
 /// What the stubs give the places of a run.
 #[derive(Default)]
 pub(super) struct Places {
-    /// By class and attribute.
-    attributes: Vec<(String, String, Value)>,
+    attributes: Vec<Attribute>,
     /// By the full name.
     names: Vec<(String, Value)>,
+}
+
+struct Attribute {
+    class: String,
+    name: String,
+    given: Value,
+    /// Also in place of what the object has.
+    replaces: bool,
 }
 
 impl Interp<'_> {
     /// Finds the stubs that name a place.
     pub(super) fn find_places(&mut self) {
         let index = self.snap.enums();
-        for (full, v) in self.stubs {
+        for (key, v) in self.stubs {
+            let set_before = key.strip_suffix(SET_BEFORE);
+            let full = set_before.unwrap_or(key);
             let Some((owner, name)) = full.rsplit_once('.') else {
                 continue;
             };
@@ -30,14 +45,18 @@ impl Interp<'_> {
                 continue;
             }
             if index.record_def(owner).is_some() {
-                let place = (owner.to_owned(), name.to_owned(), v.clone());
-                self.places.attributes.push(place);
+                self.places.attributes.push(Attribute {
+                    class: owner.to_owned(),
+                    name: name.to_owned(),
+                    given: v.clone(),
+                    replaces: set_before.is_some(),
+                });
             } else if self.snap.parsed_module(owner).is_some() {
-                self.places.names.push((full.clone(), v.clone()));
+                self.places.names.push((full.to_owned(), v.clone()));
             }
         }
         // In one order whatever the stubs are kept in.
-        (self.places.attributes).sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
+        (self.places.attributes).sort_by(|a, b| (&a.class, &a.name).cmp(&(&b.class, &b.name)));
     }
 
     /// Gives the objects in `v` what their attributes hold by the time the
@@ -49,12 +68,18 @@ impl Interp<'_> {
         }
         let objects = value::objects_in(v, MOST_OBJECTS);
         for i in 0..self.places.attributes.len() {
-            let (class, name, _) = &self.places.attributes[i];
+            let Attribute {
+                class,
+                name,
+                replaces,
+                ..
+            } = &self.places.attributes[i];
             let index = self.snap.enums();
             let waits = |o: &std::rc::Rc<value::Object>| {
                 (index.line_of(&o.class)).is_some_and(|line| line.contains(&class.as_str()))
                     && o.unknown_reason(name).is_none()
                     && match o.get(name) {
+                        _ if *replaces => true,
                         Some(held) => matches!(held, Value::None),
                         None => (index.class_attr(&o.class, name))
                             .is_none_or(|held| matches!(held, Value::None)),
@@ -64,13 +89,13 @@ impl Interp<'_> {
             if waiting.is_empty() {
                 continue;
             }
-            let (class, name, given) = self.places.attributes[i].clone();
+            let (name, given) = (name.clone(), self.places.attributes[i].given.clone());
             let place = format!("{class}.{name}");
             let given = match self.built_place(&place, &given)? {
                 Some(given) => given,
                 None => continue,
             };
-            self.places.attributes[i].2 = given.clone();
+            self.places.attributes[i].given = given.clone();
             for o in waiting {
                 let mut attrs = o.attrs.quiet_mut();
                 match attrs.iter_mut().find(|(k, _)| *k == name) {

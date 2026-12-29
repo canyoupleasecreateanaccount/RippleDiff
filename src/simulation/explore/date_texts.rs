@@ -120,44 +120,55 @@ impl Visitor<'_> for Read<'_> {
     }
 }
 
-/// The text a format is: written in the call, or what the name it is given
-/// by (`DATE_FORMAT`, `self.FORMAT`) is bound to.
-fn format_text(
+/// What `pick` takes of the values the name `e` (`DATE_FORMAT`,
+/// `self.FORMAT`) is bound to: in the function, in its module, or in the
+/// module it is imported from.
+pub(super) fn bound<T>(
     e: &Expr,
     def: &StmtFunctionDef,
     module: &str,
     envs: &[&dyn SimEnv],
-) -> Option<String> {
-    struct Bound<'n> {
+    pick: &dyn Fn(&Expr) -> Option<T>,
+) -> Option<T> {
+    struct Bound<'n, T> {
         name: &'n str,
-        text: Option<String>,
+        pick: &'n dyn Fn(&Expr) -> Option<T>,
+        found: Option<T>,
     }
-    impl Visitor<'_> for Bound<'_> {
+    impl<T> Visitor<'_> for Bound<'_, T> {
         fn visit_stmt(&mut self, stmt: &Stmt) {
             let (targets, value) = match stmt {
                 Stmt::Assign(a) => (a.targets.as_slice(), Some(a.value.as_ref())),
                 Stmt::AnnAssign(a) => (std::slice::from_ref(a.target.as_ref()), a.value.as_deref()),
                 _ => (&[][..], None),
             };
-            let named = |t: &Expr| matches!(t, Expr::Name(n) if n.id.as_str() == self.name);
-            if let Some(Expr::StringLiteral(s)) = value
+            let named = |t: &Expr| match t {
+                Expr::Name(n) => n.id.as_str() == self.name,
+                Expr::Attribute(a) => a.attr.as_str() == self.name,
+                _ => false,
+            };
+            if self.found.is_none()
+                && let Some(value) = value
                 && targets.iter().any(named)
             {
-                self.text.get_or_insert_with(|| s.value.to_str().to_owned());
+                self.found = (self.pick)(value);
             }
             walk_stmt(self, stmt);
         }
     }
     let name = match e {
-        Expr::StringLiteral(s) => return Some(s.value.to_str().to_owned()),
         Expr::Name(n) => n.id.as_str(),
         Expr::Attribute(a) => a.attr.id.as_str(),
         _ => return None,
     };
     let within = |body: &[Stmt], name: &str| {
-        let mut bound = Bound { name, text: None };
+        let mut bound = Bound {
+            name,
+            pick,
+            found: None,
+        };
         bound.visit_body(body);
-        bound.text
+        bound.found
     };
     within(&def.body, name).or_else(|| {
         envs.iter().find_map(|env| {
@@ -170,6 +181,21 @@ fn format_text(
             })
         })
     })
+}
+
+/// The text a format is: written in the call, or what the name it is given
+/// by is bound to.
+fn format_text(
+    e: &Expr,
+    def: &StmtFunctionDef,
+    module: &str,
+    envs: &[&dyn SimEnv],
+) -> Option<String> {
+    let literal = |e: &Expr| match e {
+        Expr::StringLiteral(s) => Some(s.value.to_str().to_owned()),
+        _ => None,
+    };
+    literal(e).or_else(|| bound(e, def, module, envs, &literal))
 }
 
 /// Texts of dates for a parameter that one of `users` (functions with the

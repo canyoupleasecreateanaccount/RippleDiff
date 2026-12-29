@@ -1,0 +1,112 @@
+Module names given again what a call makes of them: `partial` and decorators applied by hand.
+=== base m.py
+import functools
+from functools import lru_cache, partial
+def _scale(x, by):
+    return x * by
+twice = _scale
+twice = partial(twice, by=2)
+half = partial(_scale, by=2)
+def keep(f):
+    def w(*a, **k):
+        return f(*a, **k)
+    return w
+def _other(x):
+    return x * 2
+_other = keep(_other)
+third = _scale
+third = keep(third)
+fourth = _scale
+fourth = functools.partial(fourth, by=2)
+fifth = _scale
+fifth = lru_cache(None)(fifth)
+def doubled(n: int):
+    return twice(n)
+def halved(n: int):
+    return half(n)
+def wrapped_itself(n: int):
+    return _other(n)
+def wrapped_other(n: int):
+    return third(n, 2)
+def by_module_name(n: int):
+    return fourth(n)
+def cached(n: int):
+    return fifth(n, 2)
+def given_to_map(n: int):
+    return list(map(twice, [n]))
+def partial_given_to_map(n: int):
+    return list(map(half, [n]))
+def through_a_local(n: int):
+    f = half
+    return f(n)
+def made_here(n: int):
+    f = partial(_scale, by=3)
+    return f(n)
+def _load(path, period=0):
+    return path, period, 1
+_load = lru_cache(maxsize=6)(_load)
+def read(path: str):
+    return _load(path, period=1)
+=== head m.py
+import functools
+from functools import lru_cache, partial
+def _scale(x, by):
+    return x + by
+twice = _scale
+twice = partial(twice, by=2)
+half = partial(_scale, by=2)
+def keep(f):
+    def w(*a, **k):
+        return f(*a, **k)
+    return w
+def _other(x):
+    return x + 2
+_other = keep(_other)
+third = _scale
+third = keep(third)
+fourth = _scale
+fourth = functools.partial(fourth, by=2)
+fifth = _scale
+fifth = lru_cache(None)(fifth)
+def doubled(n: int):
+    return twice(n)
+def halved(n: int):
+    return half(n)
+def wrapped_itself(n: int):
+    return _other(n)
+def wrapped_other(n: int):
+    return third(n, 2)
+def by_module_name(n: int):
+    return fourth(n)
+def cached(n: int):
+    return fifth(n, 2)
+def given_to_map(n: int):
+    return list(map(twice, [n]))
+def partial_given_to_map(n: int):
+    return list(map(half, [n]))
+def through_a_local(n: int):
+    f = half
+    return f(n)
+def made_here(n: int):
+    f = partial(_scale, by=3)
+    return f(n)
+def _load(path, period=0):
+    return path, period, 2
+_load = lru_cache(maxsize=6)(_load)
+def read(path: str):
+    return _load(path, period=1)
+=== expect
+m._load: output_changed
+m._other: same output_changed
+m._scale: same output_changed
+m.by_module_name: same output_changed
+m.cached: same output_changed
+m.doubled: same output_changed
+m.given_to_map: same output_changed
+m.halved: same output_changed
+m.made_here: output_changed
+m.partial_given_to_map: same output_changed
+m.read: output_changed
+m.through_a_local: same output_changed
+m.wrapped_itself: same output_changed
+m.wrapped_other: same output_changed

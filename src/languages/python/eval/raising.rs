@@ -3,6 +3,9 @@
 //! clauses around it are not reached. A stub makes the call raise:
 //! `"?requests.get()#1 raises requests.Timeout": true`. Explore gives such
 //! stubs for the clauses the change is in (see `simulation::explore::reach`).
+//!
+//! A `@contextmanager` function run as an entry gets the exceptions of the
+//! body of a `with` the same way: `"?with m.guard() raises KeyError": true`.
 
 use std::collections::BTreeMap;
 
@@ -12,7 +15,7 @@ use ruff_text_size::Ranged;
 
 use super::super::stdlib_exceptions::stdlib_exception;
 use super::value::{self, Value};
-use super::{Abort, Frame, Interp, is_known_exception, is_os_error};
+use super::{Abort, Ctl, Frame, Interp, R, is_known_exception, is_os_error};
 use crate::fast::HashMap;
 
 /// Questions one run lists.
@@ -29,10 +32,18 @@ pub fn raised_by(key: &str) -> Option<(&str, &str)> {
         .then_some((call, class))
 }
 
+/// What the changed `except` clauses of a `try` catch.
+#[derive(Default)]
+struct Catching {
+    /// The classes outside code can raise.
+    outside: Vec<String>,
+    /// Classes of the analyzed code.
+    own: Vec<String>,
+}
+
 pub(super) struct Raising {
-    /// What the changed `except` clauses catch of each `try` that is being
-    /// run and has some.
-    catching: Vec<Vec<String>>,
+    /// Of each `try` that is being run and has changed `except` clauses.
+    catching: Vec<Catching>,
     /// The questions that would bring a run to these clauses.
     pub(super) found: Vec<String>,
     /// What the stubs make an outside call raise, with their names.
@@ -83,12 +94,12 @@ impl<'s> Interp<'s> {
         let Some(code) = self.changed_code else {
             return false;
         };
-        let mut classes = Vec::new();
+        let mut classes = Catching::default();
         for h in s.handlers.iter().filter(|h| code.in_handler(h)) {
             let ast::ExceptHandler::ExceptHandler(h) = h;
             let types: Vec<&Expr> = match h.type_.as_deref() {
                 None => {
-                    classes.push("Exception".to_owned());
+                    classes.outside.push("Exception".to_owned());
                     continue;
                 }
                 Some(Expr::Tuple(t)) => t.elts.iter().collect(),
@@ -96,14 +107,22 @@ impl<'s> Interp<'s> {
             };
             for t in types {
                 let text = &f.module.text[t.range()];
-                if let Some(class) = self.raisable(self.handler_class(f, text), text)
-                    && !classes.contains(&class)
+                let resolved = self.handler_class(f, text);
+                let own = (resolved.as_deref())
+                    .filter(|c| self.is_own_exception(c))
+                    .map(str::to_owned);
+                let (all, class) = match own {
+                    Some(class) => (&mut classes.own, Some(class)),
+                    None => (&mut classes.outside, self.raisable(resolved, text)),
+                };
+                if let Some(class) = class
+                    && !all.contains(&class)
                 {
-                    classes.push(class);
+                    all.push(class);
                 }
             }
         }
-        let catches = !classes.is_empty();
+        let catches = !(classes.outside.is_empty() && classes.own.is_empty());
         if catches {
             self.raising.catching.push(classes);
         }
@@ -158,7 +177,8 @@ impl<'s> Interp<'s> {
             self.answered_about(std::slice::from_ref(&call), key);
             return Some(self.raised_outside(&class, &call));
         }
-        for class in self.raising.catching.last().into_iter().flatten() {
+        let catching = self.raising.catching.last();
+        for class in catching.into_iter().flat_map(|c| &c.outside) {
             if fits(class) && self.raising.found.len() < LISTED {
                 let question = format!("?{call}{RAISES}{class}");
                 if !self.raising.found.contains(&question) {
@@ -167,6 +187,74 @@ impl<'s> Interp<'s> {
             }
         }
         None
+    }
+
+    /// A class of the analyzed code that is an exception.
+    fn is_own_exception(&self, class: &str) -> bool {
+        let of = self.snap.enums().record_def(class);
+        of.is_some_and(|d| d.exception_base.is_some())
+    }
+
+    /// The body of the `with` that runs the `@contextmanager` function
+    /// `symbol` as an entry: it does nothing, or raises what a stub says.
+    /// Else notes what the changed `except` clauses around the `yield` catch.
+    pub(super) fn empty_body(&mut self, symbol: &str, depth: usize) -> R<Ctl> {
+        if self.raising.is_idle() || !self.is_contextmanager_fn(symbol) {
+            return Ok(Ctl::Normal);
+        }
+        let body = format!("with {symbol}()");
+        let given = self.raising.given.get(&body).and_then(|all| all.first());
+        if let Some((class, key)) = given.cloned() {
+            self.answered_about(std::slice::from_ref(&body), key);
+            if !self.is_own_exception(&class) {
+                return Err(self.raised_outside(&class, &body));
+            }
+            return match self.own_exception(&class, &body, depth)? {
+                Some(raised) => Err(raised),
+                None => Ok(Ctl::Blocked(format!("the {class} of {body} is not known"))),
+            };
+        }
+        let catching = self.raising.catching.last();
+        for class in catching
+            .into_iter()
+            .flat_map(|c| c.outside.iter().chain(&c.own))
+        {
+            let question = format!("?{body}{RAISES}{class}");
+            if self.raising.found.len() < LISTED && !self.raising.found.contains(&question) {
+                self.raising.found.push(question);
+            }
+        }
+        Ok(Ctl::Normal)
+    }
+
+    /// The exception `class` of the analyzed code, made from what its
+    /// constructor needs: values from outside.
+    fn own_exception(&mut self, class: &str, call: &str, depth: usize) -> R<Option<Abort>> {
+        let outside = |what: &str| Some(value::external_object(&format!("{call}.{what}")));
+        let snap = self.snap;
+        let init = snap.enums().find_method(class, "__init__");
+        let args = match init.and_then(|(symbol, _)| snap.function(&symbol)) {
+            None => vec![outside("error")],
+            Some((def, _, _)) => {
+                let p = &def.parameters;
+                let named = p.posonlyargs.iter().chain(&p.args).skip(1);
+                (named.filter(|x| x.default.is_none()))
+                    .map(|x| outside(x.parameter.name.id.as_str()))
+                    .collect()
+            }
+        };
+        let Some(o) = self.construct_plain(class, args, Vec::new(), depth + 1)? else {
+            return Ok(None);
+        };
+        // A text that comes from outside is nothing the run computes.
+        let marks = (self.first_cause.clone(), self.reason.clone());
+        let msg = self.str_of(&o, false)?.unwrap_or_default();
+        (self.first_cause, self.reason) = marks;
+        self.user_raise = Some((class.to_owned(), msg.clone(), Some(o)));
+        Ok(Some(Abort::Raise {
+            exc: class.to_owned(),
+            msg,
+        }))
     }
 
     /// The exception `class` that `call` raises: what it holds comes from

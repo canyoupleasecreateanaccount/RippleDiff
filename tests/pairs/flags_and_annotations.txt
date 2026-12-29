@@ -193,6 +193,6 @@ app.Det.__init__: output_changed
 app.Node.dump: output_changed
 app.Parser.names: output_changed
 app.Text.show: output_changed
-app.fields: same_error
+app.fields: same_error output_changed
 app.text: output_changed
 app.tree: output_changed

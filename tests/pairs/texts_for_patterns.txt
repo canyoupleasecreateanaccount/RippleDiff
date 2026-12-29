@@ -1,0 +1,59 @@
+Texts that match the regular expressions the code applies to its input.
+=== base m.py
+import re
+CODE = re.compile(r"^id\.\d{4}-\d{2}\.[a-z0-9.-]+:[A-Za-z0-9._-]+$")
+def safe(code):
+    if not CODE.match(code):
+        raise ValueError("invalid code")
+    return code
+def version(text: str):
+    m = re.match(r"v?(\d+)\.(\d+)(?:-(rc|beta)(\d+))?", text)
+    if m is None:
+        return None
+    if m.group(3):
+        return m.group(3) + m.group(4)
+    return int(m.group(1))
+def named(line: str):
+    found = re.fullmatch(r"(?P<key>\w+)\s*=\s*(?P<value>[^#]*)(#.*)?", line)
+    if found and found["value"]:
+        return found["key"], 1
+    return None
+def amount(text: str):
+    m = re.search(r"\$(\d{1,3})(,\d{3})+", text, re.I)
+    if m:
+        return m[1]
+    return ""
+def every(text: str):
+    return [w for w in re.findall(r"@[a-z]+", text)]
+=== head m.py
+import re
+CODE = re.compile(r"^id\.\d{4}-\d{2}\.[a-z0-9.-]+:[A-Za-z0-9._-]+$")
+def safe(code):
+    if not CODE.match(code):
+        raise ValueError("invalid code")
+    return code.upper()
+def version(text: str):
+    m = re.match(r"v?(\d+)\.(\d+)(?:-(rc|beta)(\d+))?", text)
+    if m is None:
+        return None
+    if m.group(3):
+        return m.group(3) + "." + m.group(4)
+    return int(m.group(1))
+def named(line: str):
+    found = re.fullmatch(r"(?P<key>\w+)\s*=\s*(?P<value>[^#]*)(#.*)?", line)
+    if found and found["value"]:
+        return found["key"], 2
+    return None
+def amount(text: str):
+    m = re.search(r"\$(\d{1,3})(,\d{3})+", text, re.I)
+    if m:
+        return m[0]
+    return ""
+def every(text: str):
+    return [w[1:] for w in re.findall(r"@[a-z]+", text)]
+=== expect
+m.amount: same output_changed
+m.every: same output_changed
+m.named: same output_changed
+m.safe: same_error output_changed
+m.version: same output_changed

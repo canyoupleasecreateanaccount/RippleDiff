@@ -1,0 +1,70 @@
+Methods of a base class run on objects of the classes derived from it.
+=== base m.py
+class Collector:
+    def __init__(self, name):
+        self.name = name
+        self.found = {}
+    def collect(self):
+        for f in self.__dir__():
+            if f.startswith("get_"):
+                self.found[f] = getattr(self, f)()
+        return self.found
+class Market(Collector):
+    def get_market(self):
+        return "m" + self.name
+class Shape:
+    def area(self):
+        raise NotImplementedError
+    def text(self):
+        size = self.area()
+        return "area " + str(size)
+class Square(Shape):
+    def __init__(self, side: int):
+        self.side = side
+    def area(self):
+        return self.side * self.side
+class Step:
+    kind = None
+    def run(self):
+        if self.kind is None:
+            raise ValueError("no kind")
+        return self.kind
+class Build(Step):
+    kind = "build"
+=== head m.py
+class Collector:
+    def __init__(self, name):
+        self.name = name
+        self.found = {}
+    def collect(self):
+        for f in self.__dir__():
+            if f.startswith("get_"):
+                self.found[f[4:]] = getattr(self, f)()
+        return self.found
+class Market(Collector):
+    def get_market(self):
+        return "m" + self.name
+class Shape:
+    def area(self):
+        raise NotImplementedError
+    def text(self):
+        size = self.area()
+        return "area: " + str(size)
+class Square(Shape):
+    def __init__(self, side: int):
+        self.side = side
+    def area(self):
+        return self.side * self.side
+class Step:
+    kind = None
+    def run(self):
+        if self.kind is None:
+            raise ValueError("no kind")
+        return self.kind.upper()
+class Build(Step):
+    kind = "build"
+=== expect
+m.Collector.collect: same output_changed
+m.Market.get_market: same
+m.Shape.text: output_changed
+m.Step.run: same_error output_changed

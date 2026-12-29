@@ -10,13 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Result;
 
-use super::ran::{Statements, is_known};
+use super::ran::{Statements, fails_alike, is_known};
 use super::{
     Exploration, ExploreOptions, SPENT, SimEnv, counts_of, explore_rounds, extend_share,
     past_deadline, share_used_up,
 };
-use crate::languages::python::eval::environ;
+use super::{MethodKind, method_kind, objects, places};
 use crate::languages::python::eval::raising::raised_by;
+use crate::languages::python::eval::{HAS_ITEMS, SECOND_ITEM, SET_BEFORE, environ, second_item};
 use crate::languages::python::value::Value;
 use crate::model::ExploreCase;
 
@@ -51,6 +52,11 @@ const EACH_RAISED: usize = 2;
 /// Whether `question` is whether an outside call raises an exception.
 pub(super) fn makes_raise(question: &str) -> bool {
     raised_by(question).is_some()
+}
+
+/// Whether `question` is one only a stub answers: a run does not ask it.
+pub(super) fn is_given(question: &str) -> bool {
+    makes_raise(question) || question.ends_with(SECOND_ITEM)
 }
 
 /// Rounds that set more variables of the environment, and variables set one
@@ -102,7 +108,8 @@ pub(super) fn the_change(
         return Ok(());
     };
     let left = statements.left_by(&best.cases);
-    if left.iter().all(BTreeSet::is_empty) {
+    let failing = statements.failing_in(&best.cases);
+    if left.iter().chain(&failing).all(BTreeSet::is_empty) {
         return Ok(());
     }
     // What the changed lines do is what the report is for.
@@ -119,12 +126,14 @@ pub(super) fn the_change(
     };
     note(&best.cases, false, false);
     let left = with_variables(before, after, best, options, &statements, left)?;
-    if left.iter().all(BTreeSet::is_empty) {
+    if left.iter().chain(&failing).all(BTreeSet::is_empty) {
         return Ok(());
     }
     // Whether calls of the same outside code had the same answers in the
     // cases with these inputs.
     let mut followed = false;
+    // What the code loops over that has one item in them.
+    let mut looped = [loops(&best.cases), BTreeSet::new()];
     // With a constructor that goes on after what fails in it, for a method.
     let method = before.is_method(&entry) || after.is_method(&entry);
     for unfinished in [false, true] {
@@ -141,26 +150,206 @@ pub(super) fn the_change(
         };
         let next = explore_rounds(before, after, &entry, &any)?;
         note(&next.cases, true, unfinished);
+        looped[1].extend(loops(&next.cases));
         followed |= next.cases.iter().any(|c| c.followed);
-        let came = these(next.cases, &left, EACH);
+        // Those that do more there than fail come first.
+        let (failed, ended): (Vec<_>, Vec<_>) = next.cases.into_iter().partition(fails_alike);
+        let mut wanted = left.clone();
+        for (wanted, failing) in wanted.iter_mut().zip(&failing) {
+            wanted.extend(failing);
+        }
+        let mut came = these(ended, &wanted, EACH);
+        let mut missing = left.clone();
+        for case in &came {
+            for (missing, ran) in missing.iter_mut().zip(&case.changed_ran) {
+                missing.retain(|n| !ran.contains(n));
+            }
+        }
+        came.extend(these(failed, &missing, EACH));
         if came.is_empty() {
             continue;
         }
-        best.notes.push(format!(
-            "no made-up input came to {}; {} case(s) with inputs that stand for any value did",
-            if left.iter().map(BTreeSet::len).sum::<usize>() == statements.len() {
-                "a changed line"
-            } else {
-                "some of the changed lines"
-            },
-            came.len()
-        ));
+        let new = |c: &&ExploreCase| {
+            let mut sides = c.changed_ran.iter().zip(&left);
+            sides.any(|(ran, left)| !ran.is_disjoint(left))
+        };
+        let to_left = came.iter().filter(new).count();
+        if to_left > 0 {
+            best.notes.push(format!(
+                "no made-up input came to {}; {to_left} case(s) with inputs that stand for any value did",
+                if left.iter().map(BTreeSet::len).sum::<usize>() == statements.len() {
+                    "a changed line"
+                } else {
+                    "some of the changed lines"
+                }
+            ));
+        }
+        if came.len() > to_left {
+            best.notes.push(format!(
+                "every made-up input that came to a changed line failed there; {} case(s) with inputs that stand for any value did not",
+                came.len() - to_left
+            ));
+        }
         best.cases.extend(came);
         best.counts = counts_of(&best.cases);
         break;
     }
+    with_heirs(before, after, best, options, &statements)?;
+    with_state(before, after, best, options, &statements)?;
+    with_two_items(before, after, best, options, &statements, looped)?;
     raised(before, after, best, options, &statements, raises)?;
     told_apart(before, after, best, options, &statements, followed)
+}
+
+/// The outside values the code loops over, and `cases` gave an item.
+fn loops(cases: &[ExploreCase]) -> BTreeSet<String> {
+    let keys = cases.iter().flat_map(|c| c.stubs.keys());
+    keys.filter_map(|k| k.strip_prefix('?')?.strip_suffix(HAS_ITEMS))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Runs a method on objects of the classes derived from its class that make
+/// a difference to it, and adds the cases that came to statements no other
+/// did.
+fn with_heirs(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+    statements: &Statements<'_>,
+) -> Result<()> {
+    let entry = best.entry.clone();
+    let Some(MethodKind::Instance(class)) = method_kind(after, &entry) else {
+        return Ok(());
+    };
+    if options.receiver.is_some() {
+        return Ok(());
+    }
+    let left = statements.left_by(&best.cases);
+    if left.iter().all(BTreeSet::is_empty) {
+        return Ok(());
+    }
+    for heir in objects::heirs(&class, &entry, &[after, before]) {
+        let left = statements.left_by(&best.cases);
+        if left.iter().all(BTreeSet::is_empty) || past_deadline() || share_used_up() {
+            break;
+        }
+        SPENT.with(|s| s.set(0));
+        let on_heir = ExploreOptions {
+            receiver: Some(&heir),
+            any_inputs: true,
+            untyped_as_objects: true,
+            preferred: &[],
+            ..*options
+        };
+        let next = explore_rounds(before, after, &entry, &on_heir)?;
+        let came = these(next.cases, &left, EACH);
+        if !came.is_empty() {
+            best.notes.push(format!(
+                "a changed line was not reached with objects of {class}; {} case(s) with objects of {heir} were added",
+                came.len()
+            ));
+            best.cases.extend(came);
+            best.counts = counts_of(&best.cases);
+        }
+    }
+    Ok(())
+}
+
+/// Loops over a value from outside run once, for an item that stands for
+/// any. Where what an iteration does depends on an earlier one (`if
+/// active: …`), gives the values in `looped` (with made-up inputs, and with
+/// inputs that stand for any value) a second item.
+fn with_two_items(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+    statements: &Statements<'_>,
+    looped: [BTreeSet<String>; 2],
+) -> Result<()> {
+    let entry = best.entry.clone();
+    for (any, labels) in [false, true].into_iter().zip(looped).rev() {
+        let left = statements.left_by(&best.cases);
+        if left.iter().all(BTreeSet::is_empty) || past_deadline() || share_used_up() {
+            break;
+        }
+        if labels.is_empty() {
+            continue;
+        }
+        SPENT.with(|s| s.set(0));
+        let mut stubs = options.fixed_stubs.clone();
+        stubs.extend((labels.iter()).map(|l| (second_item(l), Value::Bool(true))));
+        let two = ExploreOptions {
+            fixed_stubs: &stubs,
+            any_inputs: any,
+            untyped_as_objects: any || options.untyped_as_objects,
+            preferred: &[],
+            ..*options
+        };
+        let next = explore_rounds(before, after, &entry, &two)?;
+        let came = these(next.cases, &left, EACH);
+        if !came.is_empty() {
+            best.notes.push(format!(
+                "a changed line was not reached with one item of what the code loops over; {} case(s) with two were added",
+                came.len()
+            ));
+            best.cases.extend(came);
+            best.counts = counts_of(&best.cases);
+        }
+    }
+    Ok(())
+}
+
+/// Runs the entry with other values for the attributes and names of modules
+/// it reads that other code may have set since the constructor or the module
+/// did (see [`places::state`]), and adds the cases that came to statements
+/// no other did.
+fn with_state(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+    statements: &Statements<'_>,
+) -> Result<()> {
+    let entry = best.entry.clone();
+    let mut tried = BTreeSet::new();
+    for own in [true, false] {
+        let left = statements.left_by(&best.cases);
+        if left.iter().all(BTreeSet::is_empty) || past_deadline() || share_used_up() {
+            break;
+        }
+        let places = places::state(&entry, &[after, before], own);
+        if places.is_empty() || places == tried {
+            continue;
+        }
+        SPENT.with(|s| s.set(0));
+        let set = ExploreOptions {
+            places: Some(&places),
+            any_inputs: true,
+            untyped_as_objects: true,
+            unfinished: !own,
+            preferred: &[],
+            ..*options
+        };
+        let next = explore_rounds(before, after, &entry, &set)?;
+        let came = these(next.cases, &left, EACH);
+        if !came.is_empty() {
+            let given: BTreeSet<&str> = (came.iter().flat_map(|c| c.stubs.keys()))
+                .filter_map(|k| k.strip_suffix(SET_BEFORE))
+                .collect();
+            best.notes.push(format!(
+                "a changed line was not reached with what a constructor or a module leaves in {}; {} case(s) in which other code has set it were added",
+                Vec::from_iter(given).join(", "),
+                came.len()
+            ));
+            best.cases.extend(came);
+            best.counts = counts_of(&best.cases);
+        }
+        tried = places;
+    }
+    Ok(())
 }
 
 /// Changed `except` clauses no case came to: adds cases in which one of the
@@ -195,13 +384,14 @@ fn raised(
         })
         .collect();
     in_turn.sort_by_key(|(turn, ..)| *turn);
-    let mut added = 0;
+    let (mut added, mut body) = (0, false);
     for (_, question, any, unfinished) in in_turn.into_iter().take(RAISED) {
         if past_deadline() || share_used_up() {
             break;
         }
         SPENT.with(|s| s.set(0));
         let mut stubs = options.fixed_stubs.clone();
+        let of_body = question.starts_with("?with ");
         stubs.insert(question, Value::Bool(true));
         let raising = ExploreOptions {
             fixed_stubs: &stubs,
@@ -214,12 +404,14 @@ fn raised(
         };
         let next = explore_rounds(before, after, &entry, &raising)?;
         let came = these(next.cases, &left, EACH_RAISED);
+        body |= of_body && !came.is_empty();
         added += came.len();
         best.cases.extend(came);
     }
     if added > 0 {
         best.notes.push(format!(
-            "a changed `except` clause was not reached until a call outside the analyzed code raises what it catches; {added} case(s) where it does were added"
+            "a changed `except` clause was not reached until {} raises what it catches; {added} case(s) where it does were added",
+            if body { "the body of the `with`" } else { "a call outside the analyzed code" }
         ));
         best.counts = counts_of(&best.cases);
     }

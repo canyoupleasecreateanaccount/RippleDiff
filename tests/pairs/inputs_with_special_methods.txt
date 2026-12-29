@@ -350,5 +350,5 @@ m.d17: output_changed
 m.d18: output_changed
 m.d19: output_changed
 m.d20: output_changed
-m.d21: same_error
+m.d21: same_error output_changed
 m.d22: output_changed

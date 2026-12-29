@@ -26,6 +26,8 @@ enum Step {
     Item,
     /// `for k, value in x.items()`
     Value,
+    /// `json.loads(x)`
+    Json,
 }
 
 type Path = Vec<Step>;
@@ -36,6 +38,8 @@ pub(super) struct Shape {
     keys: Vec<(String, Shape)>,
     items: Option<Box<Shape>>,
     values: Option<Box<Shape>>,
+    /// It is a text, read as JSON: what comes out.
+    json: Option<Box<Shape>>,
     /// Literals it is compared with.
     compared: Vec<Value>,
     kind: Option<&'static str>,
@@ -68,6 +72,7 @@ impl Shape {
             }
             Step::Item => self.items.get_or_insert_default(),
             Step::Value => self.values.get_or_insert_default(),
+            Step::Json => self.json.get_or_insert_default(),
         };
         next.at(rest, side)
     }
@@ -78,6 +83,7 @@ impl Shape {
             !s.keys.is_empty()
                 || s.items.is_some()
                 || s.values.is_some()
+                || s.json.is_some()
                 || !s.compared.is_empty()
                 || s.kind.is_some()
         };
@@ -104,6 +110,17 @@ impl Shape {
     /// Whether it is a list of dicts or lists.
     pub(super) fn is_list_of_containers(&self) -> bool {
         self.is_list() && self.is_deep()
+    }
+
+    /// The names of the keys the code reads.
+    pub(super) fn key_names(&self) -> impl Iterator<Item = &String> {
+        self.keys.iter().map(|(k, _)| k)
+    }
+
+    /// The same without some of its keys.
+    pub(super) fn without(mut self, names: &[String]) -> Shape {
+        self.keys.retain(|(k, _)| !names.contains(k));
+        self
     }
 
     fn is_list(&self) -> bool {
@@ -247,6 +264,9 @@ impl Reader<'_> {
             path.push(step);
             Some(path)
         };
+        if json_texts::parses(c, &|x| self.path_of(x).is_some()) {
+            return then(self.path_of(c.arguments.args.first()?), Step::Json);
+        }
         match c.func.as_ref() {
             Expr::Attribute(a) => match (a.attr.as_str(), c.arguments.args.first()) {
                 ("get" | "pop" | "setdefault", Some(Expr::StringLiteral(k)))
@@ -448,6 +468,12 @@ impl Reader<'_> {
                     && let Some(s) = self.note(read)
                 {
                     s.compared.splice(0..0, texts);
+                }
+                // Any other text is refused by the parser.
+                if json_texts::parses(c, &|x| self.path_of(x).is_some())
+                    && let Some(s) = args.first().and_then(|x| self.note(x))
+                {
+                    s.json.get_or_insert_default();
                 }
                 if attr == "join"
                     && let Some(s) = args.first().and_then(|x| self.note(x))
@@ -775,6 +801,60 @@ pub(super) fn of_body(def: &StmtFunctionDef, name: &str) -> Shape {
     shape
 }
 
+/// The keys the code reads from the `**config` of the constructor `init`,
+/// there or from the attribute it keeps it in, each with values for it.
+pub(super) fn of_options(
+    envs: &[&dyn SimEnv],
+    init: &str,
+    config: &str,
+    lits: &Literals,
+) -> Vec<(String, Vec<Value>)> {
+    const KEYS: usize = 8;
+    const EACH: usize = 3;
+    let kept = (envs.iter()).filter_map(|e| Some(e.function(init)?.0));
+    let kept: Vec<String> = kept.flat_map(|def| kept_as(def, config)).collect();
+    let own = of_parameter(envs, init, config);
+    let shapes = std::iter::once(&own).chain(kept.iter().filter_map(|a| lits.attributes.get(a)));
+    let mut out: Vec<(String, Vec<Value>)> = Vec::new();
+    for shape in shapes {
+        let some = values(shape, None, config, lits, envs, VALUES);
+        for key in shape.key_names() {
+            if out.len() >= KEYS || out.iter().any(|(k, _)| k == key) {
+                continue;
+            }
+            let mut each = Vec::new();
+            for dict in &some {
+                if let Value::Dict(d) = dict
+                    && let Some((_, v)) = d.borrow().iter().find(|(k, _)| k.same(&Value::str(key)))
+                {
+                    push(&mut each, v.clone());
+                }
+            }
+            each.truncate(EACH);
+            if !each.is_empty() {
+                out.push((key.clone(), each));
+            }
+        }
+    }
+    out
+}
+
+/// The attributes `def` keeps its parameter `name` in (`self._c = config`).
+fn kept_as(def: &StmtFunctionDef, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for stmt in &def.body {
+        if let Stmt::Assign(a) = stmt
+            && matches!(a.value.as_ref(), Expr::Name(n) if n.id.as_str() == name)
+        {
+            out.extend(a.targets.iter().filter_map(|t| match t {
+                Expr::Attribute(a) => Some(a.attr.id.to_string()),
+                _ => None,
+            }));
+        }
+    }
+    out
+}
+
 /// How `functions` read the attributes of any objects, by their names.
 pub(super) fn of_attributes(envs: &[&dyn SimEnv], functions: &[String]) -> BTreeMap<String, Shape> {
     let mut shape = Shape::default();
@@ -912,6 +992,18 @@ impl Maker<'_> {
         if level > LEVELS {
             return self.leaves(shape, ty, name)[0].clone();
         }
+        if let Some(read) = &shape.json {
+            let mut texts = Vec::new();
+            if read.is_container() {
+                let how = How { other: None, ..how };
+                let made = self.make(read, None, name, how, level + 1);
+                texts.extend(json_texts::as_json(&made).map(|j| Value::str(&j.to_string())));
+            }
+            for text in ["[\"a\"]", "{}"] {
+                push(&mut texts, Value::str(text));
+            }
+            return texts[how.leaf % texts.len()].clone();
+        }
         if !shape.keys.is_empty() {
             let mut items = Vec::new();
             for (k, s) in shape.keys.iter().take(MAX_SYNTHESIZED_ATTRS) {
@@ -930,7 +1022,13 @@ impl Maker<'_> {
                         items: 3 - how.items.clamp(1, 2),
                         other: None,
                     },
-                    _ => How { other, ..how },
+                    // `x["old"]` of one version is `x["new"]` of the other:
+                    // equal values would hide it.
+                    _ => How {
+                        leaf: how.leaf + usize::from(s.sides == 2),
+                        other,
+                        ..how
+                    },
                 };
                 items.push((Value::str(k), self.make(s, of_dict, k, how, level + 1)));
             }

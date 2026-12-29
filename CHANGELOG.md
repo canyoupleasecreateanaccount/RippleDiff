@@ -77,6 +77,13 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
 - Texts that the code reads as dates (`datetime.strptime(text, "%d.%m.%Y")`) are dates in that format, one of them a leap day, or a text that does not fit. An input used as a date (`day.replace(day=1).isoformat()`) is one.
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
+- More changed lines are reached. Explore now also:
+  - gives attributes and module names that other code sets later (`self._session = None`, `HANDLERS = {}`) a value that stands for any (`"app.db.Pool._session (set before)"` in a scenario);
+  - gives a loop over outside rows a second item, when the changed line needs an earlier one (`"?db.rows()#1 has a second item": true`);
+  - runs a method on objects of derived classes when its own class leaves a hook empty;
+  - makes the body of a `with` raise what a changed `except` of the context manager catches (`"?with app.db.session() raises ValueError": true`);
+  - makes texts that match the regular expressions the code applies to an input, JSON texts inside lists and dicts, and the keys the code reads from `**kwargs` and from options a constructor keeps;
+  - uses inputs that stand for any value also when every made-up one fails at the changed line in the same way.
 
 ### Changed
 
@@ -89,6 +96,14 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
 
 ### Fixed
+
+- A change in `_scale` was "same" for what calls `half = partial(_scale, by=2)` of the module, and for a function that the module replaces by a call of itself (`load = lru_cache(load)`, `twice = partial(twice, by=2)`).
+
+- An exception that holds itself (`self.causes = [self]`), printed or compared, crashed the run.
+
+- A class method behind a decorator of the repository was run without its class, and a constructor with positional-only parameters by their names: every case failed with a `TypeError` Python does not raise.
+
+- `when.replace(tzinfo=None)`, `datetime(..., tzinfo=None)` and `parser.add_argument("--kind", type=kind, choices=[...])` are no longer UNKNOWN.
 
 - Functions that give a generator were "same" when only the value it returns at its end changed.
 

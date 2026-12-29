@@ -255,6 +255,91 @@ pub(super) fn derived_with(class: &str, reads: &[String], envs: &[&dyn SimEnv]) 
     found.into_iter().take(MOST).map(|(_, c)| c).collect()
 }
 
+/// The classes derived from `class` whose objects run its method `entry`
+/// another way: they have methods or attributes the method reads that
+/// `class` lacks or has otherwise, or it looks its attributes up by name.
+pub(super) fn heirs(class: &str, entry: &str, envs: &[&dyn SimEnv]) -> Vec<String> {
+    const MOST: usize = 3;
+    const LOOKED_AT: usize = 200;
+    let method = entry.rsplit('.').next().unwrap_or(entry);
+    let defs = || (envs.iter()).filter_map(|e| Some(e.function(entry)?.0));
+    let reads: std::collections::BTreeSet<String> = defs()
+        .filter_map(|d| receiver::field_accesses(d, ast::ExprContext::Load))
+        .flat_map(BTreeMap::into_keys)
+        .collect();
+    let by_name = defs().any(looks_up_names);
+    let mut found: Vec<String> = Vec::new();
+    let mut classes = vec![class.to_owned()];
+    let mut at = 0;
+    while at < classes.len() && at < LOOKED_AT && found.len() < MOST {
+        let of = &classes[at];
+        let below: Vec<String> = (envs.iter())
+            .flat_map(|e| e.enums().derived_from(of))
+            .collect();
+        for heir in below {
+            if classes.contains(&heir) {
+                continue;
+            }
+            let fits = |e: &&dyn SimEnv| {
+                let en = e.enums();
+                en.module_record(&heir).is_some_and(|r| r.opaque.is_none())
+                    && en.abstract_left(&heir).is_empty()
+                    && en
+                        .find_method(&heir, method)
+                        .is_some_and(|(s, _)| s == entry)
+            };
+            let differs = |e: &&dyn SimEnv| {
+                let en = e.enums();
+                let symbol = |c: &str, n: &str| en.find_method(c, n).map(|(s, _)| s);
+                reads.iter().any(|n| {
+                    symbol(&heir, n) != symbol(class, n)
+                        || en.body_of(&heir).is_some_and(|b| {
+                            b.fields.iter().any(|f| f.name == *n)
+                                || b.class_attrs.contains_key(n)
+                                || b.class_exprs.contains_key(n)
+                        })
+                        || has_attribute(*e, &heir, n) && !has_attribute(*e, class, n)
+                })
+            };
+            if envs.iter().all(fits) && (by_name || envs.iter().any(differs)) {
+                found.push(heir.clone());
+            }
+            classes.push(heir);
+        }
+        at += 1;
+    }
+    found.truncate(MOST);
+    found
+}
+
+/// Whether a function looks attributes up by names it computes
+/// (`getattr(self, name)`, `self.__dir__()`).
+fn looks_up_names(def: &StmtFunctionDef) -> bool {
+    struct Looks(bool);
+    impl Visitor<'_> for Looks {
+        fn visit_expr(&mut self, expr: &Expr) {
+            self.0 |= match expr {
+                Expr::Call(c) => match c.func.as_ref() {
+                    Expr::Name(n) => {
+                        matches!(
+                            n.id.as_str(),
+                            "getattr" | "hasattr" | "dir" | "vars" | "type"
+                        )
+                    }
+                    Expr::Attribute(a) => matches!(a.attr.as_str(), "__dir__" | "getmembers"),
+                    _ => false,
+                },
+                Expr::Attribute(a) => a.attr.as_str() == "__class__",
+                _ => false,
+            };
+            walk_expr(self, expr);
+        }
+    }
+    let mut looks = Looks(false);
+    looks.visit_body(&def.body);
+    looks.0
+}
+
 /// A parameter only the constructor of one version needs.
 pub(super) struct OnlyThere<'e> {
     pub module: String,

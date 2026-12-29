@@ -136,7 +136,10 @@ impl<'s> Interp<'s> {
                         if path == full {
                             return Ok(None);
                         }
-                        return Ok(self.symbol_value(&path, true, depth)?.flatten());
+                        return Ok(match self.symbol_value(&path, true, depth)? {
+                            None if self.outside_code(&path) => self.external_name(&path),
+                            v => v.flatten(),
+                        });
                     }
                     Some(Some(AtImport::Def(d))) => {
                         if let Stmt::If(s) = st
@@ -165,6 +168,11 @@ impl<'s> Interp<'s> {
         let v = self.import_time_value(&key, module_name, short, module, expr, around, depth)?;
         if let Some(Some(v)) = v {
             return Ok(Some(v));
+        }
+        // No function of the analyzed code: as any other name.
+        let last = i + 1 == all.len();
+        if last && !all.iter().any(|b| matches!(b.to, To::Def(_))) {
+            return Ok(self.module_value(full, depth)?.flatten());
         }
         Ok(self.unknown(format!(
             "what the import binds {full} to could not be followed"

@@ -870,6 +870,10 @@ impl PartialEq for Regex {
 pub type Spans = Vec<Option<usize>>;
 
 pub fn compile(pattern: &str, flags: u32) -> Result<Regex, Unsupported> {
+    compile_tree(pattern, flags).map(|(regex, _)| regex)
+}
+
+fn compile_tree(pattern: &str, flags: u32) -> Result<(Regex, Node), Unsupported> {
     if flags & LOCALE != 0 {
         return no("re.LOCALE is outside the simulation subset");
     }
@@ -941,13 +945,113 @@ pub fn compile(pattern: &str, flags: u32) -> Result<Regex, Unsupported> {
     c.emit(Inst::Save(1));
     c.emit(Inst::Match);
     let all = flags | extra;
-    Ok(Regex {
+    let regex = Regex {
         pattern: pattern.to_owned(),
         flags: if all & ASCII == 0 { all | UNICODE } else { all },
         groups: p.groups,
         names: p.names,
         prog: c.prog,
-    })
+    };
+    Ok((regex, node))
+}
+
+/// Texts `pattern` matches as a whole: with what it leaves optional, without
+/// it, and with other alternatives. Empty where none is found.
+pub fn samples(pattern: &str, flags: u32) -> Vec<String> {
+    let Ok((regex, node)) = compile_tree(pattern, flags) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for way in 0..SAMPLE_WAYS {
+        let mut sample = Sample {
+            way,
+            text: String::new(),
+            groups: vec![None; regex.groups + 1],
+        };
+        if sample.node(&node).is_none() || sample.text.len() > SAMPLE_LEN {
+            continue;
+        }
+        let chars: Vec<char> = sample.text.chars().collect();
+        let mut budget = SAMPLE_STEPS;
+        let matches = regex.find(&chars, 0, chars.len(), Mode::Search, None, &mut budget);
+        if matches!(matches, Ok(Some(_))) && !out.contains(&sample.text) {
+            out.push(sample.text);
+        }
+    }
+    out
+}
+
+const SAMPLE_WAYS: usize = 4;
+const SAMPLE_LEN: usize = 400;
+const SAMPLE_STEPS: u64 = 20_000;
+
+/// A text made along a pattern.
+struct Sample {
+    /// Counts the texts made of one pattern.
+    way: usize,
+    text: String,
+    /// What the groups matched.
+    groups: Vec<Option<String>>,
+}
+
+impl Sample {
+    /// `None` where no text is found for a part.
+    fn node(&mut self, node: &Node) -> Option<()> {
+        if self.text.len() > SAMPLE_LEN {
+            return None;
+        }
+        match node {
+            Node::Char(c, _) => self.text.push(*c),
+            Node::Any(_) => self.text.push('x'),
+            Node::Set(set) => {
+                let c = self.of_set(set)?;
+                self.text.push(c);
+            }
+            Node::Group(at, inner) => {
+                let start = self.text.len();
+                self.node(inner)?;
+                if let Some(place) = at.and_then(|at| self.groups.get_mut(at)) {
+                    *place = Some(self.text[start..].to_owned());
+                }
+            }
+            Node::Concat(all) => all.iter().try_for_each(|n| self.node(n))?,
+            Node::Alt(all) => self.node(all.get(self.way.div_ceil(2) % all.len())?)?,
+            Node::Repeat { node, min, max, .. } => {
+                let wanted = match self.way {
+                    0 | 3 => 1,
+                    1 => *min,
+                    _ => 2,
+                };
+                let times = wanted.max(*min).min(max.unwrap_or(u32::MAX));
+                (0..times).try_for_each(|_| self.node(node))?;
+            }
+            Node::Backref(at, _) => {
+                let text = self.groups.get(*at)?.clone()?;
+                self.text.push_str(&text);
+            }
+            // The text is checked with the pattern in the end.
+            Node::Empty
+            | Node::Bol(_)
+            | Node::Eol(_)
+            | Node::StartText
+            | Node::EndText
+            | Node::WordB(..)
+            | Node::Look { .. } => {}
+        }
+        Some(())
+    }
+
+    fn of_set(&self, set: &Set) -> Option<char> {
+        let usual = ['a', '1', 'B', '_', '-', '.', ' ', '/', ':', '\n'];
+        let first = set.items.iter().filter_map(|i| match i {
+            Item::Range(from, _) => Some(*from),
+            Item::Class(..) => None,
+        });
+        let turn = if self.way == 2 { 1 } else { 0 };
+        let mut usual = usual;
+        usual.rotate_left(turn);
+        (usual.into_iter().chain(first)).find(|c| set_has(set, *c) == Ok(true))
+    }
 }
 
 /// How a match is tried.

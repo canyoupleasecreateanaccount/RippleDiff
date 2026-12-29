@@ -1953,6 +1953,11 @@ and adds up to 2 cases for each line this brings it to. Both versions get
 the same exception, so an exception only one of them catches shows as a
 changed error.
 
+The body of a `with` belongs to its caller, so a context manager run on its
+own gets an empty one. `"?with app.db.session() raises ValueError": true`
+makes that body raise instead: Explore gives it for a changed `except`
+around the `yield`, and for exceptions of the analyzed code too.
+
 ## Confidence of a finding
 
 Explore makes up what the code does not give it: inputs, results of calls
@@ -2025,10 +2030,31 @@ made-up input came to a changed line; 6 case(s) with inputs that stand for
 any value did`. The confidence of their findings is at most medium, as they
 rest on values the run does not have. A function that did not change itself
 gets this round only when its cases ran none of the changed statements of
-what it calls, which is explored on its own.
+what it calls, which is explored on its own. The round also runs when every
+case that came to a changed statement failed there alike, for a value of the
+wrong kind (`TypeError`, `AttributeError`, `KeyError`, `IndexError`,
+`ValueError`): such cases do not show what the statement does.
+
+What is still not reached then is looked for in these ways, each with a note
+that says what was given and how many cases it added:
+
+- **Objects of derived classes.** A method that calls a hook its class
+  leaves empty (`def parse(self): raise NotImplementedError`) runs on an
+  object of a class derived from it that has one.
+- **What other code sets.** A constructor leaves `self._session = None`, a
+  module `_pool = None` or `HANDLERS = {}`, and other code fills them later.
+  Explore gives such attributes and names a value that stands for any. The
+  case has it among its stubs under the name of the place, and a scenario
+  can do the same: `"app.db.Pool._session (set before)"`,
+  `"app.db.HANDLERS (set before)"`. Constants, names no code sets again and
+  containers nothing fills keep what they have.
+- **A second item.** A loop over a value from outside runs once, for an item
+  that stands for any. Where a later item meets what an earlier one left
+  (`if previous: ...`), `"?db.rows()#1 has a second item": true` gives the
+  loop two; the second one is named `db.rows()#1[*2]`.
 
 Exploration in the browser does not compute `changed_lines` and does not
-make this extra round.
+make these extra rounds.
 
 ## When state becomes unknown
 

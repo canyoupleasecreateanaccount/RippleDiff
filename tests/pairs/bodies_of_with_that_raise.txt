@@ -1,0 +1,93 @@
+Changed `except` clauses of context managers: the body of the `with` raises what they catch.
+=== base m.py
+from contextlib import contextmanager
+class NotFound(Exception):
+    pass
+class Busy(RuntimeError):
+    pass
+class Wrong(ValueError):
+    pass
+@contextmanager
+def errors():
+    try:
+        yield
+    except NotFound as exc:
+        raise ValueError(404, str(exc)) from exc
+    except Busy as exc:
+        raise ValueError(409, str(exc)) from exc
+@contextmanager
+def added():
+    try:
+        yield
+    except NotFound:
+        return
+@contextmanager
+def outside(log):
+    try:
+        yield 1
+    except KeyError:
+        log.append(1)
+class Guard:
+    @contextmanager
+    def held(self, name):
+        self.name = name
+        try:
+            yield self
+        except OSError as e:
+            self.name = str(e)
+        finally:
+            self.done = True
+@contextmanager
+def after(log):
+    yield log
+    log.append(1)
+=== head m.py
+from contextlib import contextmanager
+class NotFound(Exception):
+    pass
+class Busy(RuntimeError):
+    pass
+class Wrong(ValueError):
+    pass
+@contextmanager
+def errors():
+    try:
+        yield
+    except NotFound as exc:
+        raise ValueError(404, str(exc)) from exc
+    except Busy as exc:
+        raise ValueError(410, str(exc)) from exc
+@contextmanager
+def added():
+    try:
+        yield
+    except NotFound:
+        return
+    except Wrong:
+        return
+@contextmanager
+def outside(log):
+    try:
+        yield 1
+    except KeyError:
+        log.append(2)
+class Guard:
+    @contextmanager
+    def held(self, name):
+        self.name = name
+        try:
+            yield self
+        except OSError as e:
+            self.name = repr(e)
+        finally:
+            self.done = True
+@contextmanager
+def after(log):
+    yield log
+    log.append(2)
+=== expect
+m.Guard.held: same output_changed
+m.added: same error_changed
+m.after: output_changed
+m.errors: same error_changed
+m.outside: same output_changed

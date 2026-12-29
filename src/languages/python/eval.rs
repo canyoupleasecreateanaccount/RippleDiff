@@ -68,6 +68,18 @@ mod signature;
 mod stdlib;
 mod timedelta;
 pub mod unfinished;
+pub use places::SET_BEFORE;
+
+/// The end of the question whether what the code loops over has items.
+pub const HAS_ITEMS: &str = " has items";
+
+/// The stub that gives the outside value `label` two items instead of one.
+pub fn second_item(label: &str) -> String {
+    format!("?{label}{SECOND_ITEM}")
+}
+
+pub const SECOND_ITEM: &str = " has a second item";
+
 pub use re_calls::RE_CALLS;
 pub use stdlib::{COLLECTION_CALLS, PURE_STDLIB_CALLS};
 
@@ -983,6 +995,9 @@ pub struct Interp<'s> {
     /// The texts and values the text of external values is joined from, by
     /// its class name (see `text_of`).
     text_parts: BTreeMap<String, Vec<Value>>,
+    /// The exceptions whose text is being put together, by address: one may
+    /// be among its own arguments (`super().__init__(self, message)`).
+    texts_open: Vec<usize>,
     answer_seed: Option<u64>,
     /// See [`Interp::answer_apart`].
     apart: bool,
@@ -4044,10 +4059,17 @@ impl<'s> Interp<'s> {
                 let about = [value::about_label(o)];
                 match self.decide(&about, &format!("{label} has items")) {
                     Some(false) => Ok(Vec::new()),
-                    Some(true) => match self.external_item(o, "*") {
-                        Some(item) => Ok(vec![item]),
-                        None => Err(Flow::Unknown(self.reason.clone().unwrap_or_default())),
-                    },
+                    Some(true) => {
+                        let mut items = vec![self.external_item(o, "*")];
+                        // Only where a stub says so.
+                        let second = second_item(&label);
+                        if self.stubs.get(&second).is_some_and(Value::truthy) {
+                            self.answered_about(&about, second);
+                            items.push(self.external_item(o, "*2"));
+                        }
+                        let items: Option<Vec<Value>> = items.into_iter().collect();
+                        items.ok_or_else(|| Flow::Unknown(self.reason.clone().unwrap_or_default()))
+                    }
                     None => Err(Flow::Unknown(unanswered(&format!("{label} has items")))),
                 }
             }
@@ -4277,6 +4299,7 @@ impl<'s> Interp<'s> {
                 asked
             },
             text_parts: BTreeMap::new(),
+            texts_open: Vec::new(),
             answer_seed: None,
             apart: false,
             numbered: stubs.keys().any(|k| k.contains(value::OBJECT_NUMBER)),
@@ -5288,43 +5311,70 @@ impl<'s> Interp<'s> {
                 None => Ok(None),
             };
         }
-        if let Some((name, base, args)) = self.outside_exception(v) {
-            return self.outside_exception_text(&name, &base, args, repr);
+        if let Some((base, args)) = self.exception_of_pieces(v) {
+            return self.exception_text(v, &base, args, repr);
         }
         Ok(self.str_of(v, repr)?.map(|s| Value::str(&s)))
     }
 
-    /// An exception whose arguments hold values from outside the analyzed
-    /// code (`RuntimeError(f"no {reply}")`): the name of its class, that of
-    /// the builtin class it derives from, and the arguments.
-    fn outside_exception(&self, v: &Value) -> Option<(String, String, Vec<Value>)> {
+    /// An exception whose text is put together from those of its arguments,
+    /// as they hold values from outside the analyzed code
+    /// (`RuntimeError(f"no {reply}")`) or objects whose text only the
+    /// evaluator knows: the name of the builtin class it derives from, and
+    /// the arguments.
+    fn exception_of_pieces(&self, v: &Value) -> Option<(String, Vec<Value>)> {
         let Value::Object(o) = v else { return None };
         let base = self.exception_base(o)?;
         let Some(Value::Tuple(args)) = o.get("args") else {
             return None;
         };
         // `OSError(2, reason, path)` has a text of its own.
-        if !args.iter().any(|a| self.outside_text(a, true)) || args.len() > 2 && is_os_error(&base)
+        if !(args.iter()).any(|a| self.outside_text(a, true) || self.needs_deep_repr(a, 0))
+            || args.len() > 2 && is_os_error(&base)
         {
             return None;
         }
-        let name = o.class_name().to_owned();
-        Some((name, base, args.to_vec()))
+        Some((base, args.to_vec()))
     }
 
     /// The text of such an exception, whose class has no method for it.
-    fn outside_exception_text(
+    fn exception_text(&mut self, v: &Value, base: &str, args: Vec<Value>, repr: bool) -> R<Val> {
+        let Value::Object(o) = v else {
+            return Ok(None);
+        };
+        let at = value::address(o);
+        if self.texts_open.contains(&at) {
+            return Ok(self.unknown("the text of an exception that holds itself is not known here"));
+        }
+        self.texts_open.push(at);
+        let text = self.exception_text_of(o, base, args, repr);
+        self.texts_open.pop();
+        text
+    }
+
+    fn exception_text_of(
         &mut self,
-        name: &str,
+        own: &std::rc::Rc<value::Object>,
         base: &str,
         args: Vec<Value>,
         repr: bool,
     ) -> R<Val> {
         let of_key = base == "KeyError";
+        // An exception that is its only argument, or its `errno`.
+        let itself = |a: &Value| matches!(a, Value::Object(o) if std::rc::Rc::ptr_eq(o, own));
+        let endless = || {
+            Err(Abort::Raise {
+                exc: "RecursionError".into(),
+                msg: "maximum recursion depth exceeded".into(),
+            })
+        };
         if !repr
             && is_os_error(base)
             && let [errno, strerror] = &args[..]
         {
+            if itself(errno) || itself(strerror) {
+                return endless();
+            }
             let (Some(errno), Some(strerror)) = (
                 self.text_value(errno, false)?,
                 self.text_value(strerror, false)?,
@@ -5334,6 +5384,7 @@ impl<'s> Interp<'s> {
             let text = [Value::str("[Errno "), errno, Value::str("] "), strerror];
             return Ok(self.text_of(text.to_vec()));
         }
+        let name = own.class_name();
         let mut pieces = Vec::new();
         if repr {
             pieces.push(Value::str(&format!("{name}(")));
@@ -5341,6 +5392,14 @@ impl<'s> Interp<'s> {
         for (i, a) in args.iter().enumerate() {
             if i > 0 {
                 pieces.push(Value::str(", "));
+            }
+            if itself(a) {
+                if args.len() == 1 {
+                    return endless();
+                }
+                // A tuple met again while it is shown is `(...)`.
+                pieces.push(Value::str(&format!("{name}(...)")));
+                continue;
             }
             match self.text_value(a, repr || of_key || args.len() > 1)? {
                 Some(t) => pieces.push(t),
@@ -11080,14 +11139,16 @@ impl<'s> Interp<'s> {
         {
             let (args, kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
-                Binding::Named(values) => match named_call(def, values) {
-                    Some(call) => call,
-                    None => {
-                        return Ok(self.unknown(format!(
+                Binding::Named(values) => {
+                    match named_call(def, self.with_its_class(symbol, values)) {
+                        Some(call) => call,
+                        None => {
+                            return Ok(self.unknown(format!(
                             "the inputs of {symbol} cannot be passed to its manager (a *args or **kwargs value that is not known)"
                         )));
+                        }
                     }
-                },
+                }
             };
             let index = self.deferred_cms.len();
             self.deferred_cms.push(Some(DeferredCm {
@@ -11199,14 +11260,16 @@ impl<'s> Interp<'s> {
             }
             let (mut args, mut kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
-                Binding::Named(values) => match named_call(def, values) {
-                    Some(call) => call,
-                    None => {
-                        return Ok(self.unknown(format!(
+                Binding::Named(values) => {
+                    match named_call(def, self.with_its_class(symbol, values)) {
+                        Some(call) => call,
+                        None => {
+                            return Ok(self.unknown(format!(
                             "the inputs of {symbol} cannot be passed through its decorators (a *args or **kwargs value that is not known)"
                         )));
+                        }
                     }
-                },
+                }
             };
             // The decorators made an object of a method (`@lazy def
             // name(self)`): Python reads it through the descriptor
@@ -12419,6 +12482,33 @@ impl<'s> Interp<'s> {
             partial_kwargs: fv.partial_kwargs.clone(),
             attrs: fv.attrs.clone(),
         })))
+    }
+
+    /// The inputs of a class method, with the class it is called on.
+    #[allow(clippy::type_complexity)]
+    fn with_its_class(
+        &self,
+        symbol: &str,
+        mut values: Vec<(String, Val, Provenance, Option<String>)>,
+    ) -> Vec<(String, Val, Provenance, Option<String>)> {
+        let Some((class, name)) = symbol.rsplit_once('.') else {
+            return values;
+        };
+        let index = self.snap.enums();
+        let first = self.snap.function(symbol).and_then(|(def, ..)| {
+            let p = &def.parameters;
+            let first = p.posonlyargs.iter().chain(&p.args).next()?;
+            Some(first.parameter.name.id.to_string())
+        });
+        if index.record_def(class).is_some()
+            && index.kind_of_method(class, name) == Some("classmethod")
+            && let Some(first) = first
+            && !values.iter().any(|(k, ..)| *k == first)
+        {
+            let class = Some(Value::Class(class.into()));
+            values.insert(0, (first, class, Provenance::Input, None));
+        }
+        values
     }
 
     /// A `@contextmanager` function run as an entry: as
@@ -15892,6 +15982,7 @@ impl<'s> Interp<'s> {
                             }
                             .map(Ctl::Return)
                         }
+                        ([], [], None) => self.empty_body(&f.symbol, at),
                         ([], body, None) => self.block(&mut hook.frame, body, at),
                         (rest, body, None) => {
                             self.with_items(&mut hook.frame, rest, body, at, hook.is_async)
@@ -16964,7 +17055,7 @@ impl<'s> Interp<'s> {
                         // The text a `__str__` of the code gives.
                         None if spec.is_empty()
                             && (self.text_method(&v, false).is_some()
-                                || self.outside_exception(&v).is_some()) =>
+                                || self.exception_of_pieces(&v).is_some()) =>
                         {
                             match self.text_value(&v, false)? {
                                 Some(text) => text,
@@ -17696,6 +17787,18 @@ impl<'s> Interp<'s> {
             ));
             return Ok(None);
         }
+        if from_args && let Some((base, args)) = self.exception_of_pieces(v) {
+            return Ok(match self.exception_text(v, &base, args, repr)? {
+                Some(Value::Str(s)) => Some(s.to_string()),
+                Some(_) => {
+                    self.unknown(
+                        "the text of a value from outside the analyzed code is not known here",
+                    );
+                    None
+                }
+                None => None,
+            });
+        }
         // The generated `__repr__` reads each field.
         if let Value::Object(o) = v
             && o.kind == value::ObjectKind::Dataclass
@@ -18274,6 +18377,7 @@ impl<'s> Interp<'s> {
                     return (!fields.is_empty()).then(|| fields.iter().filter(needs).count());
                 }
             },
+            None if receiver.is_none() && target.ends_with(".__init__") => (target.to_owned(), 1),
             None if self.snap.is_method(target) => {
                 let (class, name) = target.rsplit_once('.')?;
                 let kind = index.kind_of_method(class, name)?;
@@ -20734,15 +20838,17 @@ impl<'s> Interp<'s> {
     /// taken out of it: a `__new__(cls, *args)` takes them only so.
     fn given_by_position(&self, class: &str, kwargs: &mut Vec<(String, Val)>) -> Vec<Val> {
         let enums = self.snap.enums();
-        let init = enums
-            .find_method(class, "__new__")
-            .and_then(|_| enums.find_method(class, "__init__"));
+        let init = enums.find_method(class, "__init__");
+        // Those named `(a, b, /)` have to be; the others where `__new__`
+        // gets the arguments too.
+        let all = enums.find_method(class, "__new__").is_some();
         let Some((def, _, _)) = init.and_then(|(symbol, _)| self.snap.function(&symbol)) else {
             return Vec::new();
         };
         let p = &def.parameters;
         let mut given = Vec::new();
-        for name in p.posonlyargs.iter().chain(&p.args).skip(1) {
+        let named = p.args.iter().filter(|_| all);
+        for name in p.posonlyargs.iter().chain(named).skip(1) {
             let name = name.parameter.name.as_str();
             let Some(at) = kwargs.iter().position(|(k, _)| k == name) else {
                 break;
@@ -26029,7 +26135,7 @@ impl<'s> Interp<'s> {
                             ) if spec.is_empty()
                                 && i.debug_text.is_none()
                                 && (self.text_method(&v, false).is_some()
-                                    || self.outside_exception(&v).is_some()) =>
+                                    || self.exception_of_pieces(&v).is_some()) =>
                             {
                                 match self.text_value(&v, false)? {
                                     Some(text) => text,
@@ -26037,7 +26143,7 @@ impl<'s> Interp<'s> {
                                 }
                             }
                             (Value::Object(_), ast::ConversionFlag::Repr)
-                                if spec.is_empty() && self.outside_exception(&v).is_some() =>
+                                if spec.is_empty() && self.exception_of_pieces(&v).is_some() =>
                             {
                                 match self.text_value(&v, true)? {
                                     Some(text) => {
@@ -27854,8 +27960,17 @@ impl<'s> Interp<'s> {
         {
             bound_again = None;
         }
+        // `half = partial(scale, by=2)`: the call graph only names the class
+        // of what the import makes.
+        let made_there = bound_again.is_none()
+            && (self.snap.call_targets(id))
+                .is_some_and(|t| matches!(t.as_slice(), [t] if t == "functools.partial.__call__"))
+            && dotted(&call.func)
+                .filter(|p| !shadowed(f, p[0]))
+                .and_then(|p| self.resolve_in(f, &p))
+                .is_some_and(|full| self.snap.enums().module_exprs.contains_key(&full));
         let module_value = match call.func.as_ref() {
-            Expr::Name(_) | Expr::Attribute(_) if bound_again.is_some() => true,
+            Expr::Name(_) | Expr::Attribute(_) if bound_again.is_some() || made_there => true,
             Expr::Name(_) | Expr::Attribute(_)
                 if lambda_called
                     && let Some(parts) = dotted(&call.func)
@@ -29461,6 +29576,19 @@ impl<'s> Interp<'s> {
                 if matches!(&receiver, Some((None, _))) && self.reason.is_some() {
                     return Ok(None);
                 }
+                // A name its module binds more than once (`load =
+                // lru_cache()(load)`): what it holds after the import.
+                if let Expr::Name(n) = call.func.as_ref()
+                    && !shadowed(f, n.id.as_str())
+                    && let Some(full) = self.resolve_in(f, &[n.id.as_str()])
+                {
+                    let reason = self.reason.take();
+                    if let Ok(Some(Some(held))) = self.module_value(&full, depth) {
+                        self.reason = reason;
+                        return self.call_value(&held, args, kwargs, depth + 1);
+                    }
+                    self.reason = reason;
+                }
                 return Ok(self.unknown(format!(
                     "{} possible call targets ({})",
                     many.len(),
@@ -29845,7 +29973,10 @@ impl<'s> Interp<'s> {
         let given = || args.iter().chain(kwargs.iter().map(|(_, v)| v)).flatten();
         if is_stdlib_path(self.snap, callee)
             && (changes_arguments(callee)
-                || (!keeps_arguments(callee) && given().any(|v| matches!(v, Value::Func(_)))))
+                || (!keeps_arguments(callee)
+                    && given().any(|v| {
+                        matches!(v, Value::Func(f) if !changes_nothing(&mut self.mutation, self.snap, f))
+                    })))
             && given().any(is_mutable_arg)
         {
             return Some(Ok(
@@ -31235,6 +31366,22 @@ fn kw_ints(
     names: &[&str],
 ) -> Result<Vec<Option<i64>>, Flow> {
     let mut out = vec![None; names.len()];
+    // `tzinfo=None` and `fold=0` are what a time without a zone has.
+    let of_time = names.contains(&"microsecond");
+    let args = match args {
+        [rest @ .., Value::None] if of_time && rest.len() == names.len() => rest,
+        args => args,
+    };
+    if args.len() > names.len() && !of_time {
+        return Err(value::raise(
+            "TypeError",
+            &format!(
+                "function takes at most {} arguments ({} given)",
+                names.len(),
+                args.len()
+            ),
+        ));
+    }
     if args.len() > names.len() {
         // `datetime(..., tzinfo)` and `fold` follow the int fields.
         return Err(value::unknown(
@@ -31258,7 +31405,15 @@ fn kw_ints(
         out[i] = Some(as_int(a)?);
     }
     for (k, v) in kwargs {
-        if k == "tzinfo" || k == "fold" {
+        if of_time
+            && matches!(
+                (k.as_str(), v),
+                ("tzinfo", Value::None) | ("fold", Value::Int(0))
+            )
+        {
+            continue;
+        }
+        if of_time && (k == "tzinfo" || k == "fold") {
             return Err(value::unknown(format!(
                 "{k}= (aware datetimes) is outside the simulation subset"
             )));
@@ -32222,6 +32377,20 @@ fn changes_arguments(callee: &str) -> bool {
             .is_some_and(|m| m.starts_with("readinto") || m.starts_with("recv_into"))
 }
 
+/// Whether a function is known to change none of its parameters, and nothing
+/// that outlives the call.
+fn changes_nothing(
+    mutation: &mut super::mutation::MutationCache,
+    snap: &dyn SimEnv,
+    f: &value::FuncVal,
+) -> bool {
+    f.lambda.is_none()
+        && f.captured.is_empty()
+        && f.bound.is_none()
+        && !f.is_partial()
+        && mutation.mutated_any(snap, &f.symbol) == Some(false)
+}
+
 /// Standard-library calls that do not change the containers given to them
 /// (they may read them or keep references to them).
 fn keeps_arguments(callee: &str) -> bool {
@@ -32324,6 +32493,7 @@ fn keeps_arguments(callee: &str) -> bool {
         "base64.",
         "textwrap.",
         "os.path.",
+        "argparse.",
         "itertools.",
         "difflib.",
         "struct.",

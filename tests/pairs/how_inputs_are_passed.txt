@@ -1,0 +1,124 @@
+Class methods behind decorators, positional-only parameters, and inputs that stand for any value where every made-up one fails.
+=== base m.py
+from __future__ import annotations
+from dataclasses import dataclass
+@dataclass(kw_only=True, eq=False)
+class League:
+    name: str
+    size: int
+def needs_league(function):
+    def wrap(*args, **kwargs):
+        league = None
+        for arg in args:
+            if isinstance(arg, League):
+                league = arg
+        if league is None:
+            raise ValueError(f"no league {len(args)} {sorted(kwargs)}")
+        return function(*args, **kwargs)
+    return wrap
+@needs_league
+def plain(league: League, n: int):
+    return league.name, n, 1
+@needs_league
+def with_keys(league: League, **kwargs):
+    return league.name, 1
+class Calc:
+    @classmethod
+    @needs_league
+    def of_class(cls, league: League):
+        return cls.__name__, league.name, 1
+    @needs_league
+    def of_object(self, league: League):
+        return league.name, 1
+    @staticmethod
+    @needs_league
+    def of_none(league: League):
+        return league.name, 1
+class Column:
+    def __init__(self, engine: str, kind: str, /, name: str = "x"):
+        self.engine = engine
+        self.kind = kind
+        self.name = name
+    def label(self):
+        return self.name + self.kind
+class Ident:
+    def __init__(self, *parts):
+        self.parts = parts
+class Tables:
+    def __init__(self, client):
+        self._client = client
+    def names(self):
+        for t in self._client.list_tables():
+            yield Ident(*t.full.split("."))
+def frame(graph, pos):
+    names = {"x"} | {k for e in graph.edges() for k in graph.edges[e].keys()}
+    out = []
+    for i, e in enumerate(graph.edges):
+        out.append(dict(edge=i, x=pos[e[0]]))
+    return names, out
+=== head m.py
+from __future__ import annotations
+from dataclasses import dataclass
+@dataclass(kw_only=True, eq=False)
+class League:
+    name: str
+    size: int
+def needs_league(function):
+    def wrap(*args, **kwargs):
+        league = None
+        for arg in args:
+            if isinstance(arg, League):
+                league = arg
+        if league is None:
+            raise ValueError(f"no league {len(args)} {sorted(kwargs)}")
+        return function(*args, **kwargs)
+    return wrap
+@needs_league
+def plain(league: League, n: int):
+    return league.name, n, 2
+@needs_league
+def with_keys(league: League, **kwargs):
+    return league.name, 2
+class Calc:
+    @classmethod
+    @needs_league
+    def of_class(cls, league: League):
+        return cls.__name__, league.name, 2
+    @needs_league
+    def of_object(self, league: League):
+        return league.name, 2
+    @staticmethod
+    @needs_league
+    def of_none(league: League):
+        return league.name, 2
+class Column:
+    def __init__(self, engine: str, kind: str, /, name: str = "x"):
+        self.engine = engine
+        self.kind = kind
+        self.name = name
+    def label(self):
+        return self.kind + self.name
+class Ident:
+    def __init__(self, *parts):
+        self.parts = parts
+class Tables:
+    def __init__(self, client):
+        self._client = client
+    def names(self):
+        for t in self._client.list_tables():
+            yield Ident(*t.full.replace(":", ".").split("."))
+def frame(graph, pos):
+    names = {"x"} | {k for e in graph.edges() for k in graph.edges[e].keys()}
+    out = []
+    for i, e in enumerate(graph.edges):
+        out.append(dict(edge=i, x=pos[e[0]][0]))
+    return names, out
+=== expect
+m.Calc.of_class: output_changed
+m.Calc.of_none: output_changed
+m.Calc.of_object: output_changed
+m.Column.label: same output_changed
+m.Tables.names: same outside_changed
+m.frame: same same_error outside_changed
+m.plain: output_changed
+m.with_keys: output_changed

@@ -99,7 +99,7 @@ pub(super) fn texts(
 }
 
 /// The JSON of a value made of plain ones.
-fn as_json(v: &Value) -> Option<serde_json::Value> {
+pub(super) fn as_json(v: &Value) -> Option<serde_json::Value> {
     use serde_json::Value as Json;
     Some(match v {
         Value::None => Json::Null,

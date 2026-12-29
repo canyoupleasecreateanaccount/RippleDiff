@@ -392,7 +392,9 @@ pub fn orders_differ(
     let only_a = a.iter().find(|y| !b.iter().any(|x| may_be_same(x, y)));
     let index = |o: &Order| o.how.starts_with('[');
     let shown = |o: &Order| {
-        let items = outside::fit(&o.item.to_string()).replace("[*]", "");
+        let items = outside::fit(&o.item.to_string())
+            .replace("[*]", "")
+            .replace("[*2]", "");
         if index(o) {
             return format!("{items}{}", o.how);
         }

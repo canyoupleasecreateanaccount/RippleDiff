@@ -1,5 +1,7 @@
 //! Module-level names of functions that the import binds more than once:
-//! `show = traced(show)`, a second `def show`, `show = lambda x: x`.
+//! `show = traced(show)`, a second `def show`, `show = lambda x: x`. Also
+//! other names given what a call makes of them (`load = cached(load)` with
+//! an imported `load`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -134,6 +136,23 @@ fn defined<'a>(st: &'a Stmt, out: &mut BTreeSet<&'a str>) {
     Defs(out).visit_stmt(st);
 }
 
+/// The names a statement gives what a call makes of their value so far:
+/// `load = cached(load)` after `from store import load`.
+fn made_of_itself<'a>(body: &[&'a Stmt], out: &mut BTreeSet<&'a str>) {
+    let mut so_far = BTreeSet::new();
+    for s in body {
+        if let Stmt::Assign(a) = s
+            && let [Expr::Name(n)] = a.targets.as_slice()
+            && a.value.is_call_expr()
+            && so_far.contains(n.id.as_str())
+            && used_names(&a.value).contains(n.id.as_str())
+        {
+            out.insert(n.id.as_str());
+        }
+        bound(s, &mut so_far);
+    }
+}
+
 /// `traced` of `show = traced(show)`, `traced("x")(show)`.
 fn wrapper<'a>(name: &str, value: &'a Expr) -> Option<&'a Expr> {
     let Expr::Call(c) = value else { return None };
@@ -197,6 +216,7 @@ impl Rebound {
             for s in &body {
                 defined(s, &mut defs);
             }
+            made_of_itself(&body, &mut defs);
             if defs.is_empty() {
                 continue;
             }
@@ -357,7 +377,7 @@ impl Rebound {
         self.wraps.get(symbol).map_or(&[], Vec::as_slice)
     }
 
-    /// The names of the functions of `module` bound again.
+    /// The names of `module` bound again.
     pub fn in_module<'a>(&'a self, module: &str) -> impl Iterator<Item = (&'a str, &'a [Binding])> {
         let from = format!("{module}.");
         self.names

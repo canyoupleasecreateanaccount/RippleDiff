@@ -176,6 +176,6 @@ m.m05: output_changed
 m.m06: output_changed
 m.m07: output_changed
 m.m08: output_changed
-m.m09: unknown
+m.m09: output_changed
 m.m10: output_changed
 m.m11: unknown

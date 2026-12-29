@@ -25,8 +25,8 @@ use crate::languages::python::enums::{
     EnumIndex, FieldDefault, Lit, RecordDef, RecordKind, dotted, local_aliases,
 };
 use crate::languages::python::eval::{
-    CLOCK_CALLS, ENVIRONMENT_CALLS, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS, SimEnv,
-    class_constant, environ, environment_values, is_class_of_builtins, literal_default,
+    CLOCK_CALLS, ENVIRONMENT_CALLS, SET_BEFORE, SIMULATED_CALLS, STDLIB_CALLS, STDLIB_METHODS,
+    SimEnv, class_constant, environ, environment_values, is_class_of_builtins, literal_default,
     stdlib_construct,
 };
 use crate::languages::python::privates::attribute_of;
@@ -63,6 +63,7 @@ mod places;
 pub mod ran;
 mod reach;
 mod receiver;
+mod regex_texts;
 pub mod samples;
 mod tables;
 mod unbuilt;
@@ -2113,6 +2114,8 @@ struct ObjectUse {
     /// Attributes of it that are called or read through (`client.send(x)`,
     /// `app.config.debug`): objects or methods, not plain values.
     deep: Vec<String>,
+    /// Attributes of it that are called.
+    methods: Vec<String>,
 }
 
 impl ObjectUse {
@@ -2294,6 +2297,7 @@ fn object_use(def: &StmtFunctionDef, param: &str) -> ObjectUse {
                 }
                 Expr::Call(c) => {
                     if let Some(a) = self.attr_of_param(c.func.as_ref()) {
+                        self.out.methods.push(a.to_owned());
                         if !self.out.deep.iter().any(|x| x == a) {
                             self.out.deep.push(a.to_owned());
                         }
@@ -3165,6 +3169,10 @@ fn ctor_param_usage(
 
 /// The type an attribute `param.attr` is used as, like `infer_from_usage`.
 fn infer_attribute_usage(def: &StmtFunctionDef, param: &str, attr: &str) -> Option<String> {
+    // `graph.edges()`, also where `for e in graph.edges` reads it.
+    if object_use(def, param).methods.iter().any(|a| a == attr) {
+        return None;
+    }
     // Rewrite `param.attr` reads as a plain name and reuse the name rules.
     let name = format!("__ripplediff_{param}_{attr}");
     infer_from_usage(&rename_attribute(def, param, attr, &name), &name)
@@ -6464,8 +6472,9 @@ fn explore_round(
                 });
                 let mut renamed: Vec<objects::OnlyThere> = Vec::new();
                 let (mut given, mut shared) = (Vec::new(), 0);
-                if let Some((env, symbol, d)) = ctor {
-                    let module = env.module_of(&symbol).unwrap_or_default().to_owned();
+                if let Some((env, symbol, d)) = &ctor {
+                    let (env, d) = (*env, *d);
+                    let module = env.module_of(symbol).unwrap_or_default().to_owned();
                     let p = &d.parameters;
                     let all = (p.posonlyargs.iter().chain(&p.args).skip(1)).chain(&p.kwonlyargs);
                     given.extend(all.map(|pd| (env, module.clone(), d, pd)));
@@ -6578,6 +6587,25 @@ fn explore_round(
                         }
                         args.push((pname.clone(), dims.len()));
                         dims.push((format!("{self_name}.{pname}"), "field", values));
+                    }
+                }
+                // `def __init__(self, **config)`: the keys the code reads.
+                if let Some((_, symbol, d)) = &ctor
+                    && let Some(config) = &d.parameters.kwarg
+                    && unavailable.is_none()
+                {
+                    let envs: [&dyn SimEnv; 2] = [after, before];
+                    let options = nested::of_options(&envs, symbol, &config.name.id, &lits);
+                    for (key, values) in options {
+                        let taken = |e: &&dyn SimEnv| constructor_accepts(*e, class, &key);
+                        if args.iter().all(|(n, _)| *n != key) && envs.iter().all(taken) {
+                            let values = match any_inputs {
+                                true => vec![external_input(&key)],
+                                false => values,
+                            };
+                            args.push((key.clone(), dims.len()));
+                            dims.push((format!("{self_name}.{key}"), "field", values));
+                        }
                     }
                 }
                 // A renamed parameter gets the same value under both names.
@@ -6843,10 +6871,17 @@ fn explore_round(
             if (object || !attrs.is_empty()) && (object || attrs.len() <= MAX_SYNTHESIZED_ATTRS) {
                 let mut idx = Vec::new();
                 for (attr, tag) in valued.iter().take(MAX_SYNTHESIZED_ATTRS) {
-                    let values =
-                        candidates(tag.as_deref(), &lits, MAX_VALUES_PER_STUB, &[after, before])
-                            .filter(|v| !v.is_empty())
-                            .unwrap_or_else(|| vec![Value::None]);
+                    let envs: [&dyn SimEnv; 2] = [after, before];
+                    let tag = tag.as_deref();
+                    let mut values = candidates(tag, &lits, MAX_VALUES_PER_STUB, &envs)
+                        .filter(|v| !v.is_empty());
+                    if let Some(shape) = lits.attributes.get(attr) {
+                        let most = MAX_VALUES_PER_STUB;
+                        values =
+                            nested::in_front(values, shape, tag, tag, attr, &lits, &envs, most)
+                                .map(|v| v.into_iter().take(most).collect());
+                    }
+                    let values = values.unwrap_or_else(|| vec![Value::None]);
                     idx.push((attr.clone(), dims.len()));
                     dims.push((format!("{name}.{attr}"), "field", values));
                 }
@@ -6958,6 +6993,12 @@ fn explore_round(
                 });
             }
             texts.extend(dates);
+            // Matched with regular expressions.
+            let matched = regex_texts::texts(&users, module, &[after, before]);
+            texts.extend(matched.made);
+            all.retain(
+                |v| !matches!(v, Value::Str(s) if matched.patterns.iter().any(|p| **p == **s)),
+            );
             for t in texts.into_iter().rev() {
                 all.retain(|v| !v.same(&t));
                 all.insert(0, t);
@@ -7081,6 +7122,44 @@ fn explore_round(
         }
         values.truncate(MAX_VALUES_PER_INPUT);
         dims.push((name.clone(), "input", values));
+    }
+    // `**options`, whose keys the code reads by name: none of them, all,
+    // and all but one.
+    let gathers = |env: &dyn SimEnv| {
+        let (def, ..) = env.function(entry)?;
+        Some(def.parameters.kwarg.as_ref()?.name.id.to_string())
+    };
+    if let Some(name) = gathers(after).filter(|n| gathers(before).as_ref() == Some(n)) {
+        let envs: [&dyn SimEnv; 2] = [after, before];
+        // Those that are parameters go there.
+        let named = |d: &&StmtFunctionDef| {
+            let all = d.parameters.iter_non_variadic_params();
+            all.map(|p| p.name().id.to_string()).collect::<Vec<_>>()
+        };
+        let taken: Vec<String> = entry_defs.iter().flat_map(named).collect();
+        let shape = nested::of_parameter(&envs, entry, &name).without(&taken);
+        let mut values = if any_inputs {
+            let entry = |k: &String| (Value::str(k), external_input(&format!("{name}[{k:?}]")));
+            let all: Vec<_> = shape.key_names().map(entry).collect();
+            let without = |i: usize| {
+                let mut some = all.clone();
+                some.remove(i);
+                Value::dict(some)
+            };
+            let mut values = vec![Value::dict(all.clone())];
+            values.extend((0..all.len().min(3)).map(without));
+            values
+        } else {
+            let most = MAX_VALUES_PER_INPUT;
+            nested::in_front(None, &shape, None, None, &name, &lits, &envs, most)
+                .unwrap_or_default()
+        };
+        if shape.key_names().next().is_some() && matches!(values.first(), Some(Value::Dict(_))) {
+            let none = Value::dict(Vec::new());
+            values.retain(|v| !v.same(&none));
+            values.insert(usize::from(any_inputs), none);
+            dims.push((name, "input", values));
+        }
     }
     for (name, kind, values) in &mut dims {
         let more = keys.filter(|_| matches!(*kind, "input" | "field"));
@@ -7372,13 +7451,17 @@ fn explore_round(
         dims.push((s, "stub", values));
     }
     for place in places.into_iter().flatten() {
-        let values = places::values(place, &lits, &[after, before]);
+        let envs = [after, before];
+        let values = match place.strip_suffix(SET_BEFORE) {
+            Some(place) => places::state_values(place, &lits, &envs),
+            None => places::values(place, &lits, &envs),
+        };
         if !values.is_empty() && !fixed_stubs.contains_key(place) {
             dims.push((place.clone(), "stub", values));
         }
     }
     for (question, answer) in fixed_stubs {
-        if reach::makes_raise(question) || environ::asked_in(question).is_some() {
+        if reach::is_given(question) || environ::asked_in(question).is_some() {
             dims.push((question.clone(), "stub", vec![answer.clone()]));
         }
     }
@@ -8657,7 +8740,7 @@ fn confidence(
     }) {
         (
             Confidence::Medium,
-            "the versions differ where a call outside the repository raises an exception; whether that call can raise it is not known",
+            "the versions differ where a call outside the repository, or the body of a `with`, raises an exception; whether it can is not known",
         )
     } else if case.error_changed && run.result.exception_values.is_some() {
         (

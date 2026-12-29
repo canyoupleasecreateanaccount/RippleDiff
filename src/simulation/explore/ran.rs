@@ -7,7 +7,7 @@ use ruff_text_size::TextRange;
 
 use crate::languages::python::changed_code::ChangedCode;
 use crate::languages::python::eval::SimEnv;
-use crate::model::{ChangedLines, Exploration, ExploreCase, LinesNotRun};
+use crate::model::{CaseResult, ChangedLines, Exploration, ExploreCase, LinesNotRun, RunStatus};
 use crate::simulation::funcs::ChangedMembers;
 
 /// Starts the note of an entry no case of which ran a changed line.
@@ -75,6 +75,49 @@ impl<'a> Statements<'a> {
         }
         left
     }
+
+    /// Those some cases came to that all fail there alike for an input the
+    /// code does not take (`pos[edge][0]` with a number as `pos`): what the
+    /// statement does is not shown.
+    pub(super) fn failing_in(&self, cases: &[ExploreCase]) -> [BTreeSet<u32>; 2] {
+        let mut out: [BTreeSet<u32>; 2] = Default::default();
+        if !self.own {
+            return out;
+        }
+        let known = || cases.iter().filter(|c| is_known(c));
+        for case in known().filter(|c| fails_alike(c)) {
+            for ((out, own), ran) in out.iter_mut().zip(&self.numbers).zip(&case.changed_ran) {
+                out.extend(own.iter().filter(|n| ran.contains(n)));
+            }
+        }
+        for case in known().filter(|c| !fails_alike(c)) {
+            for (out, ran) in out.iter_mut().zip(&case.changed_ran) {
+                out.retain(|n| !ran.contains(n));
+            }
+        }
+        out
+    }
+}
+
+/// Whether both versions of `case` end with an exception Python raises for
+/// a value of the wrong kind or without what is read from it.
+pub(super) fn fails_alike(case: &ExploreCase) -> bool {
+    let kind = |r: &CaseResult| {
+        let raised = r
+            .reason
+            .as_deref()
+            .filter(|_| r.status == RunStatus::Error)?;
+        let kind = raised.split(':').next()?;
+        matches!(
+            kind,
+            "TypeError" | "AttributeError" | "KeyError" | "IndexError" | "ValueError"
+        )
+        .then(|| kind.to_owned())
+    };
+    let differs = case.output_changed || case.branch_changed || case.outside_changed;
+    !differs
+        && !case.error_changed
+        && kind(&case.before).is_some_and(|b| kind(&case.after) == Some(b))
 }
 
 pub(super) fn is_known(case: &ExploreCase) -> bool {

@@ -1,0 +1,84 @@
+Loops in which a later item does what the first one cannot.
+=== base m.py
+import csv
+def after_mark(rows):
+    out = []
+    active = False
+    for line in rows.lines():
+        if active:
+            out.append(line[5:10])
+        elif line.mark == "#":
+            active = True
+    return out
+def between(rows):
+    last = None
+    out = []
+    for row in rows.all():
+        if last is not None:
+            out.append(row.start - last.end)
+        last = row
+    return out
+def from_file(path):
+    with open(path) as f:
+        head = None
+        for line in f:
+            if head is None:
+                head = line
+            else:
+                return head, line, 1
+    return None
+def pairs(client):
+    a, b = client.pair()
+    return a, b, 1
+def both(client):
+    a, b = list(client.names())
+    return a, b, 1
+def none(client):
+    for x in client.names():
+        return x
+    return 1
+=== head m.py
+import csv
+def after_mark(rows):
+    out = []
+    active = False
+    for line in rows.lines():
+        if active:
+            out.append(line[5:11])
+        elif line.mark == "#":
+            active = True
+    return out
+def between(rows):
+    last = None
+    out = []
+    for row in rows.all():
+        if last is not None:
+            out.append(last.end - row.start)
+        last = row
+    return out
+def from_file(path):
+    with open(path) as f:
+        head = None
+        for line in f:
+            if head is None:
+                head = line
+            else:
+                return head, line, 2
+    return None
+def pairs(client):
+    a, b = client.pair()
+    return a, b, 2
+def both(client):
+    a, b = list(client.names())
+    return a, b, 2
+def none(client):
+    for x in client.names():
+        return x
+    return 2
+=== expect
+m.after_mark: same outside_changed
+m.between: same outside_changed
+m.both: same_error output_changed
+m.from_file: same output_changed
+m.none: same output_changed
+m.pairs: output_changed

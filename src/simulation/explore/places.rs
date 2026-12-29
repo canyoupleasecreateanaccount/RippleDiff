@@ -8,17 +8,17 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
-use ruff_python_ast::visitor::{Visitor, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, ExprContext, Stmt, StmtFunctionDef};
 
 use super::{
-    Literals, annotation_type, exception_of, held_candidates, objects, outside_stub, push,
-    receiver, telling,
+    Literals, MethodKind, annotation_type, exception_of, held_candidates, method_kind, objects,
+    outside_stub, push, receiver, telling,
 };
 use crate::languages::python::enums::dotted;
-use crate::languages::python::eval::{OUTSIDE_BASE_MISUSE, SimEnv, literal_default};
-use crate::languages::python::value::{NewVal, Value};
-use crate::model::{CaseResult, Exploration, ExploreCase, RunStatus, SideRun};
+use crate::languages::python::eval::{OUTSIDE_BASE_MISUSE, SET_BEFORE, SimEnv, literal_default};
+use crate::languages::python::value::{NewVal, Value, is_synthesized};
+use crate::model::{CaseResult, Exploration, ExploreCase, NodeKind, RunStatus, SideRun};
 
 /// Rounds that give values to more places.
 pub(super) const ROUNDS: usize = 4;
@@ -122,7 +122,8 @@ pub(super) fn wanted(
             || of_another_base(envs, p)
     });
     places.append(&mut lacking);
-    places.retain(|p| !given.contains(p));
+    let is_given = |p: &str| given.contains(p) || given.contains(&format!("{p}{SET_BEFORE}"));
+    places.retain(|p| !is_given(p));
     // `init(request)` sets this one and others: without them the function
     // only gets to the next that is missing.
     let mut together = BTreeSet::new();
@@ -132,10 +133,198 @@ pub(super) fn wanted(
             together.extend(set_with(*env, place, &reads));
         }
     });
-    let new = |p: &String| !given.contains(p) && !places.contains(p);
+    let new = |p: &String| !is_given(p) && !places.contains(p);
     let together: Vec<String> = together.into_iter().filter(new).collect();
     let room = MOST.saturating_sub(given.len());
     places.into_iter().chain(together).take(room).collect()
+}
+
+/// The attributes and names of modules `entry` reads (or, unless `own`, any
+/// of the code it runs reads from the same object) that need not hold what
+/// a constructor or the module leaves there: another function sets them, or
+/// they start empty and others fill them (`self.items = []`).
+pub(super) fn state(entry: &str, envs: &[&dyn SimEnv], own: bool) -> BTreeSet<String> {
+    // What the entry itself reads first: there is room for a few.
+    let mut out: Vec<String> = Vec::new();
+    for env in envs {
+        let Some((def, ..)) = env.function(entry) else {
+            continue;
+        };
+        if let Some(MethodKind::Instance(class)) = method_kind(*env, entry) {
+            let read = match own {
+                true => (receiver::field_accesses(def, ExprContext::Load).unwrap_or_default())
+                    .into_keys()
+                    .collect(),
+                false => READS.with(|r| r.borrow().clone()),
+            };
+            let places = read.into_iter().map(|name| format!("{class}.{name}"));
+            out.extend(places.filter(|place| changes(*env, place)));
+        }
+        let functions = match own {
+            true => vec![entry.to_owned()],
+            false => reached(*env, entry),
+        };
+        for function in functions {
+            let (Some((def, ..)), Some(module)) =
+                (env.function(&function), env.module_of(&function))
+            else {
+                continue;
+            };
+            let mut names = Names::default();
+            names.visit_body(&def.body);
+            for name in names.read.difference(&names.bound) {
+                let full = env.enums().resolve(module, &[name]);
+                let full = full.unwrap_or_else(|| format!("{module}.{name}"));
+                if changes_in_module(*env, &full) {
+                    out.push(full);
+                } else if let Some(object) = env.enums().module_objects.get(&full) {
+                    // `registry = Registry()`, filled by `register`.
+                    out.extend(filled_by_others(*env, &object.class));
+                }
+            }
+        }
+    }
+    let mut places = BTreeSet::new();
+    for place in out {
+        if places.len() < MOST {
+            places.insert(format!("{place}{SET_BEFORE}"));
+        }
+    }
+    places
+}
+
+/// `entry` and the functions it calls, nearest first.
+fn reached(env: &dyn SimEnv, entry: &str) -> Vec<String> {
+    const LOOKED_AT: usize = 40;
+    let mut all = vec![entry.to_owned()];
+    let mut at = 0;
+    while at < all.len() && all.len() < LOOKED_AT {
+        let calls = env.flow().nodes_of(&all[at]);
+        let calls: Vec<&String> = calls
+            .filter(|(_, n)| n.kind == NodeKind::Callsite)
+            .flat_map(|(id, _)| env.call_targets(id).into_iter().flatten())
+            .collect();
+        for target in calls {
+            if env.function(target).is_some() && !all.contains(target) {
+                all.push(target.clone());
+            }
+        }
+        at += 1;
+    }
+    all
+}
+
+/// The attributes the constructor of `class` leaves to other code to fill.
+fn filled_by_others(env: &dyn SimEnv, class: &str) -> Vec<String> {
+    let init = env.enums().find_method(class, "__init__");
+    let def = init.and_then(|(symbol, _)| env.function(&symbol));
+    let set = def.and_then(|(def, ..)| receiver::field_accesses(def, ExprContext::Store));
+    (set.unwrap_or_default().into_keys())
+        .map(|name| format!("{class}.{name}"))
+        .filter(|place| changes(env, place))
+        .collect()
+}
+
+/// Whether the attribute `place` may hold something else by the time
+/// `entry` is called than what the constructor gave it, or is there only
+/// when code outside sets it.
+fn changes(env: &dyn SimEnv, place: &str) -> bool {
+    let Some((class, name)) = place.rsplit_once('.') else {
+        return false;
+    };
+    if name.starts_with("__") || env.enums().find_method(class, name).is_some() {
+        return false;
+    }
+    let all = all_stores(env, place);
+    if all.is_empty() {
+        return !objects::has_attribute(env, class, name);
+    }
+    all.iter().any(|s| {
+        let constructs = s.function.is_some_and(|f| {
+            matches!(f.name.id.as_str(), "__init__" | "__new__" | "__post_init__")
+        });
+        match constructs {
+            true => s.value.is_some_and(is_empty),
+            // The entry too: it may have been called before.
+            false => true,
+        }
+    })
+}
+
+/// The same of the name `full` of a module.
+fn changes_in_module(env: &dyn SimEnv, full: &str) -> bool {
+    let Some((owner, name)) = full.rsplit_once('.') else {
+        return false;
+    };
+    let Some(parsed) = env.parsed_module(owner) else {
+        return false;
+    };
+    let mut starts = Vec::new();
+    let is_place = |target: &Expr| matches!(target, Expr::Name(n) if n.id.as_str() == name);
+    Stores::find(&parsed.ast.body, owner, None, &is_place, &mut starts);
+    !starts.is_empty()
+        && (starts.iter().any(|s| s.value.is_some_and(is_empty))
+            || all_stores(env, full).iter().any(|s| s.function.is_some()))
+}
+
+/// `[]`, `{}`, `dict()`, `defaultdict(list)`: a container others fill.
+fn is_empty(value: &Expr) -> bool {
+    match value {
+        Expr::List(l) => l.elts.is_empty(),
+        Expr::Dict(d) => d.items.is_empty(),
+        Expr::Call(c) => {
+            let name = dotted(&c.func).and_then(|parts| parts.last().copied());
+            match name {
+                Some("list" | "dict" | "set" | "deque" | "OrderedDict" | "Counter") => {
+                    c.arguments.args.is_empty()
+                }
+                Some("defaultdict") => c.arguments.args.len() <= 1,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The names a function reads, and those it binds itself.
+#[derive(Default)]
+struct Names {
+    read: BTreeSet<String>,
+    bound: BTreeSet<String>,
+}
+
+impl<'e> Visitor<'e> for Names {
+    fn visit_expr(&mut self, expr: &'e Expr) {
+        if let Expr::Name(n) = expr {
+            let names = match n.ctx {
+                ExprContext::Load => &mut self.read,
+                _ => &mut self.bound,
+            };
+            names.insert(n.id.to_string());
+        }
+        walk_expr(self, expr);
+    }
+}
+
+/// The values to try for a place of [`state`].
+pub(super) fn state_values(place: &str, lits: &Literals, envs: &[&dyn SimEnv]) -> Vec<Value> {
+    let mut out = values(place, lits, envs);
+    out.retain(|v| !matches!(v, Value::None));
+    let finite = |v: &Value| matches!(v, Value::Bool(_) | Value::Enum(_));
+    if (out.is_empty() || !out.iter().all(finite)) && !out.iter().any(is_outside_stub) {
+        out.insert(0, outside_stub(&label(place)));
+    }
+    out
+}
+
+fn is_outside_stub(v: &Value) -> bool {
+    matches!(v, Value::Object(o) if is_synthesized(&o.class))
+}
+
+/// `Queue.items` of `pkg.models.Queue.items`.
+fn label(place: &str) -> String {
+    let (owner, name) = place.rsplit_once('.').unwrap_or(("", place));
+    format!("{}.{name}", owner.rsplit('.').next().unwrap_or(owner))
 }
 
 /// The attributes in `reads` that the methods which set `place` set too, and
@@ -429,8 +618,6 @@ fn annotated(env: &dyn SimEnv, place: &str) -> Option<String> {
 
 /// The values to try for a place.
 pub(super) fn values(place: &str, lits: &Literals, envs: &[&dyn SimEnv]) -> Vec<Value> {
-    let (owner, name) = place.rsplit_once('.').unwrap_or(("", place));
-    let label = format!("{}.{name}", owner.rsplit('.').next().unwrap_or(owner));
     let mut out = Vec::new();
     let mut plain = Vec::new();
     let mut of_type = |ty: &str| {
@@ -464,7 +651,7 @@ pub(super) fn values(place: &str, lits: &Literals, envs: &[&dyn SimEnv]) -> Vec<
     // several literals.
     if outside || out.is_empty() && plain.is_empty() {
         let at = out.len().min(1);
-        out.insert(at, outside_stub(&label));
+        out.insert(at, outside_stub(&label(place)));
     }
     for v in plain {
         push(&mut out, v);

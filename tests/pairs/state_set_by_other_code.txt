@@ -1,0 +1,178 @@
+Attributes and module names that other code sets before the function runs.
+=== base m.py
+import time
+import requests
+WAITING = {}
+SERVICES = {}
+_session = None
+def connect(url):
+    global _session
+    _session = requests.Session()
+def session():
+    if _session is None:
+        raise RuntimeError("not connected")
+    return _session
+def enqueue(room, song):
+    WAITING.setdefault(room, []).append(song)
+def add_service(name, service):
+    SERVICES[name] = service
+class Heater:
+    def __init__(self, name):
+        self.name = name
+        self._mode = None
+        self._items = []
+        self._since = time.time()
+        self.limit = 5
+    def update(self, client):
+        self._mode = client.mode()
+    def add(self, x):
+        self._items.append(x)
+    def reset(self):
+        self._since = time.time()
+    def preset(self):
+        if self._mode is None:
+            return None
+        if self._mode == "eco":
+            return "away"
+        return self._mode
+    def total(self):
+        n = 0
+        for x in self._items:
+            n += x.size
+        return n
+    def tick(self):
+        if time.time() - self._since > 60:
+            return "late"
+        return "fine"
+    def constant(self):
+        if self.limit > 7:
+            return 1
+        return 2
+class Order:
+    def body(self):
+        fields = [f"11={self.ident}"]
+        fields.append(f"55={self.symbol}")
+        return "|".join(fields)
+class Registry:
+    def __init__(self):
+        self._fields = {}
+    def register(self, name, value):
+        self._fields[name] = value
+    def fields(self, name):
+        return self._fields[name]["fields"]
+registry = Registry()
+def skip(room):
+    if room not in WAITING:
+        return 0
+    songs = WAITING[room]
+    if len(songs) == 1:
+        WAITING.pop(room)
+        return 1
+    return songs[1]
+def fetch(url):
+    if _session is None:
+        raise RuntimeError("not connected")
+    return _session.get(url)
+def apply(request):
+    m = session()
+    return m.put(request.id)
+def display(entry):
+    fields = registry.fields(entry.kind)
+    return fields[0], entry.id
+def find(doc):
+    s = SERVICES["ingest"]
+    return s.find(doc)
+=== head m.py
+import time
+import requests
+WAITING = {}
+SERVICES = {}
+_session = None
+def connect(url):
+    global _session
+    _session = requests.Session()
+def session():
+    if _session is None:
+        raise RuntimeError("not connected")
+    return _session
+def enqueue(room, song):
+    WAITING.setdefault(room, []).append(song)
+def add_service(name, service):
+    SERVICES[name] = service
+class Heater:
+    def __init__(self, name):
+        self.name = name
+        self._mode = None
+        self._items = []
+        self._since = time.time()
+        self.limit = 5
+    def update(self, client):
+        self._mode = client.mode()
+    def add(self, x):
+        self._items.append(x)
+    def reset(self):
+        self._since = time.time()
+    def preset(self):
+        if self._mode is None:
+            return None
+        if self._mode == "eco":
+            return "home"
+        return self._mode
+    def total(self):
+        n = 0
+        for x in self._items:
+            n += x.size + 1
+        return n
+    def tick(self):
+        if time.time() - self._since > 60:
+            return "too late"
+        return "fine"
+    def constant(self):
+        if self.limit > 7:
+            return 3
+        return 2
+class Order:
+    def body(self):
+        fields = [f"11={self.ident}"]
+        fields.append(f"54={self.symbol}")
+        return "|".join(fields)
+class Registry:
+    def __init__(self):
+        self._fields = {}
+    def register(self, name, value):
+        self._fields[name] = value
+    def fields(self, name):
+        return self._fields[name]["fields"]
+registry = Registry()
+def skip(room):
+    if room not in WAITING:
+        return 0
+    songs = WAITING[room]
+    if len(songs) == 1:
+        WAITING.pop(room)
+        return 2
+    return songs[1]
+def fetch(url):
+    if _session is None:
+        raise RuntimeError("not connected")
+    return _session.post(url)
+def apply(request):
+    m = session()
+    return m.put(request.id, wait=True)
+def display(entry):
+    fields = registry.fields(entry.kind)
+    return entry.id, fields[0]
+def find(doc):
+    s = SERVICES["ingest"]
+    return s.find_one(doc)
+=== expect
+m.Heater.constant: same
+m.Heater.preset: same output_changed
+m.Heater.tick: same output_changed
+m.Heater.total: same output_changed
+m.Order.body: same_error output_changed
+m.apply: same_error outside_changed
+m.display: same_error outside_changed
+m.fetch: same_error outside_changed
+m.find: same_error outside_changed
+m.skip: same output_changed

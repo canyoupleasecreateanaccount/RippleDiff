@@ -33,5 +33,5 @@ def both(row):
     return row["a"].label
 === expect
 m.tidy: same output_changed
-m.width: same_error output_changed
+m.width: output_changed
 m.both: same_error outside_changed

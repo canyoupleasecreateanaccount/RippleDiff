@@ -26,7 +26,7 @@ pub struct Order {
 /// Whether the value holds an item that stands for all of its kind.
 fn stands_for_all(v: &Value) -> bool {
     (value::held_externals(v).iter()).any(|v| match v {
-        Value::Object(o) => value::placeholder_label(&o.class).contains("[*]"),
+        Value::Object(o) => value::placeholder_label(&o.class).contains("[*"),
         _ => false,
     })
 }

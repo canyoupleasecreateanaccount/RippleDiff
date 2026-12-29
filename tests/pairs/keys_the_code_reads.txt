@@ -1,0 +1,128 @@
+Keys the code reads from `**kwargs`, from options and from JSON texts, at the top and in nested values.
+=== base m.py
+import json
+class Talk:
+    def __init__(self, proxy):
+        self.state = {}
+        self.state = proxy.get_json()
+class Hub:
+    def __init__(self, talk: Talk, proxy: str = None):
+        self.client = talk.state["client"]
+        self.talk = talk.state["talk"]
+        self.session = 900
+class Feed:
+    def __init__(self, config):
+        self._c = config
+        self._prefix = self._c.get("prefix", None) or ""
+        self._client = None
+    def open(self):
+        self._client = [self._c["client"]]
+        auth = self._c.get("auth")
+        if auth is None or auth.get("type") == "none":
+            return "no"
+        return auth["user"]
+class Spread:
+    def __init__(self, **config):
+        self._c = config
+        self._client = None
+    def open(self):
+        self._client = [self._c["client-id"]]
+        return self._client, 1
+def record(name, **params):
+    if "query" in params:
+        query = json.loads(params["query"])
+    else:
+        query = ["a", "b"]
+    if "exclude" in params:
+        for field in json.loads(params["exclude"]):
+            if field in query:
+                query.remove(field)
+                query.append(1)
+    return query
+def options(name, **kw):
+    level = kw.get("level", 3)
+    if kw.pop("quiet", False):
+        return level
+    return name
+def texts(settings):
+    return settings.names["old"]
+def rows(table):
+    out = {}
+    for key in table:
+        i = table[key]
+        row = {"state": i[6].lower()}
+        if i[6] == "Up":
+            row["speed"] = int(i[3])
+        out[key] = row
+    return out
+def body(event):
+    data = json.loads(event["body"])
+    return data["name"], 1
+=== head m.py
+import json
+class Talk:
+    def __init__(self, proxy):
+        self.state = {}
+        self.state = proxy.get_json()
+class Hub:
+    def __init__(self, talk: Talk, proxy: str = None):
+        self.client = talk.state["client"]
+        self.talk = talk.state["talk"]
+        self.session = 901
+class Feed:
+    def __init__(self, config):
+        self._c = config
+        self._prefix = self._c.get("prefix", None) or ""
+        self._client = None
+    def open(self):
+        self._client = [self._c["client"]]
+        auth = self._c.get("auth")
+        if auth is None or auth.get("type") == "none":
+            return "no"
+        return auth["user"], auth["password"]
+class Spread:
+    def __init__(self, **config):
+        self._c = config
+        self._client = None
+    def open(self):
+        self._client = [self._c["client-id"]]
+        return self._client, 2
+def record(name, **params):
+    if "query" in params:
+        query = json.loads(params["query"])
+    else:
+        query = ["a", "b"]
+    if "exclude" in params:
+        for field in json.loads(params["exclude"]):
+            if field in query:
+                query.remove(field)
+                query.append(2)
+    return query
+def options(name, **kw):
+    level = kw.get("level", 3)
+    if kw.pop("quiet", False):
+        return level + 1
+    return name
+def texts(settings):
+    return settings.names["new"]
+def rows(table):
+    out = {}
+    for key in table:
+        i = table[key]
+        row = {"state": i[6].lower()}
+        if i[6] == "Up":
+            row["speed"] = int(i[3]) * 1024
+        out[key] = row
+    return out
+def body(event):
+    data = json.loads(event["body"])
+    return data["name"], 2
+=== expect
+m.Feed.open: same same_error output_changed
+m.Hub.__init__: same_error output_changed
+m.Spread.open: output_changed
+m.body: same_error output_changed
+m.options: same output_changed
+m.record: same output_changed
+m.rows: same same_error output_changed
+m.texts: same_error output_changed branch_changed error_changed

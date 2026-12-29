@@ -1,0 +1,94 @@
+Buffers of outside bytes.
+=== base m.py
+import io
+
+import PIL
+from PIL import Image
+
+
+def size(image):
+    w, h = Image.open(io.BytesIO(bytearray(image))).size
+    return w, h, 1
+
+
+def ba(image):
+    return bytearray(image), 1
+
+
+def bb(n: bytes):
+    b = bytearray(n)
+    b.append(3)
+    return bytes(b), len(b), 1
+
+
+def got(r):
+    data = r.read()
+    b = bytearray(data)
+    return PIL.open(io.BytesIO(b)), bytes(b), 1
+
+
+def grown(r):
+    b = bytearray()
+    while True:
+        part = r.recv(10)
+        if not part:
+            break
+        b += part
+    return bytes(b), 1
+
+
+def ext(r):
+    b = bytearray()
+    b.extend(r.recv(4))
+    b.append(1)
+    return len(b), 1
+=== head m.py
+import io
+
+import PIL
+from PIL import Image
+
+
+def size(image):
+    w, h = Image.open(io.BytesIO(bytearray(image))).size
+    return w, h, 2
+
+
+def ba(image):
+    return bytearray(image), 2
+
+
+def bb(n: bytes):
+    b = bytearray(n)
+    b.append(3)
+    return bytes(b), len(b), 2
+
+
+def got(r):
+    data = r.read()
+    b = bytearray(data)
+    return PIL.open(io.BytesIO(b)), bytes(b), 2
+
+
+def grown(r):
+    b = bytearray()
+    while True:
+        part = r.recv(10)
+        if not part:
+            break
+        b += part
+    return bytes(b), 2
+
+
+def ext(r):
+    b = bytearray()
+    b.extend(r.recv(4))
+    b.append(1)
+    return len(b), 2
+=== expect
+m.ba: same_error output_changed
+m.bb: output_changed
+m.ext: unknown
+m.got: output_changed
+m.grown: output_changed unknown
+m.size: same_error output_changed

@@ -154,6 +154,13 @@ class getset_descriptor:
         setattr(obj, self.__name__, value)
 
 
+class member_descriptor(getset_descriptor):
+    """`C.__dict__["x"]` where `x` is in `C.__slots__`."""
+
+    def __repr__(self):
+        return f"<member {self.__name__!r} of {self._owner!r} objects>"
+
+
 class classmethod_descriptor:
     """`object.__dict__["__init_subclass__"]`."""
 

@@ -800,6 +800,11 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
                 // Protocols that int/float satisfy.
                 "SupportsInt" | "SupportsIndex" => "int".to_owned(),
                 "SupportsFloat" => "float".to_owned(),
+                "Hashable" => "?".to_owned(),
+                "AnyStr" => "str".to_owned(),
+                // A type parameter of the function or its class
+                // (`def first[T](xs: list[T]) -> T`).
+                other if parts.len() == 1 && is_type_parameter(other) => "?".to_owned(),
                 other => other.to_owned(),
             },
         }
@@ -982,6 +987,13 @@ fn annotation_type(env: &dyn SimEnv, module: &str, expr: Option<&Expr>) -> Optio
         },
         _ => "?".into(),
     })
+}
+
+/// Whether a name that nothing binds is written as type parameters are:
+/// one capital letter, with or without a number.
+fn is_type_parameter(name: &str) -> bool {
+    let rest = name.strip_prefix(|c: char| c.is_ascii_uppercase());
+    rest.is_some_and(|r| r.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// What `type[...]` takes: `type:<class>`, or `type:` when the class is not
@@ -5480,10 +5492,15 @@ const MAX_UNKNOWN_STUBS: usize = 4;
 fn same_unknown_reason(cases: &[ExploreCase]) -> Option<String> {
     /// The rule alone, without the names that differ in this case.
     fn rule(reason: &str) -> &str {
-        [DIFFERENT_CALLS, DIFFERENT_VALUES, DIFFERENT_QUESTIONS]
-            .into_iter()
-            .find(|r| reason.starts_with(r))
-            .unwrap_or(reason)
+        [
+            DIFFERENT_CALLS,
+            MADE_UP_RESULTS,
+            DIFFERENT_VALUES,
+            DIFFERENT_QUESTIONS,
+        ]
+        .into_iter()
+        .find(|r| reason.starts_with(r))
+        .unwrap_or(reason)
     }
     if cases.len() < EARLY_STOP_CASES || cases.iter().any(|c| !c.unknown || gives_functions(c)) {
         return None;
@@ -8155,7 +8172,10 @@ fn explore_round(
             && outcomes_compare
             && match (run.before.status, run.after.status) {
                 (RunStatus::Error, RunStatus::Error) => {
-                    other_exception || exc_type(&run.before.reason) != exc_type(&run.after.reason)
+                    other_exception
+                        || run.result.raised_apart.unwrap_or_else(|| {
+                            exc_type(&run.before.reason) != exc_type(&run.after.reason)
+                        })
                 }
                 (RunStatus::Error, _) | (_, RunStatus::Error) => true,
                 _ => false,
@@ -8197,18 +8217,20 @@ fn explore_round(
         let module = after.module_of(entry).or_else(|| before.module_of(entry));
         // Both versions ran to the end, and what they use of the code
         // outside the repository surely differs.
+        // A stub may stand for a function of the analyzed code that the run
+        // could not follow: what it does is not known.
+        let own = |f: &&String| before.function(f).is_some() || after.function(f).is_some();
         let outside_change = (unknown
             && !(stub_guess || input_guess || both_reject)
             && !side_unknown(&run.before)
             && !side_unknown(&run.after))
         .then(|| {
             if unpaired_stubs {
-                // A stub may stand for a function of the analyzed code that
-                // the run could not follow: what it does is not known.
-                let own = |f: &String| before.function(f).is_some() || after.function(f).is_some();
-                (!used_before.symmetric_difference(&used_after).any(own))
-                    .then(|| outside_sides("calls", &used_before, &used_after))
-                    .flatten()
+                (!used_before
+                    .symmetric_difference(&used_after)
+                    .any(|f| own(&f)))
+                .then(|| outside_sides("calls", &used_before, &used_after))
+                .flatten()
             } else if unpaired_questions && (replaced || !renamed) {
                 outside_sides("decides on", &keys_before, &keys_after)
             } else if unpaired_questions {
@@ -8240,6 +8262,12 @@ fn explore_round(
                 } else if both_reject {
                     BOTH_REJECT
                 } else if unpaired_stubs {
+                    let of_code = |used: &BTreeSet<String>| used.iter().filter(own).cloned().collect();
+                    let made_up: [BTreeSet<String>; 2] = [&used_before, &used_after].map(of_code);
+                    if made_up[0] != made_up[1] {
+                        let differ = only_in_one(&made_up[0], &made_up[1]);
+                        return format!("{MADE_UP_RESULTS} ({differ})");
+                    }
                     return format!("{DIFFERENT_CALLS} ({})", only_in_one(&used_before, &used_after));
                 } else if unpaired_questions && (replaced || renamed) {
                     let differ = if replaced {
@@ -9182,6 +9210,7 @@ fn settled_values(
 }
 
 const DIFFERENT_CALLS: &str = "the versions call different functions outside the analyzed code, so generated stub values do not fit both";
+const MADE_UP_RESULTS: &str = "the versions call different functions that the run could not follow to their end, so the results it made up for them do not fit both";
 const DIFFERENT_VALUES: &str =
     "the versions ask about different values from outside the analyzed code";
 const DIFFERENT_QUESTIONS: &str =

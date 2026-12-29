@@ -1,0 +1,251 @@
+Exceptions of the standard library, held in attributes and lists, with spread arguments.
+=== base m.py
+import json
+import subprocess
+from argparse import ArgumentTypeError
+from subprocess import CalledProcessError
+from fastapi import HTTPException
+from lib.errors import Failed, Other
+from lib.stars import *
+
+
+def process(a: int):
+    raise subprocess.CalledProcessError(1, "x")
+
+
+def keywords(a: int):
+    raise CalledProcessError(returncode=1, cmd="x")
+
+
+def decode(a: int):
+    raise json.JSONDecodeError("x", "doc", 1)
+
+
+def one(a: int):
+    raise ArgumentTypeError("x1")
+
+
+def kind(a: int):
+    try:
+        raise Failed("x")
+    except (Failed, Other) as e:
+        if isinstance(e, Failed):
+            return "failed", 1
+        return "other", 1
+
+
+def other_kind(a: int):
+    try:
+        raise Other("x")
+    except (Failed, Other) as e:
+        return type(e) is Other, isinstance(e, Exception), isinstance(e, ValueError), 1
+
+
+def status(a: int):
+    try:
+        raise HTTPException(status_code=404, detail="no")
+    except HTTPException as e:
+        if e.status_code == 404:
+            return e.detail, str(e), e.headers, 1
+        raise
+
+
+def phrase(a: int):
+    try:
+        raise HTTPException(404)
+    except HTTPException as e:
+        return e.detail, 1
+
+
+def star(a: int):
+    raise Starred("x", 1)
+
+
+def never(a: int):
+    err = Failed("x")
+    if err:
+        return err is None, 1
+    return "empty"
+
+
+def chain(a: int, other):
+    try:
+        other.run()
+    except Exception as e:
+        raise Failed("x", code=1) from e
+
+
+class Api:
+    def __init__(self, client):
+        self.client = client
+        self.error = None
+
+    def go(self, a: int):
+        raise self.client.exceptions.NotFound("x", 1)
+
+    def keep(self, a: int):
+        self.error = Failed("x", 1)
+        raise self.error
+
+    def none(self, a: int):
+        raise self.error
+
+    def listed(self, a: int):
+        errors = [ValueError("a"), KeyError("b")]
+        raise errors[1 - 1]
+
+    def either(self, a: int):
+        err = None
+        raise err or ValueError("1")
+
+    def spread(self, a: int, args: tuple):
+        raise Failed(*args, **{"code": 1})
+
+
+def stopped(a: int):
+    try:
+        raise subprocess.CalledProcessError(1, "x")
+    except subprocess.CalledProcessError as e:
+        return e.returncode
+
+
+def timed_out(a: int):
+    try:
+        raise subprocess.TimeoutExpired("x", timeout=3)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "failed", isinstance(e, subprocess.TimeoutExpired), 1
+=== head m.py
+import json
+import subprocess
+from argparse import ArgumentTypeError
+from subprocess import CalledProcessError
+from fastapi import HTTPException
+from lib.errors import Failed, Other
+from lib.stars import *
+
+
+def process(a: int):
+    raise subprocess.CalledProcessError(2, "x")
+
+
+def keywords(a: int):
+    raise CalledProcessError(returncode=2, cmd="x")
+
+
+def decode(a: int):
+    raise json.JSONDecodeError("x", "doc", 2)
+
+
+def one(a: int):
+    raise ArgumentTypeError("x2")
+
+
+def kind(a: int):
+    try:
+        raise Failed("x")
+    except (Failed, Other) as e:
+        if isinstance(e, Failed):
+            return "failed", 2
+        return "other", 2
+
+
+def other_kind(a: int):
+    try:
+        raise Other("x")
+    except (Failed, Other) as e:
+        return type(e) is Other, isinstance(e, Exception), isinstance(e, ValueError), 2
+
+
+def status(a: int):
+    try:
+        raise HTTPException(status_code=404, detail="no")
+    except HTTPException as e:
+        if e.status_code == 404:
+            return e.detail, str(e), e.headers, 2
+        raise
+
+
+def phrase(a: int):
+    try:
+        raise HTTPException(404)
+    except HTTPException as e:
+        return e.detail, 2
+
+
+def star(a: int):
+    raise Starred("x", 2)
+
+
+def never(a: int):
+    err = Failed("x")
+    if err:
+        return err is None, 2
+    return "empty"
+
+
+def chain(a: int, other):
+    try:
+        other.run()
+    except Exception as e:
+        raise Failed("x", code=2) from e
+
+
+class Api:
+    def __init__(self, client):
+        self.client = client
+        self.error = None
+
+    def go(self, a: int):
+        raise self.client.exceptions.NotFound("x", 2)
+
+    def keep(self, a: int):
+        self.error = Failed("x", 2)
+        raise self.error
+
+    def none(self, a: int):
+        raise self.error
+
+    def listed(self, a: int):
+        errors = [ValueError("a"), KeyError("b")]
+        raise errors[2 - 1]
+
+    def either(self, a: int):
+        err = None
+        raise err or ValueError("2")
+
+    def spread(self, a: int, args: tuple):
+        raise Failed(*args, **{"code": 2})
+
+
+def stopped(a: int):
+    try:
+        raise subprocess.CalledProcessError(2, "x")
+    except subprocess.CalledProcessError as e:
+        return e.returncode
+
+
+def timed_out(a: int):
+    try:
+        raise subprocess.TimeoutExpired("x", timeout=3)
+    except (OSError, subprocess.SubprocessError) as e:
+        return "failed", isinstance(e, subprocess.TimeoutExpired), 2
+=== expect
+m.Api.either: error_changed
+m.Api.go: same_error
+m.Api.keep: outside_changed
+m.Api.listed: error_changed
+m.Api.none: same_error
+m.Api.spread: error_changed
+m.chain: same error_changed
+m.decode: error_changed
+m.keywords: error_changed
+m.kind: output_changed
+m.never: same output_changed
+m.one: same_error
+m.other_kind: output_changed
+m.phrase: output_changed
+m.process: error_changed
+m.star: same_error
+m.status: same_error output_changed
+m.stopped: output_changed
+m.timed_out: output_changed

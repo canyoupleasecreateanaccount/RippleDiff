@@ -354,8 +354,8 @@ pub struct EnumIndex {
     #[serde(default)]
     pub type_aliases: BTreeMap<String, String>,
     /// Type aliases bound only for type checkers (`if TYPE_CHECKING: Word
-    /// = Annotated[str, ...]`, a class at run time): annotations mean
-    /// them, for exploration.
+    /// = Annotated[str, ...]`, a class at run time) and type variables by
+    /// what they stand for: annotations mean them, for exploration.
     #[serde(default)]
     pub annotation_aliases: BTreeMap<String, String>,
     #[serde(default)]
@@ -2760,6 +2760,25 @@ fn environment_bindings(
         .collect()
 }
 
+/// What annotations that name a type variable (`T = TypeVar("T", ...)`)
+/// mean: its bound, one of the types it lists, or anything.
+fn type_variable(value: &Expr, text_of: impl Fn(&Expr) -> String) -> Option<String> {
+    let Expr::Call(c) = value else { return None };
+    if dotted(&c.func)?.last() != Some(&"TypeVar") {
+        return None;
+    }
+    let bound = c.arguments.keywords.iter();
+    let mut bound = bound.filter(|k| k.arg.as_ref().is_some_and(|a| a.id.as_str() == "bound"));
+    Some(match (bound.next(), c.arguments.args.get(1..)) {
+        (Some(k), _) => text_of(&k.value),
+        (None, Some(of)) if !of.is_empty() => {
+            let of: Vec<String> = of.iter().map(text_of).collect();
+            format!("Union[{}]", of.join(", "))
+        }
+        _ => "Any".to_owned(),
+    })
+}
+
 /// The names a class defined inside functions may read from them.
 #[derive(Clone, Default)]
 struct LocalScope {
@@ -2885,6 +2904,40 @@ const STORED: char = '=';
 /// understand starts.
 const CLASS_DECORATOR: &str = "class decorator @";
 
+/// The names a module assigns once, with their expressions.
+fn bound_once<'a>(m: &'a ParsedModule, stores: &Stores) -> BTreeMap<&'a str, &'a Expr> {
+    super::effective_body(&m.ast.body)
+        .into_iter()
+        .filter_map(|stmt| match stmt {
+            Stmt::Assign(a) => match a.targets.as_slice() {
+                [Expr::Name(n)] => Some((n.id.as_str(), a.value.as_ref())),
+                _ => None,
+            },
+            Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
+                (Expr::Name(n), Some(v)) => Some((n.id.as_str(), v.as_ref())),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|(n, _)| stores.counts.get(*n) == Some(&1))
+        .collect()
+}
+
+/// The names a module assigns once, to a value that nothing changes in
+/// place (see [`immutable_value`]).
+fn immutable_names<'a>(m: &'a ParsedModule, aliases: &BTreeMap<String, String>) -> Vec<&'a str> {
+    use ruff_python_ast::visitor::Visitor;
+    let mut stores = Stores::default();
+    for stmt in super::effective_body(&m.ast.body) {
+        stores.visit_stmt(stmt);
+    }
+    let bound = bound_once(m, &stores);
+    let lasting = |(n, value): (&&'a str, &&Expr)| {
+        (!stores.globals.contains(*n) && immutable_value(value, aliases, &bound, 0)).then_some(*n)
+    };
+    bound.iter().filter_map(lasting).collect()
+}
+
 /// Module-level objects built by constructor calls with constant arguments,
 /// initial values of names that functions rebind with `global`, and the
 /// expressions of other names assigned once and never changed (`changed`:
@@ -2913,22 +2966,7 @@ fn module_state(
             .as_ref()
             .and_then(Lit::from_value)
     };
-    // Names assigned once, with their expressions.
-    let bound: BTreeMap<&str, &Expr> = super::effective_body(&m.ast.body)
-        .into_iter()
-        .filter_map(|stmt| match stmt {
-            Stmt::Assign(a) => match a.targets.as_slice() {
-                [Expr::Name(n)] => Some((n.id.as_str(), a.value.as_ref())),
-                _ => None,
-            },
-            Stmt::AnnAssign(a) => match (a.target.as_ref(), &a.value) {
-                (Expr::Name(n), Some(v)) => Some((n.id.as_str(), v.as_ref())),
-                _ => None,
-            },
-            _ => None,
-        })
-        .filter(|(n, _)| stores.counts.get(*n) == Some(&1))
-        .collect();
+    let bound = bound_once(m, &stores);
     for stmt in super::effective_body(&m.ast.body) {
         let (name, value) = match stmt {
             Stmt::Assign(a) => match a.targets.as_slice() {
@@ -3017,6 +3055,32 @@ fn module_state(
         }
     }
     (objects, initials, exprs, skipped, stored_attrs)
+}
+
+/// Whether the class decorator `name`, a function of a module or a method of
+/// a class there, gives back the class it stands on as it was (see
+/// `eval::class_keepers`).
+fn gives_class_back(modules: &BTreeMap<String, ParsedModule>, name: &str, called: bool) -> bool {
+    let Some((owner, func)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let defined = |body: &[Stmt], method: bool| {
+        super::effective_body(body).into_iter().any(|s| {
+            matches!(s, Stmt::FunctionDef(f) if f.name.as_str() == func
+                && super::eval::class_keepers::gives_class_back(f, method, called))
+        })
+    };
+    if let Some(m) = modules.get(owner) {
+        return defined(&m.ast.body, false);
+    }
+    let Some((module, class)) = owner.rsplit_once('.') else {
+        return false;
+    };
+    modules.get(module).is_some_and(|m| {
+        super::effective_body(&m.ast.body).into_iter().any(|s| {
+            matches!(s, Stmt::ClassDef(c) if c.name.as_str() == class && defined(&c.body, true))
+        })
+    })
 }
 
 /// `X = Class(constants)`, `X = factory(constants)`, `X = object()`.
@@ -3584,7 +3648,7 @@ impl EnumIndex {
             let classes = branch_defined(name, m, &all_aliases[name]);
             index.in_branches.extend(classes);
         }
-        let (mut changed, mut contributors, touched) =
+        let (mut changed, mut contributors, mut touched) =
             changed_everywhere(modules, &all_aliases, &index.modules);
         for (name, m) in modules {
             let covered = name.rsplit_once('.').is_some_and(|(package, sub)| {
@@ -3602,7 +3666,29 @@ impl EnumIndex {
                     .extend(bound.map(|n| format!("{name}.{n}")));
             }
         }
-        let effects = effects::effects(modules, &all_aliases, &index.modules);
+        let mut effects = effects::effects(modules, &all_aliases, &index.modules);
+        // Neither a method nor code that is given such a value changes it.
+        for (name, m) in modules {
+            for k in immutable_names(m, &all_aliases[name]) {
+                let full = format!("{name}.{k}");
+                let calls = |methods: &Option<std::collections::BTreeSet<String>>| {
+                    let mut methods = methods.iter().flatten();
+                    methods.all(|m| !m.starts_with(STORED))
+                };
+                let only_read = !effects.direct.contains_key(&full)
+                    && !effects.rebound.contains(&full)
+                    && changed.get(&full).is_none_or(|m| m.is_some() && calls(m))
+                    && (effects.names.get(&full))
+                        .is_none_or(|c| c.methods.is_some() && calls(&c.methods));
+                if only_read {
+                    changed.remove(&full);
+                    contributors.remove(&full);
+                    touched.remove(&full);
+                    effects.names.remove(&full);
+                    effects.given_out.remove(&full);
+                }
+            }
+        }
         let analyzed = index.modules.clone();
         let mut reach = reach::Reach::new(modules, &all_aliases, &analyzed);
         // Changed names whose changing statements are all known; `placed`:
@@ -3828,6 +3914,10 @@ impl EnumIndex {
                     index
                         .type_aliases
                         .insert(format!("{name}.{target}"), text_of(name, value));
+                } else if let Some(text) = type_variable(value, |e| text_of(name, e)) {
+                    index
+                        .annotation_aliases
+                        .insert(format!("{name}.{target}"), text);
                 }
             }
             // `if TYPE_CHECKING:` bodies are left out of the module's
@@ -4177,6 +4267,7 @@ impl EnumIndex {
                 }
             }
         }
+        let mut decorators: HashMap<(String, bool), bool> = HashMap::default();
         for (symbol, rec) in &mut index.records {
             let with = |name: &str| {
                 name.strip_suffix(".register").is_some_and(|to| {
@@ -4262,7 +4353,11 @@ impl EnumIndex {
             {
                 rec.opaque = None;
                 rec.runs_decorators = true;
-                rec.kept_by_decorators = done == Some(&effects::Decorated::Kept);
+                rec.kept_by_decorators = done == Some(&effects::Decorated::Kept)
+                    || rest.iter().all(|(name, called)| {
+                        let found = decorators.entry((name.clone(), *called));
+                        *found.or_insert_with(|| gives_class_back(modules, name, *called))
+                    });
             } else if !makes_init
                 && rest
                     .iter()

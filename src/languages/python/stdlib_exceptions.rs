@@ -1245,3 +1245,43 @@ pub fn stdlib_exception(name: &str) -> Option<impl Iterator<Item = &'static str>
         .ok()?;
     Some(STDLIB_EXCEPTIONS[i].1.split(' '))
 }
+
+/// Modules of the standard library that have exceptions with a constructor
+/// or a text of their own.
+const OWN_TEXT: &[&str] = &[
+    "argparse.ArgumentError",
+    "asyncio.",
+    "calendar.",
+    "configparser.",
+    "doctest.",
+    "email.",
+    "getopt.",
+    "http.",
+    "importlib.",
+    "json.",
+    "multiprocessing.",
+    "netrc.",
+    "optparse.",
+    "plistlib.",
+    "py_compile.",
+    "pydoc.",
+    "re.",
+    "smtplib.",
+    "ssl.",
+    "subprocess.",
+    "tabnanny.",
+    "tarfile.",
+    "urllib.",
+    "xml.",
+    "xmlrpc.",
+];
+
+/// Whether the exception `name` names is made as `Exception` is and keeps
+/// its text: `str(e)` is that of its argument (`zipfile.BadZipFile("x")`).
+pub fn has_plain_text(name: &str) -> bool {
+    let Some(mut classes) = stdlib_exception(name) else {
+        return false;
+    };
+    let own = |c: &str| OWN_TEXT.iter().any(|m| c.starts_with(m));
+    !classes.any(|c| own(c) || matches!(c, "OSError" | "KeyError"))
+}

@@ -1,0 +1,129 @@
+What a function keeps as attributes of itself, asked of its __dict__.
+=== base m.py
+
+def counted(n: int):
+    if "GenDesc" not in counted.__dict__:
+        counted.GenDesc = {}
+    counted.GenDesc[n] = 1
+    return sorted(counted.__dict__["GenDesc"].items())
+
+
+def two(n: int):
+    if "a" not in two.__dict__:
+        two.a = {}
+    if "b" not in two.__dict__:
+        two.b = 0
+    two.b += n + 1
+    return [two.b, len(two.__dict__), "c" in two.__dict__, two.__dict__.get("b")]
+
+
+def twice(n: int):
+    two(n)
+    return two(n)
+
+
+def dropped(rows: list):
+    for r in rows:
+        last = r
+    del last
+    return 1
+
+
+def dropped_twice(n: int):
+    x = n
+    del x
+    try:
+        del x
+    except UnboundLocalError as e:
+        return [str(e), n + 1]
+
+
+def held(n: int):
+    x = n
+
+    def read():
+        return x
+
+    a = read()
+    del x
+    try:
+        read()
+    except NameError as e:
+        return [a, str(e), n + 1]
+
+
+def imported(n: int):
+    import os
+    del os
+    try:
+        os.sep
+    except NameError as e:
+        return [str(e), n + 1]
+=== head m.py
+
+def counted(n: int):
+    if "GenDesc" not in counted.__dict__:
+        counted.GenDesc = {}
+    counted.GenDesc[n] = 2
+    return sorted(counted.__dict__["GenDesc"].items())
+
+
+def two(n: int):
+    if "a" not in two.__dict__:
+        two.a = {}
+    if "b" not in two.__dict__:
+        two.b = 0
+    two.b += n + 2
+    return [two.b, len(two.__dict__), "c" in two.__dict__, two.__dict__.get("b")]
+
+
+def twice(n: int):
+    two(n)
+    return two(n)
+
+
+def dropped(rows: list):
+    for r in rows:
+        last = r
+    del last
+    return 2
+
+
+def dropped_twice(n: int):
+    x = n
+    del x
+    try:
+        del x
+    except UnboundLocalError as e:
+        return [str(e), n + 2]
+
+
+def held(n: int):
+    x = n
+
+    def read():
+        return x
+
+    a = read()
+    del x
+    try:
+        read()
+    except NameError as e:
+        return [a, str(e), n + 2]
+
+
+def imported(n: int):
+    import os
+    del os
+    try:
+        os.sep
+    except NameError as e:
+        return [str(e), n + 2]
+=== expect
+m.counted: output_changed
+m.dropped: same_error output_changed
+m.dropped_twice: output_changed
+m.held: unknown
+m.imported: output_changed
+m.twice: unknown
+m.two: unknown

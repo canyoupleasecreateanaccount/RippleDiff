@@ -17,6 +17,9 @@ pub(super) struct Dynamic {
     /// How many functions and classes the code looked at is in: `locals()`
     /// and `vars()` are the module's names only outside them.
     depth: usize,
+    /// The variables of the function looked at that hold `globals()`, see
+    /// [`super::global_names::held`].
+    held: HashSet<String>,
 }
 
 /// See [`Dynamic`].
@@ -60,7 +63,11 @@ const BUILTINS: &[&str] = &["builtins", "__builtin__", "__builtins__"];
 impl Dynamic {
     /// `globals()`, or `vars()` and `locals()` of the module.
     fn is_namespace(&self, e: &Expr) -> bool {
-        let Expr::Call(c) = e else { return false };
+        let c = match e {
+            Expr::Call(c) => c,
+            Expr::Name(n) => return self.held.contains(n.id.as_str()),
+            _ => return false,
+        };
         c.arguments.is_empty()
             && (is_name(&c.func, &["globals"])
                 || self.depth == 0 && is_name(&c.func, &["vars", "locals"]))
@@ -104,7 +111,20 @@ impl<'a> Visitor<'a> for Dynamic {
                     self.visit_expr(&d.expression);
                 }
                 self.visit_parameters(&f.parameters);
-                (&f.body, true)
+                // A variable of a function has the name in it alone, and
+                // no function inside uses it.
+                let around = std::mem::replace(&mut self.held, super::global_names::held(&f.body));
+                self.depth += 1;
+                self.visit_body(&f.body);
+                self.depth -= 1;
+                self.held = around;
+                return;
+            }
+            Stmt::Assign(a)
+                if self.is_namespace(&a.value)
+                    && matches!(&a.targets[..], [t @ Expr::Name(_)] if self.is_namespace(t)) =>
+            {
+                return;
             }
             Stmt::ClassDef(c) => {
                 for d in &c.decorator_list {

@@ -34,6 +34,7 @@ impl<'s> Interp<'s> {
             imports: Default::default(),
             handling: None,
             supers: Default::default(),
+            namespaces: Default::default(),
             env: Default::default(),
             blocked: None,
             current_stmt: None,
@@ -1087,8 +1088,19 @@ impl<'s> Interp<'s> {
         let line = self.class_line(class)?;
         let body = self.body_names(class)?;
         let mut names = body.names.clone();
-        if names.iter().any(|n| n == "__slots__") {
-            return None;
+        // A class without `__slots__` gives its objects a `__dict__` and a
+        // `__weakref__`, unless a base does.
+        let slots = self.own_slots(class)?;
+        let has = |c: &String, name: &str| -> Option<bool> {
+            Some(match self.own_slots(c)? {
+                Some(slots) => slots.iter().any(|s| s == name),
+                None => index.record_def(c).is_some() || is_known_exception(c),
+            })
+        };
+        let mut from_base = [false; 2];
+        for c in &line[1..] {
+            from_base[0] |= has(c, "__dict__")?;
+            from_base[1] |= has(c, "__weakref__")? && !is_known_exception(c);
         }
         // What the metaclass put there, too.
         if let Some(made) = self.class_names.get(class) {
@@ -1105,7 +1117,8 @@ impl<'s> Interp<'s> {
             .collect();
         if !later.is_empty() {
             // They follow the others in the order they were stored, which
-            // is known for those the metaclass stores, and one after them.
+            // is known for those stored while the class is made, and one
+            // after them.
             let log = self.names_stored.get(class)?;
             let order: Vec<&(String, bool)> = log
                 .iter()
@@ -1137,13 +1150,17 @@ impl<'s> Interp<'s> {
         if body.of_generic {
             add("__orig_bases__");
         }
-        // Classes derived from one with these have them from it.
-        let from = |c: &String| index.record_def(c).is_some();
-        if !line[1..].iter().any(from) {
-            if !line.iter().any(|c| is_known_exception(c)) {
-                add("__dict__");
+        if let Some(slots) = &slots {
+            slots.iter().filter(|s| !added(s)).for_each(|s| add(s));
+        }
+        for (name, from_base) in ["__dict__", "__weakref__"].into_iter().zip(from_base) {
+            let own = match &slots {
+                Some(slots) => slots.iter().any(|s| s == name),
+                None => !from_base,
+            };
+            if own {
+                add(name);
             }
-            add("__weakref__");
         }
         add("__doc__");
         if names.iter().any(|n| n == "__eq__") {
@@ -1175,6 +1192,48 @@ impl<'s> Interp<'s> {
             }
         }
         Some(all)
+    }
+
+    /// The names in the `__slots__` of the body of `class` as attributes,
+    /// sorted; `Some(None)` when it has none, `None` when that is not known.
+    pub(super) fn own_slots(&self, class: &str) -> Option<Option<Vec<String>>> {
+        let index = self.snap.enums();
+        if index.record_def(class).is_none() {
+            return Some(None);
+        }
+        if !self
+            .body_names(class)?
+            .names
+            .iter()
+            .any(|n| n == "__slots__")
+        {
+            return Some(None);
+        }
+        // A list, set or dict in the text is no constant of the class.
+        let given = match index.class_attr(class, "__slots__") {
+            Some(Value::Str(one)) => vec![one.to_string()],
+            Some(Value::Tuple(many)) => texts(many.iter())?,
+            Some(_) => return None,
+            None => {
+                let mut given = None;
+                for s in self.class_body(class)?.1 {
+                    if let Stmt::Assign(a) = s
+                        && a.targets
+                            .iter()
+                            .any(|t| matches!(t, Expr::Name(n) if n.id.as_str() == "__slots__"))
+                    {
+                        given = Some(literal_texts(&a.value)?);
+                    }
+                }
+                given?
+            }
+        };
+        let mut names: Vec<String> = given
+            .iter()
+            .map(|n| super::super::privates::mangled(class, n))
+            .collect();
+        names.sort();
+        Some(Some(names))
     }
 
     /// What `C.__dict__` has as `name`; `None` when that is not known.
@@ -1508,6 +1567,23 @@ impl<'s> Interp<'s> {
                     true,
                 ))
             }
+            _ if let Some(slots) = self.own_slots(class).flatten()
+                && !added(name)
+                && slots.iter().any(|s| s == name) =>
+            {
+                let full = format!("{class}.{name}");
+                if let Some(part) = self.class_parts.get(&full) {
+                    return Ok(Some(part.clone()));
+                }
+                let short = class.rsplit('.').next().unwrap_or(class);
+                let args = vec![Some(Value::str(name)), Some(Value::str(short))];
+                let made =
+                    self.construct(super::super::library::MEMBER, args, vec![], depth + 1)?;
+                if let Some(v) = &made {
+                    self.class_parts.insert(full, v.clone());
+                }
+                made
+            }
             "__dict__" | "__weakref__" | "_abc_impl" => {
                 let full = format!("{class}.{name}");
                 if let Some(part) = self.class_parts.get(&full) {
@@ -1820,6 +1896,36 @@ fn unchanged(was: &Value, now: &Value) -> bool {
 
 /// The attributes a class body assigns on `self` in functions, as CPython
 /// collects them (`__static_attributes__`): not in nested classes.
+/// The names of `__slots__` that give the objects of a class more than an
+/// attribute.
+fn added(name: &str) -> bool {
+    matches!(name, "__dict__" | "__weakref__")
+}
+
+fn texts<'v>(values: impl Iterator<Item = &'v Value>) -> Option<Vec<String>> {
+    values
+        .map(|v| super::as_str(v).map(str::to_owned))
+        .collect()
+}
+
+/// The texts a list, a set or the keys of a dict are, as written.
+fn literal_texts(e: &Expr) -> Option<Vec<String>> {
+    let items: Vec<&Expr> = match e {
+        Expr::List(l) => l.elts.iter().collect(),
+        Expr::Set(s) => s.elts.iter().collect(),
+        Expr::Dict(d) => d
+            .items
+            .iter()
+            .map(|i| i.key.as_ref())
+            .collect::<Option<_>>()?,
+        _ => return None,
+    };
+    items
+        .iter()
+        .map(|e| e.as_string_literal_expr().map(|s| s.value.to_string()))
+        .collect()
+}
+
 #[derive(Default)]
 struct StoredOnSelf {
     names: BTreeSet<String>,

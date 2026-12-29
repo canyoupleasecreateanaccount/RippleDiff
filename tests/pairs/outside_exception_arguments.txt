@@ -1,0 +1,144 @@
+Exceptions of classes outside the code made with other arguments.
+=== base m.py
+import click
+from google.api_core import exceptions
+from lib.errors import ProgrammingError, Failed
+
+
+def second(a: int):
+    raise ProgrammingError("x", 1)
+
+
+def keyword(a: int):
+    raise ProgrammingError(msg="x", errno=1)
+
+
+def only_keyword(a: int):
+    raise ProgrammingError(msg="x1")
+
+
+def dotted(a: int):
+    raise exceptions.NotFound(message="x1", errors=[a])
+
+
+def first(a: int):
+    raise ProgrammingError(f"x1 {a}")
+
+
+def usage(a: int):
+    raise click.BadParameter("x", param_hint="1")
+
+
+def number(a: int):
+    raise Failed(1)
+
+
+def listed(a: int):
+    raise Failed(["a", 1])
+
+
+def exit(a: int):
+    raise click.exceptions.Exit(code=1)
+
+
+def outer(other):
+    try:
+        if other.bad():
+            raise Failed("m", code=other.code())
+    except Failed as e:
+        return e.code, 1
+
+
+def rows(a: int):
+    raise ProgrammingError("x", 1) from None
+
+
+def side(a: int, log: list):
+    raise ProgrammingError(msg=log.append(1))
+
+
+def unchanged(a: int, log: list):
+    raise ProgrammingError(msg="x", errno=[1, 1 // 1])
+
+
+def unknown(a: int, other):
+    raise ProgrammingError(msg="x", errno=other.code(1))
+=== head m.py
+import click
+from google.api_core import exceptions
+from lib.errors import ProgrammingError, Failed
+
+
+def second(a: int):
+    raise ProgrammingError("x", 2)
+
+
+def keyword(a: int):
+    raise ProgrammingError(msg="x", errno=2)
+
+
+def only_keyword(a: int):
+    raise ProgrammingError(msg="x2")
+
+
+def dotted(a: int):
+    raise exceptions.NotFound(message="x2", errors=[a])
+
+
+def first(a: int):
+    raise ProgrammingError(f"x2 {a}")
+
+
+def usage(a: int):
+    raise click.BadParameter("x", param_hint="2")
+
+
+def number(a: int):
+    raise Failed(2)
+
+
+def listed(a: int):
+    raise Failed(["a", 2])
+
+
+def exit(a: int):
+    raise click.exceptions.Exit(code=2)
+
+
+def outer(other):
+    try:
+        if other.bad():
+            raise Failed("m", code=other.code())
+    except Failed as e:
+        return e.code, 2
+
+
+def rows(a: int):
+    raise ProgrammingError("x", 2) from None
+
+
+def side(a: int, log: list):
+    raise ProgrammingError(msg=log.append(2))
+
+
+def unchanged(a: int, log: list):
+    raise ProgrammingError(msg="x", errno=[1, 2 // 2])
+
+
+def unknown(a: int, other):
+    raise ProgrammingError(msg="x", errno=other.code(2))
+=== expect
+m.dotted: same_error
+m.exit: error_changed
+m.first: same_error
+m.keyword: error_changed
+m.listed: same_error
+m.number: error_changed
+m.only_keyword: same_error
+m.outer: same output_changed
+m.rows: error_changed
+m.second: error_changed
+m.side: output_changed
+m.unchanged: same_error
+m.unknown: outside_changed
+m.usage: same_error

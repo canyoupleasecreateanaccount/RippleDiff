@@ -1,0 +1,90 @@
+Cached class methods, globals held in a name.
+=== base m.py
+from functools import lru_cache
+
+
+class Tx:
+    def __init__(self, id):
+        self.id = id
+
+    @classmethod
+    @lru_cache
+    def from_id(cls, id: str):
+        return cls(id)
+
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def size(n: int):
+        return n * 2
+
+
+def store(n: int):
+    Tx.from_id("a")
+    Tx.from_id.cache_clear()
+    Tx.size.cache_clear()
+    return n + 1
+
+
+def cache():
+    g = globals()
+    if "_kept" not in g:
+        g["_kept"] = {}
+    return g["_kept"]
+
+
+def kept(n: int):
+    c = cache()
+    c["n"] = n + 1
+    return cache()["n"], "_kept" in globals()
+
+
+def known(n: int):
+    g = globals()
+    return g["store"] is store, g.get("nothing", n + 1)
+=== head m.py
+from functools import lru_cache
+
+
+class Tx:
+    def __init__(self, id):
+        self.id = id
+
+    @classmethod
+    @lru_cache
+    def from_id(cls, id: str):
+        return cls(id)
+
+    @staticmethod
+    @lru_cache(maxsize=None)
+    def size(n: int):
+        return n * 2
+
+
+def store(n: int):
+    Tx.from_id("a")
+    Tx.from_id.cache_clear()
+    Tx.size.cache_clear()
+    return n + 2
+
+
+def cache():
+    g = globals()
+    if "_kept" not in g:
+        g["_kept"] = {}
+    return g["_kept"]
+
+
+def kept(n: int):
+    c = cache()
+    c["n"] = n + 2
+    return cache()["n"], "_kept" in globals()
+
+
+def known(n: int):
+    g = globals()
+    return g["store"] is store, g.get("nothing", n + 2)
+=== expect
+m.cache: same
+m.kept: outside_changed output_changed
+m.known: output_changed
+m.store: output_changed

@@ -262,6 +262,6 @@ use.reads_go: output_changed
 use.reads_outer: same
 use.lacks: same
 use.given: same
-use.given_level: unknown
+use.given_level: outside_changed
 use.counts: same
 use.counts_two: output_changed

@@ -1026,6 +1026,9 @@ pub struct ResultComparison {
     /// (not serialized): `comparison` is of what they left behind.
     #[serde(skip)]
     pub raised_alike: bool,
+    /// Whether the exceptions both runs end with are of different classes.
+    #[serde(skip)]
+    pub raised_apart: Option<bool>,
     /// How those exceptions differ in what they hold.
     #[serde(skip)]
     pub exception_values: Option<String>,

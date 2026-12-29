@@ -38,6 +38,9 @@ classes from the analyzed code.
   raised by the analyzed code or by the evaluator with CPython's exact
   wording. Otherwise a builtin exception's type is known (`type(e)`,
   `isinstance`, `raise ... from e`) and its text and `args` are unknown.
+  An exception of a class from outside the analyzed code that the code
+  raises is a value from outside made with its arguments (`e.detail`,
+  `str(e)`), known to be of that class and not to be `None`.
 
 ## Builtins and methods
 
@@ -400,8 +403,15 @@ the generator.
 
 `raise helper(...)`, where `helper` is a function of the analyzed code,
 calls it and raises the exception it returns; an exception it cannot name
-makes the run UNKNOWN. Exception objects are values: `ValueError("bad",
-n)` has its `args`, `str()`, `repr()` and type. A message the run cannot
+makes the run UNKNOWN. So do `raise ERRORS[code](text)` and a function or
+a class held in a variable, an attribute or an input; `raise error` takes
+the exception from wherever it was made, `raise KeyError` makes one, and a
+value that is no exception gives CPython's `TypeError`. Exception objects
+are values: `ValueError("bad", n)` has its `args`, `str()`, `repr()` and
+type, and so do the classes of the standard library that add nothing to
+`Exception` (`zipfile.BadZipFile`, `queue.Empty`). Of the others,
+`CalledProcessError`, `TimeoutExpired` and `JSONDecodeError` give what
+they keep of their arguments (`e.returncode`). A message the run cannot
 know is shown as the code writes it: an f-string with values from outside
 keeps its text, with its plain local names filled in and the other fields
 as in the source (`ValueError: bad id -1 from {resp.url}`), and another
@@ -1840,8 +1850,13 @@ as far as the exception and what happened before it are. When a `raise` of
 the analyzed code makes it in both, its numbers, booleans and enum members
 are compared (`HTTPException(404)` against `403`, `sys.exit(2)` against
 `1`, attributes the class of the exception sets): another one is a changed
-error. Its text is not compared, since a reworded message is no change of
-behavior. Another state left in an argument before the `raise` is a
+error. For a class outside the analyzed code these are the arguments it is
+made with, by position and by name (`ProgrammingError(msg="x", errno=1)`).
+Its text is not compared, since a reworded message is no change of
+behavior. Classes outside the analyzed code are told by their full names:
+`errors.Failed` and `Failed` imported from the same place are one class,
+as are `requests.Timeout` and `requests.exceptions.Timeout`, while
+`Timeout` of `requests` and of `httpx` are two. Another state left in an argument before the `raise` is a
 changed output, another call outside before it is `outside_changed`. For
 an error the code does not raise itself (`KeyError` of a missing key) only
 the type counts.

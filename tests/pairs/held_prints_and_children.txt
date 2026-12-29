@@ -1,0 +1,143 @@
+Builtins and loggers held in names, dict methods held for own dicts.
+=== base m.py
+import logging
+from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
+
+
+class Out:
+    def __init__(self, write=None):
+        self._write = write or print
+
+    def said(self, n: int):
+        self._write(f"n is {n}")
+        return n + 1
+
+
+def child(n: int):
+    log = logger.getChild("x")
+    log.info("n %d", n)
+    return [n + 1, log.name, logger.getChild("a.b").name]
+
+
+def keys_of(n: int):
+    d = {"a": n}
+    f = d.keys
+    g = d.get
+    return [list(f()), g("a"), g("b", 1), [x for x in d.items()]]
+
+
+def keys_forgotten(n: int):
+    d = {"a": n + 1}
+    return [k for k in d.keys]
+
+
+def from_bytes(n: int):
+    if n < 0 or n > 200:
+        n = 7
+    b = n.to_bytes(4, "little")
+    return [int.from_bytes(b, "little"), int.from_bytes(b, byteorder="big"), int.from_bytes(b[:1], byteorder="little", signed=True), n.to_bytes(2, byteorder="big"), n.to_bytes(length=2, byteorder="little"), int.from_bytes([1, 2], "big"), n.to_bytes()]
+
+
+def ordering(cls):
+    ops = {
+        "__lt__": lambda self, other: self.__cmp__(other) < 0,
+        "__ge__": lambda self, other: self.__cmp__(other) >= 0,
+        "__eq__": lambda self, other: self.__cmp__(other) == 0,
+    }
+    for name, f in ops.items():
+        f.__name__ = name
+        f.__doc__ = getattr(int, name).__doc__
+        setattr(cls, name, f)
+    return cls
+
+
+@ordering
+class Ticks:
+    def __init__(self, n):
+        self.n = n
+
+    def __cmp__(self, other):
+        return (self.n * 1) - other.n
+
+
+def ticks(n: int):
+    a, b = Ticks(n), Ticks(3)
+    return [a < b, a >= b, a == b, a != b, Ticks.__lt__.__name__]
+=== head m.py
+import logging
+from dataclasses import dataclass, field
+
+logger = logging.getLogger(__name__)
+
+
+class Out:
+    def __init__(self, write=None):
+        self._write = write or print
+
+    def said(self, n: int):
+        self._write(f"n is {n}")
+        return n + 2
+
+
+def child(n: int):
+    log = logger.getChild("x")
+    log.info("n %d", n)
+    return [n + 2, log.name, logger.getChild("a.b").name]
+
+
+def keys_of(n: int):
+    d = {"a": n}
+    f = d.keys
+    g = d.get
+    return [list(f()), g("a"), g("b", 2), [x for x in d.items()]]
+
+
+def keys_forgotten(n: int):
+    d = {"a": n + 2}
+    return [k for k in d.keys]
+
+
+def from_bytes(n: int):
+    if n < 0 or n > 200:
+        n = 7
+    b = n.to_bytes(4, "little")
+    return [int.from_bytes(b, "little"), int.from_bytes(b, byteorder="big"), int.from_bytes(b[:2], byteorder="little", signed=True), n.to_bytes(2, byteorder="big"), n.to_bytes(length=2, byteorder="little"), int.from_bytes([1, 2], "big"), n.to_bytes()]
+
+
+def ordering(cls):
+    ops = {
+        "__lt__": lambda self, other: self.__cmp__(other) < 0,
+        "__ge__": lambda self, other: self.__cmp__(other) >= 0,
+        "__eq__": lambda self, other: self.__cmp__(other) == 0,
+    }
+    for name, f in ops.items():
+        f.__name__ = name
+        f.__doc__ = getattr(int, name).__doc__
+        setattr(cls, name, f)
+    return cls
+
+
+@ordering
+class Ticks:
+    def __init__(self, n):
+        self.n = n
+
+    def __cmp__(self, other):
+        return (self.n * 2) - other.n
+
+
+def ticks(n: int):
+    a, b = Ticks(n), Ticks(3)
+    return [a < b, a >= b, a == b, a != b, Ticks.__lt__.__name__]
+=== expect
+m.Out.said: same_error output_changed
+m.Ticks.__cmp__: same output_changed
+m.Ticks.__init__: same
+m.child: unknown
+m.from_bytes: same
+m.keys_forgotten: same_error
+m.keys_of: output_changed
+m.ordering: same
+m.ticks: same output_changed

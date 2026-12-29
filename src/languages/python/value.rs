@@ -3714,6 +3714,20 @@ pub fn outside_init_args(o: &Object) -> Option<Vec<Value>> {
     }
 }
 
+/// The class outside the analyzed code whose constructor ran last for `o`.
+pub fn outside_init_class(o: &Object) -> Option<String> {
+    let Some(Value::Tuple(calls)) = o.get(OUTSIDE_INIT) else {
+        return None;
+    };
+    match calls.last() {
+        Some(Value::Tuple(parts)) => match parts.first() {
+            Some(Value::Str(class)) => Some(class.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether an external value came from a call whose arguments are kept
 /// for comparison (see [`set_opaque_args`]).
 pub fn has_opaque_args(o: &Object) -> bool {
@@ -4329,6 +4343,73 @@ pub fn holds_external(v: &Value) -> bool {
     walk(v, 0, &mut Seen::default())
 }
 
+/// Whether an external value is what decoding a text gives, or an item of
+/// it (`requests.get(url).json()["data"]`, `yaml.safe_load(f).get("jobs")`):
+/// dicts, lists, texts, numbers, booleans and `None`, never an object of a
+/// class of the analyzed code.
+fn decoded_data(label: &str) -> bool {
+    /// The text before the bracket that the last one of `text` closes.
+    fn opened(text: &str, open: u8, close: u8) -> Option<usize> {
+        let mut level = 0usize;
+        for (i, c) in text.bytes().enumerate().rev() {
+            if c == close {
+                level += 1;
+            } else if c == open {
+                level = level.checked_sub(1)?;
+                if level == 0 {
+                    return Some(i);
+                }
+            }
+        }
+        None
+    }
+    let mut label = label;
+    loop {
+        if label.ends_with(']') {
+            let Some(at) = opened(label, b'[', b']') else {
+                return false;
+            };
+            label = &label[..at];
+            continue;
+        }
+        let Some((call, n)) = label.rsplit_once('#') else {
+            return false;
+        };
+        if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) || !call.ends_with(')') {
+            return false;
+        }
+        let Some(at) = opened(call, b'(', b')') else {
+            return false;
+        };
+        let (callee, args) = call.split_at(at);
+        if let Some(of) = callee.strip_suffix(".get") {
+            label = of;
+            continue;
+        }
+        let from_text = ["json.loads", "json.load", "yaml.safe_load"].contains(&callee)
+            || callee.starts_with("tomllib.")
+            || callee.starts_with("tomli.");
+        // `object_hook=Job` and `cls=Decoder` make what they like; a long
+        // list of arguments is shown by a digest.
+        return callee.ends_with(".json") && args == "()"
+            || from_text && !args.contains('=') && !args.contains("...");
+    }
+}
+
+/// Whether one is the data a response holds and the other an object of the
+/// analyzed code (made from that data, say).
+pub fn data_and_object(a: &Value, b: &Value) -> bool {
+    let (Value::Object(x), Value::Object(y)) = (a, b) else {
+        return false;
+    };
+    let made = |data: &Object, object: &Object| {
+        is_external(&data.class)
+            && !is_placeholder(&object.class)
+            && decoded_data(placeholder_label(&data.class))
+    };
+    made(x, y) || made(y, x)
+}
+
 /// How two results that may hold external values compare: `Some(true)`
 /// when they are the same, `Some(false)` when a part both versions know
 /// differs, `None` when they differ only in external values, which may or
@@ -4379,7 +4460,9 @@ pub fn same_known_parts(a: &Value, b: &Value) -> Option<bool> {
             return;
         }
         if external(a) || external(b) {
-            if !a.same(b) {
+            if data_and_object(a, b) {
+                out.0 = true;
+            } else if !a.same(b) {
                 out.1 = true;
             }
             return;
@@ -7922,7 +8005,7 @@ pub fn contains(x: &Value, container: &Value) -> Flow {
     }
     // An iterator is read up to the item found.
     if let Value::Gen(g) = c {
-        loop {
+        for _ in 0..MAX_ITEMS {
             let item = match g.borrow_mut().pull() {
                 Ok(Some(item)) => item,
                 Ok(None) => return Flow::Value(Value::Bool(false)),
@@ -7937,6 +8020,8 @@ pub fn contains(x: &Value, container: &Value) -> Flow {
                 Err(e) => return e,
             }
         }
+        // `"x" in itertools.count()` has no end.
+        return too_long();
     }
     let items = match iterate(c) {
         Ok(items) => items,

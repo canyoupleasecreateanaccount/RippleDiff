@@ -28,7 +28,7 @@ fn raise(exc: &str, msg: &str) -> Abort {
 }
 
 /// A new primitive, or `None` when the arguments are not modeled.
-pub(super) fn construct(class: &str, args: &[Val], kwargs: &[(String, Val)]) -> Option<Value> {
+pub(super) fn construct(class: &str, args: &[Val], kwargs: &[(String, Val)]) -> Option<R<Value>> {
     // `loop=` was removed in Python 3.10; before, it changed nothing here.
     let kwargs = match kwargs {
         [(k, _)] if k == "loop" => &[],
@@ -44,6 +44,22 @@ pub(super) fn construct(class: &str, args: &[Val], kwargs: &[(String, Val)]) -> 
         {
             *n
         }
+        (
+            "asyncio.Semaphore" | "asyncio.BoundedSemaphore",
+            [Some(v @ (Value::Int(_) | Value::None | Value::Str(_) | Value::List(_)))],
+            [],
+        ) => {
+            return Some(Err(match v {
+                Value::Int(_) => raise("ValueError", "Semaphore initial value must be >= 0"),
+                v => raise(
+                    "TypeError",
+                    &format!(
+                        "'<' not supported between instances of '{}' and 'int'",
+                        v.type_name()
+                    ),
+                ),
+            }));
+        }
         _ => return None,
     };
     let obj = value::plain_object(class);
@@ -53,7 +69,7 @@ pub(super) fn construct(class: &str, args: &[Val], kwargs: &[(String, Val)]) -> 
             o.set("\u{0}bound", Value::Int(state));
         }
     }
-    Some(obj)
+    Some(Ok(obj))
 }
 
 fn state(o: &Object) -> Option<i64> {

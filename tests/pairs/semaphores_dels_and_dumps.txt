@@ -1,0 +1,240 @@
+Semaphores, deleted names, `json.dumps(cls=...)`, a misspelt module.
+=== base m.py
+import asyncio
+import json
+import sys
+import threading
+import time
+
+import outside
+from tornado import gen
+
+
+class Config:
+    def set_defaults(self):
+        for key, val in outside.defaults().items():
+            setattr(self, key, val)
+        return self
+
+    def used(self, n: int):
+        self.set_defaults()
+        return self.region or n + 1
+
+
+class Encoder(json.JSONEncoder):
+    def default(self, o):
+        if isinstance(o, set):
+            return sorted(o)
+        return super().default(o)
+
+
+def dumped(n: int):
+    return json.dumps({"a": {n, n + 1}, "b": [1, {"c": None}]}, cls=Encoder)
+
+
+def dumped_bad(n: int):
+    return json.dumps({"a": object(), "n": n + 1}, cls=Encoder)
+
+
+class Pool:
+    def __init__(self, n):
+        self.sem = asyncio.Semaphore(n)
+        self.sem2 = asyncio.BoundedSemaphore(outside.limit())
+        self.n = n
+
+    def left(self, k: int):
+        return self.n + k + 1
+
+
+class Lamp:
+    def __init__(self):
+        self.on = False
+        self.t = None
+
+    def work(self):
+        self.on = True
+
+    def start(self, n: int):
+        self.t = threading.Thread(target=self.work, args=(), daemon=True)
+        self.t.start()
+        return n + 1
+
+    def later(self, n: int):
+        self.t = threading.Thread(target=time.sleep, args=(n,))
+        return [self.t.is_alive(), n + 1]
+
+
+def told(n: int):
+    print >> sys.stderr, "n is", n
+    return n + 1
+
+
+def dropped(rows):
+    for r in rows:
+        last = r
+    del last
+    return 1
+
+
+def top(n: int):
+    x = outside.value()
+    return [max(x, x) is x, n + 1, sorted([x, x]) == [x, x]]
+
+
+def options(n: int):
+    return __opts__.get("n", n + 1)
+
+
+def misspelt(n: int):
+    if n > 1:
+        return nn
+    return n
+
+
+class Client:
+    @gen.coroutine
+    def fetch(self, n: int):
+        r = yield outside.get(n)
+        a, b = yield [outside.get(1), outside.get(2)]
+        if r is None:
+            raise gen.Return(n + 1)
+        raise gen.Return([r, a, b])
+
+    @gen.coroutine
+    def twice(self, n: int):
+        r = yield self.fetch(n)
+        return [r, n + 1]
+
+
+def counted(n: int):
+    if "GenDesc" not in counted.__dict__:
+        counted.GenDesc = {}
+    counted.GenDesc[n] = 1
+    return sorted(counted.__dict__["GenDesc"].items())
+=== head m.py
+import asyncio
+import json
+import sys
+import threading
+import time
+
+import outside
+from tornado import gen
+
+
+class Config:
+    def set_defaults(self):
+        for key, val in outside.defaults().items():
+            setattr(self, key, val)
+        return self
+
+    def used(self, n: int):
+        self.set_defaults()
+        return self.region or n + 2
+
+
+class Encoder(json.JSONEncoder):
+    def default(self, o):
+        if isinstance(o, set):
+            return sorted(o)
+        return super().default(o)
+
+
+def dumped(n: int):
+    return json.dumps({"a": {n, n + 2}, "b": [1, {"c": None}]}, cls=Encoder)
+
+
+def dumped_bad(n: int):
+    return json.dumps({"a": object(), "n": n + 2}, cls=Encoder)
+
+
+class Pool:
+    def __init__(self, n):
+        self.sem = asyncio.Semaphore(n)
+        self.sem2 = asyncio.BoundedSemaphore(outside.limit())
+        self.n = n
+
+    def left(self, k: int):
+        return self.n + k + 2
+
+
+class Lamp:
+    def __init__(self):
+        self.on = False
+        self.t = None
+
+    def work(self):
+        self.on = True
+
+    def start(self, n: int):
+        self.t = threading.Thread(target=self.work, args=(), daemon=True)
+        self.t.start()
+        return n + 2
+
+    def later(self, n: int):
+        self.t = threading.Thread(target=time.sleep, args=(n,))
+        return [self.t.is_alive(), n + 2]
+
+
+def told(n: int):
+    print >> sys.stderr, "n is", n
+    return n + 2
+
+
+def dropped(rows):
+    for r in rows:
+        last = r
+    del last
+    return 2
+
+
+def top(n: int):
+    x = outside.value()
+    return [max(x, x) is x, n + 2, sorted([x, x]) == [x, x]]
+
+
+def options(n: int):
+    return __opts__.get("n", n + 2)
+
+
+def misspelt(n: int):
+    if n > 2:
+        return nn
+    return n
+
+
+class Client:
+    @gen.coroutine
+    def fetch(self, n: int):
+        r = yield outside.get(n)
+        a, b = yield [outside.get(1), outside.get(2)]
+        if r is None:
+            raise gen.Return(n + 2)
+        raise gen.Return([r, a, b])
+
+    @gen.coroutine
+    def twice(self, n: int):
+        r = yield self.fetch(n)
+        return [r, n + 2]
+
+
+def counted(n: int):
+    if "GenDesc" not in counted.__dict__:
+        counted.GenDesc = {}
+    counted.GenDesc[n] = 2
+    return sorted(counted.__dict__["GenDesc"].items())
+=== expect
+m.Client.fetch: same
+m.Client.twice: unknown
+m.Config.used: same same_error output_changed
+m.Lamp.later: output_changed
+m.Lamp.start: output_changed
+m.Pool.left: output_changed
+m.counted: output_changed
+m.dropped: same_error output_changed
+m.dumped: output_changed
+m.dumped_bad: same_error
+m.misspelt: same same_error branch_changed error_changed
+m.options: outside_changed
+m.told: output_changed
+m.top: output_changed

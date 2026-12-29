@@ -1,0 +1,82 @@
+A name with an underscore that another module imports, computed at import.
+=== base m.py
+import argparse
+
+from pkg import __version__
+
+
+def a():
+    return __version__, 1
+
+
+def b():
+    return f"v{__version__}", 1
+
+
+def c():
+    return argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter), 1
+
+
+def d():
+    return argparse.ArgumentParser(description=f"Proxy v{__version__}"), 1
+
+
+def e():
+    return argparse.ArgumentParser(epilog="""
+Examples:
+  run
+"""), 1
+
+
+def f():
+    return argparse.ArgumentParser(description="x", formatter_class=argparse.RawDescriptionHelpFormatter, epilog="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1
+=== head m.py
+import argparse
+
+from pkg import __version__
+
+
+def a():
+    return __version__, 2
+
+
+def b():
+    return f"v{__version__}", 2
+
+
+def c():
+    return argparse.ArgumentParser(formatter_class=argparse.RawDescriptionHelpFormatter), 2
+
+
+def d():
+    return argparse.ArgumentParser(description=f"Proxy v{__version__}"), 2
+
+
+def e():
+    return argparse.ArgumentParser(epilog="""
+Examples:
+  run
+"""), 2
+
+
+def f():
+    return argparse.ArgumentParser(description="x", formatter_class=argparse.RawDescriptionHelpFormatter, epilog="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 2
+=== base pkg/__init__.py
+"""Package."""
+
+import importlib.metadata
+
+__version__ = importlib.metadata.version("pkg")
+=== head pkg/__init__.py
+"""Package."""
+
+import importlib.metadata
+
+__version__ = importlib.metadata.version("pkg")
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.d: output_changed
+m.e: output_changed
+m.f: output_changed

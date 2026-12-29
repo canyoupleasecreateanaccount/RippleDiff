@@ -1,0 +1,189 @@
+Flags made by a decorator that reads `cls.__dict__`.
+=== base m.py
+class flag_value:
+    def __init__(self, func):
+        self.flag = func(None)
+        self.__doc__ = func.__doc__
+
+    def __get__(self, instance, owner):
+        if instance is None:
+            return self
+        return instance._has_flag(self.flag)
+
+    def __set__(self, instance, value):
+        instance._set_flag(self.flag, value)
+
+
+def fill_with_flags(*, inverted=False):
+    def decorator(cls):
+        cls.VALID_FLAGS = {
+            name: value.flag
+            for name, value in cls.__dict__.items()
+            if isinstance(value, flag_value)
+        }
+        if inverted:
+            cls.DEFAULT_VALUE = -1 + (2 ** max(cls.VALID_FLAGS.values()).bit_length())
+        else:
+            cls.DEFAULT_VALUE = 0
+        return cls
+
+    return decorator
+
+
+class BaseFlags:
+    __slots__ = ("value",)
+
+    def _has_flag(self, o):
+        return (self.value & o) == o
+
+    def _set_flag(self, o, toggle):
+        if toggle is True:
+            self.value |= o
+        elif toggle is False:
+            self.value &= ~o
+        else:
+            raise TypeError("Value to set must be a bool.")
+
+
+@fill_with_flags()
+class Intents(BaseFlags):
+    __slots__ = ()
+
+    def __init__(self, **kwargs):
+        self.value = self.DEFAULT_VALUE
+        for key, value in kwargs.items():
+            if key not in self.VALID_FLAGS:
+                raise TypeError(f"{key!r} is not a valid flag name.")
+            setattr(self, key, value)
+
+    @classmethod
+    def all(cls):
+        bits = max(cls.VALID_FLAGS.values()).bit_length()
+        value = (1 << bits) - 1
+        self = cls.__new__(cls)
+        self.value = value
+        return self
+
+    @classmethod
+    def default(cls):
+        self = cls.all()
+        self.members = False
+        return self
+
+    @flag_value
+    def guilds(self):
+        """guilds"""
+        return 1 << 0
+
+    @flag_value
+    def members(self):
+        """members"""
+        return 1 << 1
+
+
+def guilds(n: int):
+    i = Intents.default()
+    return [i.guilds, i.members, i.value, sorted(Intents.VALID_FLAGS)]
+
+
+def given(on: bool):
+    i = Intents(members=on)
+    return [i.guilds, i.members, i.value]
+=== head m.py
+class flag_value:
+    def __init__(self, func):
+        self.flag = func(None)
+        self.__doc__ = func.__doc__
+
+    def __get__(self, instance, owner):
+        if instance is None:
+            return self
+        return instance._has_flag(self.flag)
+
+    def __set__(self, instance, value):
+        instance._set_flag(self.flag, value)
+
+
+def fill_with_flags(*, inverted=False):
+    def decorator(cls):
+        cls.VALID_FLAGS = {
+            name: value.flag
+            for name, value in cls.__dict__.items()
+            if isinstance(value, flag_value)
+        }
+        if inverted:
+            cls.DEFAULT_VALUE = -1 + (2 ** max(cls.VALID_FLAGS.values()).bit_length())
+        else:
+            cls.DEFAULT_VALUE = 0
+        return cls
+
+    return decorator
+
+
+class BaseFlags:
+    __slots__ = ("value",)
+
+    def _has_flag(self, o):
+        return (self.value & o) == o
+
+    def _set_flag(self, o, toggle):
+        if toggle is True:
+            self.value |= o
+        elif toggle is False:
+            self.value &= ~o
+        else:
+            raise TypeError("Value to set must be a bool.")
+
+
+@fill_with_flags()
+class Intents(BaseFlags):
+    __slots__ = ()
+
+    def __init__(self, **kwargs):
+        self.value = self.DEFAULT_VALUE
+        for key, value in kwargs.items():
+            if key not in self.VALID_FLAGS:
+                raise TypeError(f"{key!r} is not a valid flag name.")
+            setattr(self, key, value)
+
+    @classmethod
+    def all(cls):
+        bits = max(cls.VALID_FLAGS.values()).bit_length()
+        value = (1 << bits) - 1
+        self = cls.__new__(cls)
+        self.value = value
+        return self
+
+    @classmethod
+    def default(cls):
+        self = cls.all()
+        self.members = False
+        return self
+
+    @flag_value
+    def guilds(self):
+        """guilds"""
+        return 1 << 0
+
+    @flag_value
+    def members(self):
+        """members"""
+        return 1 << 2
+
+
+def guilds(n: int):
+    i = Intents.default()
+    return [i.guilds, i.members, i.value, sorted(Intents.VALID_FLAGS)]
+
+
+def given(on: bool):
+    i = Intents(members=on)
+    return [i.guilds, i.members, i.value]
+=== expect
+m.Intents.__init__: same
+m.Intents.all: output_changed
+m.Intents.default: output_changed
+m.Intents.guilds: same
+m.Intents.members: same
+m.given: same output_changed
+m.guilds: output_changed

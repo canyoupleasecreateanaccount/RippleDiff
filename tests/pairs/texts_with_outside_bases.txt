@@ -1,0 +1,140 @@
+Texts of objects whose class has a base from outside.
+=== base m.py
+import outside
+from django.db import models
+from pydantic import BaseModel
+
+
+class Meta(BaseModel):
+    dc: dict = {}
+
+    def text(self, n: int):
+        if not self.dc:
+            return [n + 1, str(self)]
+        return f"{self.dc} {self!r}"
+
+    def dumped(self, n: int):
+        return [n + 1, repr(self), "%s" % self, "{}".format(self)]
+
+
+class Named(models.Model):
+    def label(self, n: int):
+        return str(self) + f"{self}" + str(n + 1)
+
+
+class Deep(Meta):
+    dlhub: outside.Any
+    index = ""
+
+    def __init__(self, index="mdf", **data):
+        super().__init__(**data)
+        self.index = index
+        self.dlhub = outside.Client(index)
+
+    def text2(self, n: int):
+        return [n + 1, str(self)]
+
+
+def keys(n: int):
+    m = Meta(dc={"a": n})
+    return [m.dc.keys, n + 1]
+
+
+class Row(models.Model):
+    def __init__(self, title):
+        super().__init__()
+        self.title = title
+
+
+def two(n: int):
+    a, b = Row(n), Row(n + 1)
+    same = str(a) == str(a)
+    c = str(a)
+    a.title = 5
+    return [n + 1, same, c == str(a), str(a) == str(b), "n " + str(b), [str(x) for x in (a, b)], str([a]), ",".join(map(str, [a, b])), len(str(b)) > 3]
+
+
+def described(n: int):
+    a = Row(n + 1)
+    return f"{a!r} {a} {a:>10}"
+
+
+def logged(n: int):
+    a = Row(n)
+    print(a, str(a))
+    d = {str(a): n}
+    return sorted(d.values()) + [n + 1]
+=== head m.py
+import outside
+from django.db import models
+from pydantic import BaseModel
+
+
+class Meta(BaseModel):
+    dc: dict = {}
+
+    def text(self, n: int):
+        if not self.dc:
+            return [n + 2, str(self)]
+        return f"{self.dc} {self!r}"
+
+    def dumped(self, n: int):
+        return [n + 2, repr(self), "%s" % self, "{}".format(self)]
+
+
+class Named(models.Model):
+    def label(self, n: int):
+        return str(self) + f"{self}" + str(n + 2)
+
+
+class Deep(Meta):
+    dlhub: outside.Any
+    index = ""
+
+    def __init__(self, index="mdf", **data):
+        super().__init__(**data)
+        self.index = index
+        self.dlhub = outside.Client(index)
+
+    def text2(self, n: int):
+        return [n + 2, str(self)]
+
+
+def keys(n: int):
+    m = Meta(dc={"a": n})
+    return [m.dc.keys, n + 2]
+
+
+class Row(models.Model):
+    def __init__(self, title):
+        super().__init__()
+        self.title = title
+
+
+def two(n: int):
+    a, b = Row(n), Row(n + 1)
+    same = str(a) == str(a)
+    c = str(a)
+    a.title = 5
+    return [n + 2, same, c == str(a), str(a) == str(b), "n " + str(b), [str(x) for x in (a, b)], str([a]), ",".join(map(str, [a, b])), len(str(b)) > 3]
+
+
+def described(n: int):
+    a = Row(n + 2)
+    return f"{a!r} {a} {a:>10}"
+
+
+def logged(n: int):
+    a = Row(n)
+    print(a, str(a))
+    d = {str(a): n}
+    return sorted(d.values()) + [n + 2]
+=== expect
+m.Deep.text2: output_changed
+m.Meta.dumped: output_changed
+m.Meta.text: output_changed
+m.Named.label: output_changed
+m.described: outside_changed
+m.keys: output_changed
+m.logged: output_changed
+m.two: output_changed

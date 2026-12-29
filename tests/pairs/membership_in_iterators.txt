@@ -1,0 +1,72 @@
+Membership in iterators.
+=== base m.py
+import itertools
+import psutil
+
+
+def running(name: str):
+    if name in (p.name() for p in psutil.process_iter()):
+        return 1
+    return 0
+
+
+def found(n: int):
+    it = iter([1, 2.0, "x", n, float("nan"), 7])
+    was = 2 in it
+    return was, list(it), 1
+
+
+def forever(n: int):
+    return n in itertools.count(3), 1
+
+
+def never():
+    return "x" in itertools.count(3), 1
+
+
+def lines(path: str):
+    with open(path) as f:
+        return "# done\n" in (x for x in f), 1
+
+
+def outside(x):
+    return psutil.boot_time() in map(int, ["1", "2"]), 1
+=== head m.py
+import itertools
+import psutil
+
+
+def running(name: str):
+    if name in (p.name() for p in psutil.process_iter()):
+        return 2
+    return 0
+
+
+def found(n: int):
+    it = iter([1, 2.0, "x", n, float("nan"), 7])
+    was = 2 in it
+    return was, list(it), 2
+
+
+def forever(n: int):
+    return n in itertools.count(3), 2
+
+
+def never():
+    return "x" in itertools.count(3), 2
+
+
+def lines(path: str):
+    with open(path) as f:
+        return "# done\n" in (x for x in f), 2
+
+
+def outside(x):
+    return psutil.boot_time() in map(int, ["1", "2"]), 2
+=== expect
+m.forever: output_changed unknown
+m.found: output_changed
+m.lines: output_changed
+m.never: unknown
+m.outside: output_changed
+m.running: same output_changed

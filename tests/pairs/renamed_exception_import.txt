@@ -1,0 +1,95 @@
+The same exception class imported in another way, and other classes.
+=== base m.py
+from requests import Timeout
+import lib.errors
+from lib import errors
+import requests
+from lib.errors import Failed as Old
+
+
+def dotted(a: int):
+    raise errors.Failed("x")
+
+
+def full(a: int):
+    raise lib.errors.Failed("x")
+
+
+def alias(a: int):
+    raise Old("x")
+
+
+def other(a: int):
+    raise requests.Timeout("x")
+
+
+def caught(a: int):
+    try:
+        raise errors.Failed("x")
+    except errors.Failed:
+        return 1
+
+
+def late(a: int):
+    raise errors.Failed("x")
+
+
+def own(a: int):
+    raise errors.Failed("x")
+
+
+def of_one_name(a: int):
+    raise Timeout("x")
+=== head m.py
+from httpx import Timeout
+import httpx
+from lib.errors import Failed
+
+
+class Mine(Failed):
+    pass
+
+
+def dotted(a: int):
+    raise Failed("x")
+
+
+def full(a: int):
+    raise Failed("x")
+
+
+def alias(a: int):
+    raise Failed("x")
+
+
+def other(a: int):
+    raise httpx.Timeout("x")
+
+
+def caught(a: int):
+    try:
+        raise Failed("x")
+    except Failed:
+        return 1
+
+
+def late(a: int):
+    from lib.errors import Failed as F
+    raise F("x")
+
+
+def own(a: int):
+    raise Mine("x")
+
+
+def of_one_name(a: int):
+    raise Timeout("x")
+=== expect
+m.alias: same_error
+m.caught: same
+m.dotted: same_error
+m.full: same_error
+m.late: same_error
+m.of_one_name: error_changed
+m.other: error_changed
+m.own: error_changed

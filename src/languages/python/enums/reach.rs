@@ -12,6 +12,7 @@ use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
 
 use crate::languages::python::ParsedModule;
+use crate::languages::python::eval::global_names;
 
 /// The most top-level statements one digest covers one by one. A name whose
 /// binding reaches more code has a digest made of those of the statements it
@@ -40,6 +41,9 @@ struct V<'t> {
     depth: u32,
     /// Inside a comprehension, whose targets are its own.
     comprehension: u32,
+    /// Variables of the function that hold `globals()`; `None` when the
+    /// module does not call it.
+    namespaces: Option<HashSet<String>>,
 }
 /// Names a function body assigns, with the names it declares `global`.
 #[derive(Default)]
@@ -90,6 +94,27 @@ impl<'a> Visitor<'a> for V<'_> {
                     self.top.reads.insert(format!("{}.{}", n.id, a.attr.id));
                 }
             }
+            // `globals()["name"] = value` in a function.
+            Expr::Subscript(s)
+                if self.depth > 0
+                    && let Some(held) = &self.namespaces
+                    && let Expr::StringLiteral(name) = &*s.slice
+                    && match &*s.value {
+                        Expr::Name(n) => held.contains(n.id.as_str()),
+                        Expr::Call(c) => {
+                            c.arguments.is_empty()
+                                && matches!(&*c.func, Expr::Name(n) if n.id.as_str() == "globals")
+                        }
+                        _ => false,
+                    } =>
+            {
+                let name = name.value.to_str().to_owned();
+                if s.ctx.is_store() {
+                    self.top.values.insert(name.clone());
+                    self.top.bound.insert(name.clone());
+                }
+                self.top.reads.insert(name);
+            }
             Expr::ListComp(_) | Expr::SetComp(_) | Expr::DictComp(_) | Expr::Generator(_) => {
                 self.comprehension += 1;
                 walk_expr(self, expr);
@@ -116,9 +141,15 @@ impl V<'_> {
                     self.top.values.insert(g.clone());
                     self.top.bound.insert(g.clone());
                 }
+                let held = self
+                    .namespaces
+                    .is_some()
+                    .then(|| global_names::held(&f.body));
+                let around = std::mem::replace(&mut self.namespaces, held);
                 self.depth += 1;
                 walk_stmt(self, stmt);
                 self.depth -= 1;
+                self.namespaces = around;
             }
             Stmt::ClassDef(c) => {
                 if self.depth == 0 {
@@ -159,6 +190,7 @@ pub fn bound_at_import(stmt: &Stmt) -> HashSet<String> {
         inside: false,
         depth: 0,
         comprehension: 0,
+        namespaces: None,
     }
     .statement(stmt);
     top.bound
@@ -206,6 +238,7 @@ impl<'a> Reach<'a> {
         let tops: BTreeMap<&str, Vec<Top>> = modules
             .iter()
             .map(|(name, m)| {
+                let calls = m.text.contains("globals()");
                 let all = m.ast.body.iter().map(|stmt| {
                     let mut top = Top::default();
                     V {
@@ -215,6 +248,7 @@ impl<'a> Reach<'a> {
                         inside: false,
                         depth: 0,
                         comprehension: 0,
+                        namespaces: calls.then(HashSet::default),
                     }
                     .visit_stmt(stmt);
                     top
@@ -498,6 +532,14 @@ impl<'a> Reach<'a> {
     /// computed value that `known` does not cover.
     pub fn bound(&self, known: &dyn Fn(&str) -> bool) -> BTreeMap<String, String> {
         let mut out = BTreeMap::new();
+        // The last parts of what modules import and read of modules
+        // (`from pkg import __version__`, `pkg.__version__`).
+        let tops = self.tops.values().flatten();
+        let taken: HashSet<&str> = (self.aliases.values().flat_map(|a| a.values()))
+            .chain(tops.flat_map(|t| t.imports.iter().chain(&t.reads)))
+            .filter_map(|full| Some(full.rsplit_once('.')?.1))
+            .filter(|n| n.starts_with('_'))
+            .collect();
         for (module, all) in &self.tops {
             // Read in functions, by other module-level code or, for all this
             // module knows, by code that imports it with `*`.
@@ -508,7 +550,7 @@ impl<'a> Reach<'a> {
             let candidates: BTreeSet<&str> = all
                 .iter()
                 .flat_map(|t| t.values.iter().map(String::as_str))
-                .filter(|n| read.contains(n) || !n.starts_with('_'))
+                .filter(|n| read.contains(n) || !n.starts_with('_') || taken.contains(n))
                 .collect();
             for name in candidates {
                 let full = format!("{module}.{name}");

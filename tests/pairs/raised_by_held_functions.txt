@@ -1,0 +1,153 @@
+Functions and inputs held in variables that make the exception to raise.
+=== base m.py
+from lib.errors import Failed
+
+
+class Mine(Exception):
+    def __init__(self, text, code=0):
+        super().__init__(text)
+        self.code = code
+
+    @classmethod
+    def bad(cls, text):
+        return cls(text, 1)
+
+
+def closure(a: int):
+    def failure(text):
+        return Mine(text, 1)
+    raise failure("x")
+
+
+def outside(a: int):
+    def failure(text):
+        return Failed(text, 1)
+    raise failure("x")
+
+
+def method(a: int):
+    make = Mine.bad
+    raise make("x")
+
+
+def given(a: int, exception):
+    raise exception("x", 1)
+
+
+def default(a: int, error=None):
+    raise error("x1")
+
+
+def caught(a: int, exception):
+    try:
+        raise exception("x")
+    except ValueError as e:
+        return str(e), 1
+
+
+def as_class(a: int):
+    def pick():
+        return KeyError
+    raise pick()
+
+
+def nothing(a: int):
+    def failure():
+        return None
+    raise failure()
+
+
+def passed(a: int, error: Exception):
+    if a > 1:
+        raise error
+    return a
+
+
+def kinds(a: int, error):
+    try:
+        raise error
+    except Mine as e:
+        return "mine", 1
+    except Exception as e:
+        return "other", 1
+=== head m.py
+from lib.errors import Failed
+
+
+class Mine(Exception):
+    def __init__(self, text, code=0):
+        super().__init__(text)
+        self.code = code
+
+    @classmethod
+    def bad(cls, text):
+        return cls(text, 2)
+
+
+def closure(a: int):
+    def failure(text):
+        return Mine(text, 2)
+    raise failure("x")
+
+
+def outside(a: int):
+    def failure(text):
+        return Failed(text, 2)
+    raise failure("x")
+
+
+def method(a: int):
+    make = Mine.bad
+    raise make("x")
+
+
+def given(a: int, exception):
+    raise exception("x", 2)
+
+
+def default(a: int, error=None):
+    raise error("x2")
+
+
+def caught(a: int, exception):
+    try:
+        raise exception("x")
+    except ValueError as e:
+        return str(e), 2
+
+
+def as_class(a: int):
+    def pick():
+        return KeyError
+    raise pick()
+
+
+def nothing(a: int):
+    def failure():
+        return None
+    raise failure()
+
+
+def passed(a: int, error: Exception):
+    if a > 2:
+        raise error
+    return a
+
+
+def kinds(a: int, error):
+    try:
+        raise error
+    except Mine as e:
+        return "mine", 2
+    except Exception as e:
+        return "other", 2
+=== expect
+m.Mine.bad: output_changed
+m.caught: same_error output_changed
+m.closure: error_changed
+m.default: same_error outside_changed
+m.given: outside_changed
+m.kinds: output_changed
+m.method: error_changed
+m.outside: outside_changed
+m.passed: same same_error branch_changed error_changed

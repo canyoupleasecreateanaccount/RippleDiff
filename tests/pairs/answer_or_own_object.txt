@@ -1,0 +1,108 @@
+The data an outside call gives, or an object of the analyzed code made from it.
+=== base m.py
+import logging
+
+import requests
+
+
+class Job:
+    def __init__(self, name, steps):
+        self.name = name
+        self.steps = steps
+
+
+class Same:
+    def __init__(self, name):
+        self.name = name
+
+    def __eq__(self, other):
+        return True
+
+
+class Client:
+    def __init__(self, url: str):
+        self.url = url
+
+    def job(self, id: int):
+        r = requests.get(f"{self.url}/{id}", timeout=3)
+        data = r.json()["data"]
+        if 1 == 1:
+            return data
+        return Job(**data)
+
+    def same(self, id: int):
+        r = requests.get(f"{self.url}/{id}", timeout=3)
+        data = r.json()["data"]
+        if 1 == 1:
+            return data
+        return Same(data["name"])
+
+    def hooked(self, id: int):
+        r = requests.get(f"{self.url}/{id}", object_hook=Job)
+        data = r.json()["data"]
+        if 1 == 1:
+            return data
+        return Job(1, 2)
+
+    def sent(self, id: int):
+        r = requests.get(f"{self.url}/{id}", hook=self)
+        data = r.json()["data"]
+        if 1 == 1:
+            return data
+        return self
+=== head m.py
+import logging
+
+import requests
+
+
+class Job:
+    def __init__(self, name, steps):
+        self.name = name
+        self.steps = steps
+
+
+class Same:
+    def __init__(self, name):
+        self.name = name
+
+    def __eq__(self, other):
+        return True
+
+
+class Client:
+    def __init__(self, url: str):
+        self.url = url
+
+    def job(self, id: int):
+        r = requests.get(f"{self.url}/{id}", timeout=3)
+        data = r.json()["data"]
+        if 2 == 1:
+            return data
+        return Job(**data)
+
+    def same(self, id: int):
+        r = requests.get(f"{self.url}/{id}", timeout=3)
+        data = r.json()["data"]
+        if 2 == 1:
+            return data
+        return Same(data["name"])
+
+    def hooked(self, id: int):
+        r = requests.get(f"{self.url}/{id}", object_hook=Job)
+        data = r.json()["data"]
+        if 2 == 1:
+            return data
+        return Job(1, 2)
+
+    def sent(self, id: int):
+        r = requests.get(f"{self.url}/{id}", hook=self)
+        data = r.json()["data"]
+        if 2 == 1:
+            return data
+        return self
+=== expect
+m.Client.hooked: output_changed branch_changed
+m.Client.job: output_changed branch_changed
+m.Client.same: output_changed branch_changed
+m.Client.sent: output_changed branch_changed

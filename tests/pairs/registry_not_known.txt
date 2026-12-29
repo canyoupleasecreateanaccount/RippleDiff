@@ -1,0 +1,147 @@
+A decorator whose registry is not known when the class is made.
+=== base m.py
+import os
+import plugins
+
+
+class Factory:
+    made = plugins.load()
+
+    @classmethod
+    def register(cls, name=None):
+        def register_class(k):
+            key = k.__name__
+            if key in cls.made:
+                raise ValueError(f"{key} is there")
+            cls.made[key] = k
+            return k
+
+        def register_with_name(key):
+            def decorator(k):
+                if key in cls.made:
+                    raise ValueError(f"{key} is there")
+                cls.made[key] = k
+                return k
+
+            return decorator
+
+        if name is None:
+            return register_class
+        elif isinstance(name, str):
+            return register_with_name(name)
+        elif callable(name):
+            return register_class(name)
+        else:
+            raise TypeError("no name")
+
+    @classmethod
+    def changing(cls, name=None):
+        def register_class(k):
+            if k.__name__ in cls.made:
+                raise ValueError("there")
+            k.size = lambda self, k: 5
+            return k
+
+        return register_class(name)
+
+
+@Factory.register
+class Plain:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n * k + 1
+
+
+@Factory.register("named")
+class Named:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n - k + 1
+
+
+@Factory.changing
+class Changed:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n - k + 1
+=== head m.py
+import os
+import plugins
+
+
+class Factory:
+    made = plugins.load()
+
+    @classmethod
+    def register(cls, name=None):
+        def register_class(k):
+            key = k.__name__
+            if key in cls.made:
+                raise ValueError(f"{key} is there")
+            cls.made[key] = k
+            return k
+
+        def register_with_name(key):
+            def decorator(k):
+                if key in cls.made:
+                    raise ValueError(f"{key} is there")
+                cls.made[key] = k
+                return k
+
+            return decorator
+
+        if name is None:
+            return register_class
+        elif isinstance(name, str):
+            return register_with_name(name)
+        elif callable(name):
+            return register_class(name)
+        else:
+            raise TypeError("no name")
+
+    @classmethod
+    def changing(cls, name=None):
+        def register_class(k):
+            if k.__name__ in cls.made:
+                raise ValueError("there")
+            k.size = lambda self, k: 5
+            return k
+
+        return register_class(name)
+
+
+@Factory.register
+class Plain:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n * k + 2
+
+
+@Factory.register("named")
+class Named:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n - k + 2
+
+
+@Factory.changing
+class Changed:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n - k + 2
+=== expect
+m.Changed.size: output_changed
+m.Named.size: output_changed
+m.Plain.size: output_changed

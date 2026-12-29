@@ -1,0 +1,98 @@
+Objects looked up by an id from outside.
+=== base m.py
+import api
+import pb2
+
+
+class Conv:
+    def __init__(self, conversation, events=[], token=None):
+        self._conversation = conversation
+        self._events = []
+        self.token = token
+
+    @property
+    def id_(self):
+        return self._conversation.conversation_id.id
+
+    def update(self, conversation):
+        self._conversation = conversation
+
+
+class Convs:
+    def __init__(self, client, states):
+        self._client = client
+        self._dict = {}
+        for s in states:
+            self._add(s.conversation, s.event, s.token)
+
+    def _add(self, conversation, events=[], token=None):
+        conv_id = conversation.conversation_id.id
+        conv = Conv(conversation, events, token)
+        self._dict[conv_id] = conv
+        return conv
+
+    async def _get(self, conv_id):
+        conv = self._dict.get(conv_id, None)
+        if conv is None:
+            res = await self._client.get_conversation(pb2.Request(id=conv_id))
+            return self._add(res.state.conversation, token=1)
+        else:
+            return conv
+
+    async def delta(self, conversation):
+        conv_id = conversation.conversation_id.id
+        conv = self._dict.get(conv_id, None)
+        if conv is None:
+            await self._get(conv_id)
+        else:
+            conv.update(conversation)
+=== head m.py
+import api
+import pb2
+
+
+class Conv:
+    def __init__(self, conversation, events=[], token=None):
+        self._conversation = conversation
+        self._events = []
+        self.token = token
+
+    @property
+    def id_(self):
+        return self._conversation.conversation_id.id
+
+    def update(self, conversation):
+        self._conversation = conversation
+
+
+class Convs:
+    def __init__(self, client, states):
+        self._client = client
+        self._dict = {}
+        for s in states:
+            self._add(s.conversation, s.event, s.token)
+
+    def _add(self, conversation, events=[], token=None):
+        conv_id = conversation.conversation_id.id
+        conv = Conv(conversation, events, token)
+        self._dict[conv_id] = conv
+        return conv
+
+    async def _get(self, conv_id):
+        conv = self._dict.get(conv_id, None)
+        if conv is None:
+            res = await self._client.get_conversation(pb2.Request(id=conv_id))
+            return self._add(res.state.conversation, token=2)
+        else:
+            return conv
+
+    async def delta(self, conversation):
+        conv_id = conversation.conversation_id.id
+        conv = self._dict.get(conv_id, None)
+        if conv is None:
+            await self._get(conv_id)
+        else:
+            conv.update(conversation)
+=== expect
+m.Convs._get: output_changed
+m.Convs.delta: output_changed

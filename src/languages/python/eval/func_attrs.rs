@@ -285,6 +285,14 @@ impl<'s> Interp<'s> {
         if known.is_some() {
             return Ok(Some(known));
         }
+        // `getattr(int, "__lt__").__doc__`, `len.__doc__`.
+        if name == "__doc__" && builtin && kept && f.partial.is_empty() {
+            let of = f.symbol.trim_start_matches("<builtin>.");
+            return Ok(Some(match comparison_doc(of) {
+                Some(doc) => Some(Value::str(&doc)),
+                None => self.external_name(&format!("{of}.__doc__")),
+            }));
+        }
         let every = FUNCTION_DUNDERS.binary_search(&name).is_ok();
         let lacks = if builtin {
             // `len.calls`, not `os.path.join.calls`, which is no builtin.
@@ -317,6 +325,27 @@ impl<'s> Interp<'s> {
                 f.symbol
             ),
         })))
+    }
+
+    /// `f.__dict__` looked up by `name`: `Some(None)` when it is not there,
+    /// `None` when that is not known.
+    pub(super) fn func_own(&self, f: &FuncVal, name: &str) -> Option<Option<Value>> {
+        let index = self.snap.enums();
+        if !self.one_function(f)
+            || self.made_by_others(f)
+            || f.attrs_unknown()
+            || f.bound.is_some()
+            || FUNCTION_DUNDERS.contains(&name)
+            || index.open_functions.contains(&f.symbol)
+            || index.loose_attributes.contains("*")
+            || index.loose_attributes.contains(name)
+        {
+            return None;
+        }
+        match self.stored_on(f, name) {
+            Some(v) => Some(Some(v?)),
+            None => Some(None),
+        }
     }
 
     /// `f.__dict__` as a dict of its own; `None` when not all of it, or its
@@ -448,11 +477,19 @@ impl<'s> Interp<'s> {
     fn keeps_results(&self, f: &FuncVal) -> bool {
         let of = || {
             let (def, _, _) = self.snap.function(&f.symbol)?;
-            let head = match &def.decorator_list.first()?.expression {
+            let module = self.snap.module_of(&f.symbol).unwrap_or_default();
+            // A class method and a static method have the attributes of
+            // the function they wrap.
+            let made = def.decorator_list.iter().map(|d| match &d.expression {
                 Expr::Call(c) => c.func.as_ref(),
                 e => e,
+            });
+            let kind = |e: &&Expr| {
+                matches!(e, Expr::Name(n)
+                    if matches!(n.id.as_str(), "classmethod" | "staticmethod"))
             };
-            let module = self.snap.module_of(&f.symbol).unwrap_or_default();
+            let mut made = made;
+            let head = made.find(|e| !kind(e))?;
             self.snap.enums().resolve(module, &dotted(head)?)
         };
         !f.raw
@@ -836,4 +873,18 @@ fn flags(
             }
             + if def.parameters.kwarg.is_some() { 8 } else { 0 },
     )
+}
+
+/// The docstring of a comparison method of a builtin class (`int.__lt__`).
+fn comparison_doc(method: &str) -> Option<String> {
+    let sign = match method.rsplit_once('.')?.1 {
+        "__lt__" => "<",
+        "__le__" => "<=",
+        "__eq__" => "==",
+        "__ne__" => "!=",
+        "__gt__" => ">",
+        "__ge__" => ">=",
+        _ => return None,
+    };
+    Some(format!("Return self{sign}value."))
 }

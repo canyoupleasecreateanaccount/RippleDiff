@@ -174,7 +174,9 @@ impl<'s> Interp<'s> {
     fn raised_outside(&mut self, class: &str, call: &str) -> Abort {
         let outside = |what: &str| value::external_object(&format!("{call}.{what}"));
         let object = if !is_known_exception(class) {
-            value::external_object(&format!("{class}({call})"))
+            let v = value::external_object(&format!("{class}({call})"));
+            value::note_exception_args(&v, class, Vec::new());
+            v
         } else if is_os_error(class) {
             value::exception_with_args(class, vec![outside("errno"), outside("strerror")])
         } else if class.starts_with("Unicode") {

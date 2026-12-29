@@ -1,203 +1,73 @@
-Names of a module that its functions set, at import and later.
+Module names that only functions set.
 === base m.py
-import tools
-from tools import echo, level
+_c = None
 
 
-def limit():
-    return 1
+def get():
+    global _c
+    if _c is None:
+        _c = {}
+    return _c
 
 
-class Small:
-    size = 1
+def put(n: int):
+    get()["a"] = n + 1
+    return get()
 
 
-class Big:
-    size = 9
+def late():
+    global _late
+    _late = {}
 
 
-kind = Small
+def has(n: int):
+    if "_late" not in globals():
+        late()
+    _late["a"] = n + 1
+    return _late
 
 
-def grow():
-    global kind
-    kind = Big
-
-
-def by_import(text: str):
-    return echo(text) * limit()
-
-
-def by_module(text: str):
-    return tools.echo(text) * limit(), level
-
-
-def after_a_call():
-    tools.loud()
-    return tools.echo("a"), echo("a"), tools.level, limit()
-
-
-def only_functions_bind(text: str):
-    return tools.chosen(text) * limit()
-
-
-def class_set_later():
-    return kind().size * limit()
-
-
-def class_set_now():
-    grow()
-    return kind().size * limit()
-
-
-def asked_before():
-    if kind is Big:
-        return 0
-    return kind().size * limit()
-=== base tools.py
-import os
-
-
-def _quiet(text):
-    return "q" + text
-
-
-def _loud(text):
-    return "l" + text
-
-
-echo = None
-level = 0
-
-
-def loud():
-    global echo, level
-    echo = _loud
-    level = 5
-
-
-def quiet():
-    global echo, level
-    echo = _quiet
-    level += 1
-
-
-if os.environ.get("SHOP_LOUD"):
-    loud()
-else:
-    quiet()
-
-
-def choose():
-    global chosen
-    chosen = _loud
-
-
-def choose_other():
-    global chosen
-    chosen = _quiet
+def tried(n: int):
+    try:
+        x = _late
+    except NameError:
+        x = 0
+    return x, n + 1
 === head m.py
-import tools
-from tools import echo, level
+_c = None
 
 
-def limit():
-    return 2
+def get():
+    global _c
+    if _c is None:
+        _c = {}
+    return _c
 
 
-class Small:
-    size = 1
+def put(n: int):
+    get()["a"] = n + 2
+    return get()
 
 
-class Big:
-    size = 9
+def late():
+    global _late
+    _late = {}
 
 
-kind = Small
+def has(n: int):
+    if "_late" not in globals():
+        late()
+    _late["a"] = n + 2
+    return _late
 
 
-def grow():
-    global kind
-    kind = Big
-
-
-def by_import(text: str):
-    return echo(text) * limit()
-
-
-def by_module(text: str):
-    return tools.echo(text) * limit(), level
-
-
-def after_a_call():
-    tools.loud()
-    return tools.echo("a"), echo("a"), tools.level, limit()
-
-
-def only_functions_bind(text: str):
-    return tools.chosen(text) * limit()
-
-
-def class_set_later():
-    return kind().size * limit()
-
-
-def class_set_now():
-    grow()
-    return kind().size * limit()
-
-
-def asked_before():
-    if kind is Big:
-        return 0
-    return kind().size * limit()
-=== head tools.py
-import os
-
-
-def _quiet(text):
-    return "q" + text
-
-
-def _loud(text):
-    return "l" + text
-
-
-echo = None
-level = 0
-
-
-def loud():
-    global echo, level
-    echo = _loud
-    level = 5
-
-
-def quiet():
-    global echo, level
-    echo = _quiet
-    level += 1
-
-
-if os.environ.get("SHOP_LOUD"):
-    loud()
-else:
-    quiet()
-
-
-def choose():
-    global chosen
-    chosen = _loud
-
-
-def choose_other():
-    global chosen
-    chosen = _quiet
+def tried(n: int):
+    try:
+        x = _late
+    except NameError:
+        x = 0
+    return x, n + 2
 === expect
-m.by_import: output_changed
-m.by_module: output_changed
-m.after_a_call: output_changed
-m.only_functions_bind: output_changed
-m.class_set_later: output_changed
-m.class_set_now: output_changed
-m.asked_before: same output_changed
+m.has: outside_changed output_changed
+m.put: output_changed
+m.tried: output_changed

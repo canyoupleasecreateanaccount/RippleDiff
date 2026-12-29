@@ -443,10 +443,10 @@ m.r6: output_changed
 m.r7: output_changed
 m.r9: output_changed
 m.j1: output_changed
-m.j2: unknown
+m.j2: output_changed
 m.j3: output_changed
 m.j4: output_changed
-m.j5: unknown
+m.j5: output_changed
 m.j6: output_changed
 k.name1: same
 k.name2: same

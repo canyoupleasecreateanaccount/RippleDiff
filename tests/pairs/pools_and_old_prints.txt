@@ -1,0 +1,92 @@
+A pool used by `with await`, a text that is not known given on, `print >> file`.
+=== base m.py
+import sys
+
+import api
+import click
+
+
+def say(msg: str):
+    click.secho(msg, fg="green")
+
+
+def get(name: str):
+    res = api.get(name)
+    env = "\n".join([f"{k}={v}" for k, v in res.environment.items()])
+    say(f"Available {res.name}: {env}")
+    return 1
+
+
+class W:
+    def __init__(self, pool):
+        self.pool = pool
+
+    async def finish(self, n: int):
+        with await self.pool as conn:
+            await conn.unwatch()
+            tr = conn.multi_exec()
+            tr.delete(n + 1)
+            await tr.execute()
+
+    async def enqueue(self, n: int):
+        with await self.pool as conn:
+            pipe = conn.pipeline()
+            pipe.unwatch()
+            pipe.watch(n + 1)
+            return await pipe.execute()
+
+
+def told(n: int):
+    print >> sys.stderr, "n is", n
+    out = open("x", "w")
+    print >> out, n
+    print >> sys.stderr
+    return n + 1
+=== head m.py
+import sys
+
+import api
+import click
+
+
+def say(msg: str):
+    click.secho(msg, fg="green")
+
+
+def get(name: str):
+    res = api.get(name)
+    env = "\n".join([f"{k}={v}" for k, v in res.environment.items()])
+    say(f"Available {res.name}: {env}")
+    return 2
+
+
+class W:
+    def __init__(self, pool):
+        self.pool = pool
+
+    async def finish(self, n: int):
+        with await self.pool as conn:
+            await conn.unwatch()
+            tr = conn.multi_exec()
+            tr.delete(n + 2)
+            await tr.execute()
+
+    async def enqueue(self, n: int):
+        with await self.pool as conn:
+            pipe = conn.pipeline()
+            pipe.unwatch()
+            pipe.watch(n + 2)
+            return await pipe.execute()
+
+
+def told(n: int):
+    print >> sys.stderr, "n is", n
+    out = open("x", "w")
+    print >> out, n
+    print >> sys.stderr
+    return n + 2
+=== expect
+m.W.enqueue: outside_changed
+m.W.finish: outside_changed
+m.get: output_changed
+m.told: output_changed

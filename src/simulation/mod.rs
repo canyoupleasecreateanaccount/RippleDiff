@@ -809,6 +809,8 @@ struct SideOutcome {
     built_before: Vec<(String, Option<Value>)>,
     /// See [`eval::RunResult::raised`].
     raised: Option<Val>,
+    /// See [`eval::RunResult::raised_class`].
+    raised_class: Option<String>,
     /// See [`eval::RunResult::state_built`].
     state_built: funcs::State,
     /// See [`eval::RunResult::module_state`]; `None`: what is in one is not
@@ -944,6 +946,7 @@ impl SideOutcome {
             args_after: Vec::new(),
             built_before: Vec::new(),
             raised: None,
+            raised_class: None,
             state_built: Default::default(),
             module_state: Default::default(),
             module_unknown: BTreeMap::new(),
@@ -1108,6 +1111,7 @@ fn run_side_unguarded(
             args_after: Vec::new(),
             built_before: Vec::new(),
             raised: None,
+            raised_class: None,
             state_built: Default::default(),
             module_state: Default::default(),
             module_unknown: BTreeMap::new(),
@@ -1586,6 +1590,7 @@ fn run_side_unguarded(
         args_after,
         built_before,
         raised: out.raised,
+        raised_class: out.raised_class,
         state_built,
         module_state,
         module_unknown,
@@ -1938,6 +1943,7 @@ fn surely_differ(b: &Value, a: &Value, depth: usize) -> bool {
             })
         }
         (Value::Func(_), other) | (other, Value::Func(_)) => plain(other),
+        _ if crate::languages::python::value::data_and_object(b, a) => true,
         // An object of the analyzed code against plain data.
         (Value::Object(o), other) | (other, Value::Object(o)) => {
             plain(other) && !is_placeholder(&o.class) && b.type_name() != a.type_name()
@@ -2656,12 +2662,30 @@ fn paired(
     );
     // Both raise the same type of exception, each by a statement of the
     // code: what it holds and what the run left behind are compared, too.
-    let type_of = |reason: &str| reason.split(':').next().map(str::to_owned);
+    let one_class = |x: &str, y: &str| {
+        raised::same_class(
+            (x, b.raised_class.as_deref()),
+            (y, a.raised_class.as_deref()),
+        )
+    };
+    let raised_apart = match (&b.result, &a.result) {
+        (Some(Err(x)), Some(Err(y))) => Some(!one_class(x, y)),
+        _ => None,
+    };
     let (raised_alike, exception_values) = match (&b.result, &a.result, &b.raised, &a.raised) {
-        (Some(Err(x)), Some(Err(y)), Some(vb), Some(va)) if type_of(x) == type_of(y) => (
+        (Some(Err(x)), Some(Err(y)), Some(vb), Some(va)) if raised_apart == Some(false) => (
             !alone,
             raised::other_values((x, vb.as_ref()), (y, va.as_ref())),
         ),
+        // Two classes of one name (`Timeout` of two packages).
+        (Some(Err(x)), Some(Err(y)), ..)
+            if raised_apart == Some(true)
+                && x == y
+                && let (Some(b), Some(a)) = (&b.raised_class, &a.raised_class) =>
+        {
+            let classes = format!("the exception is of another class: {b} before, {a} after");
+            (false, Some(classes))
+        }
         _ => (false, None),
     };
     // The object a constructor that raises was making is gone.
@@ -3053,6 +3077,7 @@ fn paired(
             outside_change,
             other_deeds,
             raised_alike,
+            raised_apart,
             exception_values,
         },
         comparisons,

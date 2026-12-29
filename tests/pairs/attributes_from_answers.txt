@@ -1,0 +1,106 @@
+An object whose attributes come from what the server sent.
+=== base m.py
+import click
+from munch import Munch, munchify
+
+
+class Ref:
+    _dto = None
+    _url = "x"
+
+    @property
+    def dto(self):
+        return self._dto
+
+    @dto.setter
+    def dto(self, dto):
+        self._dto = dto
+
+    def __init__(self, dto=None):
+        if dto:
+            self.dto = dto
+            self.url = dto.id
+
+    @classmethod
+    def get(cls, name: str):
+        return cls(dto=munchify(click.ask(name)))
+
+    def __getattr__(self, attr):
+        if self.dto is not None and not attr.startswith("__"):
+            return getattr(self.dto, attr)
+        raise AttributeError(f"no {attr}")
+
+
+class Env(Ref):
+    pass
+
+
+def say(msg: str):
+    click.secho(msg, fg="green")
+
+
+def get(name: str):
+    res = Env.get(name)
+    say(f"Available {res.name}:")
+    return 1
+
+
+def pairs(name: str):
+    res = Env.get(name)
+    text = "\n".join([f"{k}={v}" for k, v in res.environment.items()])
+    say(text)
+    return 1
+=== head m.py
+import click
+from munch import Munch, munchify
+
+
+class Ref:
+    _dto = None
+    _url = "x"
+
+    @property
+    def dto(self):
+        return self._dto
+
+    @dto.setter
+    def dto(self, dto):
+        self._dto = dto
+
+    def __init__(self, dto=None):
+        if dto:
+            self.dto = dto
+            self.url = dto.id
+
+    @classmethod
+    def get(cls, name: str):
+        return cls(dto=munchify(click.ask(name)))
+
+    def __getattr__(self, attr):
+        if self.dto is not None and not attr.startswith("__"):
+            return getattr(self.dto, attr)
+        raise AttributeError(f"no {attr}")
+
+
+class Env(Ref):
+    pass
+
+
+def say(msg: str):
+    click.secho(msg, fg="green")
+
+
+def get(name: str):
+    res = Env.get(name)
+    say(f"Available {res.name}:")
+    return 2
+
+
+def pairs(name: str):
+    res = Env.get(name)
+    text = "\n".join([f"{k}={v}" for k, v in res.environment.items()])
+    say(text)
+    return 2
+=== expect
+m.get: output_changed
+m.pairs: output_changed

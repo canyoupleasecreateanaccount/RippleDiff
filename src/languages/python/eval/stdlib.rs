@@ -233,6 +233,9 @@ impl Interp<'_> {
                 "ensure_ascii",
                 "allow_nan",
                 "default",
+                "cls",
+                "skipkeys",
+                "check_circular",
             ],
             "json.loads" => &JSON_HOOKS,
             "dataclasses.replace" => &["*"],
@@ -244,7 +247,7 @@ impl Interp<'_> {
             "shlex.split" | "shlex.quote" | "shlex.join" => &["*"],
             // `eval_str` makes text annotations into values; the values of
             // annotations are not known in either case.
-            "inspect.signature" => &["eval_str"],
+            "inspect.signature" => &["eval_str", "follow_wrapped"],
             _ => &[],
         };
         if !allowed.contains(&"*")
@@ -1156,6 +1159,14 @@ impl Interp<'_> {
                         "json.dumps() with positional options is outside the simulation subset",
                     ));
                 };
+                if let Some(cls) = kw("cls").filter(|c| !matches!(c, Value::None)) {
+                    return self.json_encoder(v, cls, kwargs, depth);
+                }
+                if kw("skipkeys").is_some_and(|v| v.truthy()) {
+                    return Ok(
+                        self.unknown("json.dumps() with skipkeys is outside the simulation subset")
+                    );
+                }
                 let indent = match kw("indent") {
                     None | Some(Value::None) => None,
                     Some(Value::Int(n)) if n > value::MAX_STR_LEN as i64 => {
@@ -1213,12 +1224,8 @@ impl Interp<'_> {
                         Value::Class(c) => !c.contains('.'),
                         _ => false,
                     };
-                    if opts.sort_keys && !builtin {
-                        return Ok(self.unknown(
-                            "json.dumps() with sort_keys and a default function is outside the simulation subset",
-                        ));
-                    }
-                    let Some(w) = self.json_default(v, &f, depth, 0)? else {
+                    let sorted = opts.sort_keys && !builtin;
+                    let Some(w) = self.json_default(v, &f, sorted, depth, 0)? else {
                         return Ok(None);
                     };
                     out.clear();
@@ -1549,15 +1556,63 @@ impl Interp<'_> {
         Some(def.fields.iter().map(|f| f.name.clone()).collect())
     }
 
-    /// `asdict`/`astuple`: dataclasses become dicts (tuples), recursively
-    /// through lists, tuples and dicts; other values are deep-copied.
+    /// `json.dumps(v, cls=C, ...)`: what `C(...).encode(v)` gives.
+    fn json_encoder(
+        &mut self,
+        v: &Value,
+        cls: Value,
+        mut kwargs: Vec<(String, Value)>,
+        depth: usize,
+    ) -> R<Val> {
+        if !matches!(&cls, Value::Class(c) if self.snap.enums().record_def(c).is_some()) {
+            // An encoder from outside the analyzed code decides the text.
+            let mut pieces = vec![v.clone()];
+            let named = |(k, v): (String, Value)| Value::tuple(vec![Value::str(&k), v]);
+            pieces.extend(kwargs.into_iter().map(named));
+            self.external_called();
+            return Ok(self.external_text("json.dumps", pieces));
+        }
+        kwargs.retain(|(k, _)| k != "cls");
+        for (name, usual) in [
+            ("skipkeys", Value::Bool(false)),
+            ("ensure_ascii", Value::Bool(true)),
+            ("check_circular", Value::Bool(true)),
+            ("allow_nan", Value::Bool(true)),
+            ("indent", Value::None),
+            ("separators", Value::None),
+            ("default", Value::None),
+            ("sort_keys", Value::Bool(false)),
+        ] {
+            if !kwargs.iter().any(|(k, _)| k == name) {
+                kwargs.push((name.to_owned(), usual));
+            }
+        }
+        let given = kwargs.into_iter().map(|(k, v)| (k, Some(v))).collect();
+        let Some(encoder) = self.call_value(&cls, Vec::new(), given, depth)? else {
+            return Ok(None);
+        };
+        match self.get_attribute(&encoder, "encode", depth)? {
+            Some(Some(f)) => self.call1(&f, vec![v.clone()], depth),
+            Some(None) => Ok(None),
+            None => Ok(self.unknown("json.dumps() with this encoder is outside the subset")),
+        }
+    }
+
     /// `json.dumps(v, default=f)`: `v` with each value the encoder cannot
     /// write replaced by what `f` gives for it, in the order the encoder
     /// meets them (dict keys are never given to `f`). An `Enum` member, an
     /// object whose class is not known or has a base outside the analyzed
     /// code may be a `str`, `int` or `dict` the encoder writes; they are
     /// left for the encoder, which does not know them.
-    fn json_default(&mut self, v: &Value, f: &Value, depth: usize, level: usize) -> R<Val> {
+    /// With `sorted` the values of a dict are met in the order of its keys.
+    fn json_default(
+        &mut self,
+        v: &Value,
+        f: &Value,
+        sorted: bool,
+        depth: usize,
+        level: usize,
+    ) -> R<Val> {
         if level > 50 {
             return Ok(self.unknown(value::TOO_DEEP));
         }
@@ -1570,7 +1625,7 @@ impl Interp<'_> {
         let each = |me: &mut Self, items: Vec<Value>| -> R<Option<Vec<Value>>> {
             let mut out = Vec::with_capacity(items.len());
             for x in &items {
-                let Some(y) = me.json_default(x, f, depth, level + 1)? else {
+                let Some(y) = me.json_default(x, f, sorted, depth, level + 1)? else {
                     return Ok(None);
                 };
                 out.push(y);
@@ -1606,7 +1661,19 @@ impl Interp<'_> {
                 Ok(each(self, items)?.map(Value::tuple))
             }
             Value::Dict(d) => {
-                let entries: Vec<(Value, Value)> = d.borrow().clone();
+                let mut entries: Vec<(Value, Value)> = d.borrow().clone();
+                if sorted && entries.len() > 1 {
+                    if !entries.iter().all(|(k, _)| matches!(k, Value::Str(_))) {
+                        return Ok(self.unknown(
+                            "json.dumps() with sort_keys, a default function and such keys is outside the simulation subset",
+                        ));
+                    }
+                    let text = |v: &Value| match v {
+                        Value::Str(s) => s.to_string(),
+                        _ => String::new(),
+                    };
+                    entries.sort_by_cached_key(|(k, _)| text(k));
+                }
                 let (keys, vals): (Vec<Value>, Vec<Value>) = entries.into_iter().unzip();
                 Ok(each(self, vals)?.map(|vals| {
                     Value::dict_of(d.kind.clone(), keys.into_iter().zip(vals).collect())
@@ -1627,11 +1694,13 @@ impl Interp<'_> {
                 let Some(r) = r else {
                     return Ok(None);
                 };
-                self.json_default(&r, f, depth, level + 1)
+                self.json_default(&r, f, sorted, depth, level + 1)
             }
         }
     }
 
+    /// `asdict`/`astuple`: dataclasses become dicts (tuples), recursively
+    /// through lists, tuples and dicts; other values are deep-copied.
     fn as_plain(&mut self, v: &Value, dict: bool, level: usize) -> R<Val> {
         if level > 50 {
             return Ok(self.unknown(value::TOO_DEEP));

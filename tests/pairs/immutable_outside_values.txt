@@ -1,0 +1,84 @@
+Immutable values of outside classes, made at import and used in statements that change.
+=== base m.py
+import re
+from decimal import Decimal
+from pathlib import Path
+
+import web
+from web import FileResponse, StaticFiles
+
+app = web.App()
+build = Path("/app/build")
+data = Path(__file__).parent / "data"
+word = re.compile(r"\w+")
+limit = web.Limit(3)
+if build.exists():
+    app.mount("/_app", StaticFiles(directory=build / "_app"))
+    app.name = "v1"
+if limit.reached():
+    app.stop(1)
+if data.is_dir() and word.match("a"):
+    app.start(word, 1)
+
+
+def serve(path: str):
+    file = build / path
+    if path and file.is_file():
+        return FileResponse(file)
+    return FileResponse(build / "index.html"), 1
+
+
+def dir_of(path: str):
+    return data / path, 1
+
+
+def limited(x: int):
+    return limit.of(x), 1
+
+
+def words(x: str):
+    return word.findall(x), 1
+=== head m.py
+import re
+from decimal import Decimal
+from pathlib import Path
+
+import web
+from web import FileResponse, StaticFiles
+
+app = web.App()
+build = Path("/app/build")
+data = Path(__file__).parent / "data"
+word = re.compile(r"\w+")
+limit = web.Limit(3)
+if build.exists():
+    app.mount("/_app", StaticFiles(directory=build / "_app"))
+    app.name = "v2"
+if limit.reached():
+    app.stop(2)
+if data.is_dir() and word.match("a"):
+    app.start(word, 2)
+
+
+def serve(path: str):
+    file = build / path
+    if path and file.is_file():
+        return FileResponse(file)
+    return FileResponse(build / "index.html"), 2
+
+
+def dir_of(path: str):
+    return data / path, 2
+
+
+def limited(x: int):
+    return limit.of(x), 2
+
+
+def words(x: str):
+    return word.findall(x), 2
+=== expect
+m.dir_of: output_changed
+m.limited: output_changed
+m.serve: same output_changed
+m.words: output_changed

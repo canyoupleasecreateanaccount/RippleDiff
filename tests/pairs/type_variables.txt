@@ -1,0 +1,119 @@
+A compiled part of the package, type variables, a generator of names searched.
+=== base m.py
+import os
+import typing
+import warnings
+from collections.abc import Collection, Hashable
+from typing import TypeVar
+
+T = TypeVar("T", bound=Hashable)
+N = TypeVar("N", int, float)
+TC = typing.TYPE_CHECKING
+
+try:
+    if os.environ.get("NO_FAST"):
+        raise ImportError
+
+    from pkg import _fast
+
+    FAST = True
+except ImportError:
+    warnings.warn("no fast part", RuntimeWarning, stacklevel=1)
+
+    if not TC:
+        _fast = None
+
+    FAST = False
+
+
+def wrap(indices: list, total: int):
+    if FAST and isinstance(indices, list):
+        return _fast.indices(indices, total), 1
+    return indices, 1
+
+
+def index(xs: Collection[T], ys: Collection[T]):
+    seen = {}
+    for x in [*xs, *ys]:
+        if x not in seen:
+            seen[x] = len(seen) + 1
+    return seen
+
+
+def double(n: N) -> N:
+    return n * 2 + 1
+
+
+def first(xs: list[T]) -> T:
+    return xs[1]
+import psutil
+
+
+def running(name: str):
+    if name in (p.name() for p in psutil.process_iter()):
+        return 1
+    return 0
+=== head m.py
+import os
+import typing
+import warnings
+from collections.abc import Collection, Hashable
+from typing import TypeVar
+
+T = TypeVar("T", bound=Hashable)
+N = TypeVar("N", int, float)
+TC = typing.TYPE_CHECKING
+
+try:
+    if os.environ.get("NO_FAST"):
+        raise ImportError
+
+    from pkg import _fast
+
+    FAST = True
+except ImportError:
+    warnings.warn("no fast part", RuntimeWarning, stacklevel=1)
+
+    if not TC:
+        _fast = None
+
+    FAST = False
+
+
+def wrap(indices: list, total: int):
+    if FAST and isinstance(indices, list):
+        return _fast.indices(indices, total), 2
+    return indices, 2
+
+
+def index(xs: Collection[T], ys: Collection[T]):
+    seen = {}
+    for x in [*xs, *ys]:
+        if x not in seen:
+            seen[x] = len(seen) + 2
+    return seen
+
+
+def double(n: N) -> N:
+    return n * 2 + 2
+
+
+def first(xs: list[T]) -> T:
+    return xs[2]
+import psutil
+
+
+def running(name: str):
+    if name in (p.name() for p in psutil.process_iter()):
+        return 2
+    return 0
+=== base pkg/__init__.py
+A = 1
+=== head pkg/__init__.py
+A = 1
+=== expect
+m.double: output_changed
+m.first: same_error output_changed branch_changed error_changed
+m.index: same output_changed
+m.running: same output_changed
+m.wrap: output_changed

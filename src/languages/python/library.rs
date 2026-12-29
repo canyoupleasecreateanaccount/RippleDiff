@@ -56,9 +56,11 @@ const CLASSES: &[&str] = &[
     "inspect.BoundArguments",
     "inspect.Parameter",
     "inspect.Signature",
+    "json.JSONEncoder",
 ];
 const CONCRETE: &str = "_collections_user";
 const INSPECT: &str = "_inspect";
+const JSON: &str = "_json";
 
 /// Whether an index is past the items of a sequence of unknown length.
 pub const PAST_ITEMS: &str = "_collections_abc._past_items";
@@ -142,6 +144,9 @@ pub const CACHED_PROPERTY: &str = "_functions.cached_property";
 pub const GETSET: &str = "_functions.getset_descriptor";
 pub const ABC_DATA: &str = "_functions._abc_data";
 
+/// What a name in `__slots__` is in the `__dict__` of its class.
+pub const MEMBER: &str = "_functions.member_descriptor";
+
 /// `object.__dict__["__init_subclass__"]`.
 pub const CLASS_SLOT: &str = "_functions.classmethod_descriptor";
 
@@ -161,6 +166,7 @@ pub fn builtin_of(class: &str) -> Option<&'static str> {
         CLASSMETHOD => Some("classmethod"),
         CACHED_PROPERTY => Some("cached_property"),
         GETSET => Some("getset_descriptor"),
+        MEMBER => Some("member_descriptor"),
         ABC_DATA => Some("_abc_data"),
         CLASS_SLOT => Some("classmethod_descriptor"),
         CELL => Some("cell"),
@@ -204,6 +210,7 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
             include_str!("library/_collections_user.py"),
         ),
         (INSPECT, "inspect", include_str!("library/_inspect.py")),
+        (JSON, "json", include_str!("library/_json.py")),
         (FUNCTIONS, FUNCTIONS, include_str!("library/_functions.py")),
         (BUILTINS, BUILTINS, include_str!("library/_builtins.py")),
         (
@@ -230,7 +237,11 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
     let mut enums = EnumIndex::build_library(&modules);
     for public in CLASSES {
         let (of, class) = public.rsplit_once('.').unwrap_or(("", public));
-        let module = if of == "inspect" { INSPECT } else { CONCRETE };
+        let module = match of {
+            "inspect" => INSPECT,
+            "json" => JSON,
+            _ => CONCRETE,
+        };
         let own = enums.records.remove(&format!("{module}.{class}"));
         enums.records.extend(own.map(|r| ((*public).to_owned(), r)));
     }
@@ -246,6 +257,9 @@ static LIBRARY: LazyLock<Library> = LazyLock::new(|| {
 pub fn base(full: &str) -> Option<String> {
     if let Some(class) = container(full) {
         return Some(class.to_owned());
+    }
+    if full == "json.encoder.JSONEncoder" {
+        return Some("json.JSONEncoder".to_owned());
     }
     let short = full
         .strip_prefix("collections.abc.")
@@ -270,6 +284,7 @@ fn holds(symbol: &str) -> bool {
         "inspect.BoundArguments",
         "inspect.Parameter",
         "inspect.Signature",
+        "json.JSONEncoder",
         "_functions.",
         "_builtins.",
         "_algorithms.",
@@ -328,7 +343,7 @@ pub fn module(name: &str) -> Option<&'static ParsedModule> {
 fn is_module(name: &str) -> bool {
     matches!(
         name,
-        ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS | ALGORITHMS | INSPECT
+        ABSTRACT | CONCRETE | FUNCTIONS | BUILTINS | ALGORITHMS | INSPECT | JSON
     )
 }
 
@@ -351,7 +366,7 @@ mod tests {
         }
         assert_eq!(
             LIBRARY.enums.records.len(),
-            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 12
+            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 13
         );
         for (class, name) in CONTAINERS {
             let r = record(class).unwrap_or_else(|| panic!("{class}"));

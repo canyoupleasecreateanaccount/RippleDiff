@@ -1,0 +1,108 @@
+Class attributes that hold objects of classes with a base from outside.
+=== base m.py
+from django.db import models
+from pydantic import BaseModel
+
+
+class Config(BaseModel):
+    local: bool = False
+    size: int = 3
+
+
+class Meta(BaseModel):
+    dc: dict = {}
+    config: Config = Config(local=True, size=1)
+
+    def shown(self):
+        return [self.config.local, self.config.size]
+
+    def text(self):
+        if not self.dc:
+            return str(self)
+        return f"{self.dc} {self!r}"
+
+    def put(self, n: int):
+        self.config = Config(size=n)
+        return self.config.size
+
+
+class Money(models.Field):
+    def __init__(self, digits):
+        super().__init__()
+        self.digits = digits
+
+
+class Item(models.Model):
+    price = Money(1)
+    other = Money(7)
+
+    def total(self, n: int):
+        return self.other * n
+
+    def cost(self, n: int):
+        return self.price * n
+
+    def put(self, n: int):
+        self.price = n + 1
+        return self.price
+
+
+class Named(models.Model):
+    def label(self):
+        return str(self) + f"{self}"
+=== head m.py
+from django.db import models
+from pydantic import BaseModel
+
+
+class Config(BaseModel):
+    local: bool = False
+    size: int = 3
+
+
+class Meta(BaseModel):
+    dc: dict = {}
+    config: Config = Config(local=True, size=2)
+
+    def shown(self):
+        return [self.config.local, self.config.size]
+
+    def text(self):
+        if not self.dc:
+            return str(self)
+        return f"{self.dc} {self!r}"
+
+    def put(self, n: int):
+        self.config = Config(size=n)
+        return self.config.size
+
+
+class Money(models.Field):
+    def __init__(self, digits):
+        super().__init__()
+        self.digits = digits
+
+
+class Item(models.Model):
+    price = Money(2)
+    other = Money(7)
+
+    def total(self, n: int):
+        return self.other * n
+
+    def cost(self, n: int):
+        return self.price * n
+
+    def put(self, n: int):
+        self.price = n + 2
+        return self.price
+
+
+class Named(models.Model):
+    def label(self):
+        return str(self) + f"{self}"
+=== expect
+m.Item.cost: outside_changed
+m.Item.put: output_changed
+m.Meta.put: same
+m.Meta.shown: output_changed

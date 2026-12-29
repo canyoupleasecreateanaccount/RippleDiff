@@ -1,0 +1,126 @@
+Exceptions an outside call raises, caught and raised again.
+=== base m.py
+import re
+
+import snowflake.connector.errors
+from snowflake.connector.errors import ProgrammingError
+
+
+def inner(sql: str, other):
+    if m := re.search(r"\$\w+", sql):
+        raise snowflake.connector.errors.ProgrammingError(msg=f"no '{m.group().upper()}'")
+    if other.bad(sql):
+        raise snowflake.connector.errors.ProgrammingError(msg=f"no '{other.name.upper()}'")
+    return sql
+
+
+def again(sql: str, other):
+    try:
+        return inner(sql, other), 1
+    except snowflake.connector.errors.ProgrammingError as e:
+        raise e
+
+
+def state(sql: str, other):
+    try:
+        return inner(sql, other), 1
+    except snowflake.connector.errors.ProgrammingError as e:
+        return e.sqlstate
+
+
+def bare(sql: str, other):
+    try:
+        return inner(sql, other), 1
+    except snowflake.connector.errors.ProgrammingError as e:
+        other.log(e)
+        raise
+
+
+def names(sql: str, other):
+    try:
+        if other.bad(sql):
+            raise ProgrammingError(other.name, 1)
+    except ProgrammingError as e:
+        raise e
+
+
+def plain(sql: str, other):
+    try:
+        if other.bad(sql):
+            raise ValueError(other.name + "1")
+    except ValueError as e:
+        raise e
+
+
+def text(sql: str, other):
+    try:
+        if other.bad(sql):
+            raise ValueError(other.name + "1")
+    except ValueError as e:
+        return str(e)
+=== head m.py
+import re
+
+import snowflake.connector.errors
+from snowflake.connector.errors import ProgrammingError
+
+
+def inner(sql: str, other):
+    if m := re.search(r"\$\w+", sql):
+        raise snowflake.connector.errors.ProgrammingError(msg=f"no '{m.group().upper()}'")
+    if other.bad(sql):
+        raise snowflake.connector.errors.ProgrammingError(msg=f"no '{other.name.upper()}'")
+    return sql
+
+
+def again(sql: str, other):
+    try:
+        return inner(sql, other), 2
+    except snowflake.connector.errors.ProgrammingError as e:
+        raise e
+
+
+def state(sql: str, other):
+    try:
+        return inner(sql, other), 2
+    except snowflake.connector.errors.ProgrammingError as e:
+        return e.sqlstate
+
+
+def bare(sql: str, other):
+    try:
+        return inner(sql, other), 2
+    except snowflake.connector.errors.ProgrammingError as e:
+        other.log(e)
+        raise
+
+
+def names(sql: str, other):
+    try:
+        if other.bad(sql):
+            raise ProgrammingError(other.name, 2)
+    except ProgrammingError as e:
+        raise e
+
+
+def plain(sql: str, other):
+    try:
+        if other.bad(sql):
+            raise ValueError(other.name + "2")
+    except ValueError as e:
+        raise e
+
+
+def text(sql: str, other):
+    try:
+        if other.bad(sql):
+            raise ValueError(other.name + "2")
+    except ValueError as e:
+        return str(e)
+=== expect
+m.again: same_error output_changed
+m.bare: same_error output_changed
+m.names: same error_changed
+m.plain: same same_error error_changed
+m.state: same output_changed
+m.text: same output_changed

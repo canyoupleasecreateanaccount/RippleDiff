@@ -273,13 +273,25 @@ impl<'e> Runs<'e> {
                     Some((inner, attr)) => (format!("{class}.{inner}"), attr),
                     None => (class.to_owned(), attr),
                 };
-                let c = super::find_class(&parsed.ast.body, &class)?;
-                for s in &c.body {
-                    if binds(s).contains(attr) {
-                        self.todo.push((module, Piece::Stmt(s)));
+                match super::find_class(&parsed.ast.body, &class) {
+                    Some(c) => {
+                        for s in &c.body {
+                            if binds(s).contains(attr) {
+                                self.todo.push((module, Piece::Stmt(s)));
+                            }
+                        }
+                        self.class_body_names(module, c);
+                    }
+                    // An attribute of a function (`save.short_description`):
+                    // only statements that name it give it.
+                    None => {
+                        self.env.function(&format!("{module}.{class}"))?;
+                        let index = self.env.enums();
+                        if !matches!(index.changed_at(full), enums::ChangedAt::Places(_)) {
+                            return None;
+                        }
                     }
                 }
-                self.class_body_names(module, c);
                 self.changers(module, full);
             }
         }

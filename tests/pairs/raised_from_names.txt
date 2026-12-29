@@ -1,0 +1,160 @@
+Exceptions made first and raised later, and what handlers read of them.
+=== base m.py
+from fastapi import HTTPException
+from lib.errors import Failed
+
+
+def made(a: int):
+    exc = HTTPException(400 + 1, detail="x")
+    raise exc
+
+
+def failed(a: int):
+    exc = Failed("x", code=1)
+    raise exc
+
+
+def caught(a: int):
+    try:
+        exc = Failed("x", code=1)
+        raise exc
+    except Failed as e:
+        return "caught", 1
+
+
+def direct(a: int):
+    try:
+        raise Failed("x", code=1)
+    except Failed as e:
+        return e.code, str(e), 1
+
+
+def web(a: int):
+    try:
+        raise HTTPException(404, detail=f"no {a}")
+    except HTTPException as e:
+        return e.status_code, e.detail, str(e), 1
+
+
+def through(a: int, other):
+    try:
+        return other.run(a), 1
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, detail=str(e))
+
+
+def kept(a: int):
+    err = None
+    try:
+        raise Failed("x")
+    except Failed as e:
+        err = e
+    if err is not None:
+        raise err
+    return 1
+
+
+def outer(a: int):
+    try:
+        return kept(a), 1
+    except Failed as e:
+        return "outer", 1
+
+
+def classed(a: int):
+    error = Failed
+    raise error("x", 1)
+
+
+def args_of(a: int):
+    try:
+        raise Failed("x", a)
+    except Failed as e:
+        return e.args, 1
+=== head m.py
+from fastapi import HTTPException
+from lib.errors import Failed
+
+
+def made(a: int):
+    exc = HTTPException(400 + 2, detail="x")
+    raise exc
+
+
+def failed(a: int):
+    exc = Failed("x", code=2)
+    raise exc
+
+
+def caught(a: int):
+    try:
+        exc = Failed("x", code=2)
+        raise exc
+    except Failed as e:
+        return "caught", 2
+
+
+def direct(a: int):
+    try:
+        raise Failed("x", code=2)
+    except Failed as e:
+        return e.code, str(e), 2
+
+
+def web(a: int):
+    try:
+        raise HTTPException(404, detail=f"no {a}")
+    except HTTPException as e:
+        return e.status_code, e.detail, str(e), 2
+
+
+def through(a: int, other):
+    try:
+        return other.run(a), 2
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(500, detail=str(e))
+
+
+def kept(a: int):
+    err = None
+    try:
+        raise Failed("x")
+    except Failed as e:
+        err = e
+    if err is not None:
+        raise err
+    return 2
+
+
+def outer(a: int):
+    try:
+        return kept(a), 2
+    except Failed as e:
+        return "outer", 2
+
+
+def classed(a: int):
+    error = Failed
+    raise error("x", 2)
+
+
+def args_of(a: int):
+    try:
+        raise Failed("x", a)
+    except Failed as e:
+        return e.args, 2
+=== expect
+m.args_of: output_changed
+m.caught: output_changed
+m.classed: error_changed
+m.direct: output_changed
+m.failed: outside_changed
+m.kept: same_error
+m.made: error_changed
+m.outer: output_changed
+m.through: output_changed
+m.web: output_changed

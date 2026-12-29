@@ -1,0 +1,96 @@
+Attributes of methods set in the class body, next to a method that changed.
+=== base m.py
+from gettext import gettext as _
+
+from outside import admin
+
+
+class Shown(admin.ModelAdmin):
+    actions = ["merge"]
+
+    def merge(self, request, rows):
+        return len(rows)
+
+    merge.short_description = _("Merge the rows")
+
+    def total(self, row):
+        return row.a + 1
+
+    total.short_description = _("Total")
+    total.allow_tags = True
+
+    def label(self, row):
+        return self.merge.short_description
+
+
+def described(a: int):
+    return Shown.merge.short_description, 1
+
+
+def given(a: int):
+    return admin.show(Shown.merge, a)
+
+
+def count():
+    return 1
+
+
+count.unit = _("rows1")
+
+
+def unit():
+    return count.unit
+
+
+def shown():
+    return admin.show(count)
+=== head m.py
+from gettext import gettext as _
+
+from outside import admin
+
+
+class Shown(admin.ModelAdmin):
+    actions = ["merge"]
+
+    def merge(self, request, rows):
+        return len(rows)
+
+    merge.short_description = _("Merge the rows")
+
+    def total(self, row):
+        return row.a + 2
+
+    total.short_description = _("Total")
+    total.allow_tags = True
+
+    def label(self, row):
+        return self.merge.short_description
+
+
+def described(a: int):
+    return Shown.merge.short_description, 2
+
+
+def given(a: int):
+    return admin.show(Shown.merge, a)
+
+
+def count():
+    return 1
+
+
+count.unit = _("rows2")
+
+
+def unit():
+    return count.unit
+
+
+def shown():
+    return admin.show(count)
+=== expect
+m.Shown.total: output_changed
+m.described: output_changed
+m.shown: outside_changed
+m.unit: output_changed

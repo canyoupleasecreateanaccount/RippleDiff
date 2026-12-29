@@ -138,7 +138,7 @@ class Enc(json.JSONEncoder):
 def dump(x: int):
     return json.dumps({"a": {x, 1}, "b": x}, cls=Enc)
 === expect
-m.Enc.default: same outside_changed
+m.Enc.default: same same_error outside_changed
 m.Gate.beta: output_changed
 m.Model.validate_age: output_changed
 m.has: output_changed

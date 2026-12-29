@@ -1,0 +1,153 @@
+A factory whose method registers classes as a decorator, with or without a name.
+=== base m.py
+import datetime
+
+import torch
+
+
+def say(info):
+    time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    prefix = "[AngelSlim]"
+    try:
+        _index = torch.distributed.get_rank()
+    except ValueError:
+        _index = 0
+    if _index == 0:
+        print("[{}] {} {}".format(time, prefix, info))
+
+
+class Factory:
+    made: dict[str, type] = {}
+
+    @classmethod
+    def register(cls, name=None):
+        def register_class(k):
+            key = k.__name__
+            if key in cls.made:
+                say(f"{key} is there")
+            cls.made[key] = k
+            return k
+
+        def register_with_name(key):
+            def decorator(k):
+                if key in cls.made:
+                    say(f"{key} is there")
+                cls.made[key] = k
+                return k
+
+            return decorator
+
+        if name is None:
+            return register_class
+        elif isinstance(name, str):
+            return register_with_name(name)
+        elif callable(name):
+            return register_class(name)
+        else:
+            raise TypeError("no name")
+
+    @classmethod
+    def create(cls, name, n):
+        if name not in cls.made:
+            raise ValueError(f"{name}: {list(cls.made)}")
+        return cls.made[name](n)
+
+
+@Factory.register
+class Plain:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n * k + 1
+
+
+@Factory.register("named")
+class Named:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n - k + 1
+
+
+def sizes(n: int):
+    return [Factory.create("named", n).size(2), Factory.create("Plain", n).size(3)]
+=== head m.py
+import datetime
+
+import torch
+
+
+def say(info):
+    time = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    prefix = "[AngelSlim]"
+    try:
+        _index = torch.distributed.get_rank()
+    except ValueError:
+        _index = 0
+    if _index == 0:
+        print("[{}] {} {}".format(time, prefix, info))
+
+
+class Factory:
+    made: dict[str, type] = {}
+
+    @classmethod
+    def register(cls, name=None):
+        def register_class(k):
+            key = k.__name__
+            if key in cls.made:
+                say(f"{key} is there")
+            cls.made[key] = k
+            return k
+
+        def register_with_name(key):
+            def decorator(k):
+                if key in cls.made:
+                    say(f"{key} is there")
+                cls.made[key] = k
+                return k
+
+            return decorator
+
+        if name is None:
+            return register_class
+        elif isinstance(name, str):
+            return register_with_name(name)
+        elif callable(name):
+            return register_class(name)
+        else:
+            raise TypeError("no name")
+
+    @classmethod
+    def create(cls, name, n):
+        if name not in cls.made:
+            raise ValueError(f"{name}: {list(cls.made)}")
+        return cls.made[name](n)
+
+
+@Factory.register
+class Plain:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n * k + 2
+
+
+@Factory.register("named")
+class Named:
+    def __init__(self, n):
+        self.n = n
+
+    def size(self, k: int):
+        return self.n - k + 2
+
+
+def sizes(n: int):
+    return [Factory.create("named", n).size(2), Factory.create("Plain", n).size(3)]
+=== expect
+m.Named.size: output_changed
+m.Plain.size: output_changed
+m.sizes: output_changed

@@ -15,6 +15,7 @@ Python, so that a field with few stars is measured too.
 | [`part1.tsv`](part1.tsv) | The first part: 2,000 pull requests of 1,592 repositories, 115 of them known regressions |
 | [`part1-findings.tsv`](part1-findings.tsv) | 100 findings of the first run of part 1, five per field, checked by hand |
 | [`part2-findings.tsv`](part2-findings.tsv) | 100 findings of the run of part 2, five per field, checked by hand |
+| [`part3-findings.tsv`](part3-findings.tsv) | 100 findings of the run of part 3, five per field, checked by hand |
 | [`part2.tsv`](part2.tsv) | The second part: 1,750 repositories, 98 known regressions |
 | [`part3.tsv`](part3.tsv) | The third part: 1,776 repositories, 129 known regressions |
 | [`part4.tsv`](part4.tsv) | The fourth part: 1,814 repositories, 101 known regressions |
@@ -152,3 +153,45 @@ Of 100 other changed cases of high or medium confidence, five per field
 ([`part2-findings.tsv`](part2-findings.tsv)), 95 are real changes of the
 commit. Three are errors of the simulation, fixed since, and two rest on
 made-up values that no caller gives.
+
+## Part 3, first numbers
+
+Run with the fixes made from parts 1 and 2 (the code of commit 6906dbf),
+600 s per run, three runs at once on four cores with builds next to them.
+
+| Field | Runs | Finished, % | Complete, % | Cases | UNKNOWN, % | Changed statements run, % | With findings, % | Half within, s | 90% within, s |
+|---|---|---|---|---|---|---|---|---|---|
+| web | 180 | 100.0 | 85.6 | 223,285 | 5.1 | 22.5 | 28.3 | 5.3 | **88.6** |
+| ml | 140 | 100.0 | 83.6 | 179,278 | 6.3 | 41.3 | 27.9 | **12.7** | **88.4** |
+| llm | 120 | 100.0 | 85.0 | 181,796 | 2.4 | 25.0 | 35.8 | **11.1** | **98.2** |
+| data-eng | 120 | 100.0 | 88.3 | 118,946 | 2.3 | 48.2 | 30.8 | 4.2 | **73.9** |
+| science | 120 | 99.2 | 83.2 | 169,645 | 4.2 | 44.7 | 26.1 | **13.3** | **68.0** |
+| cloud | 120 | 100.0 | 83.3 | 128,491 | 3.0 | 36.8 | 35.8 | 6.7 | **120.4** |
+| dev-tools | 120 | 99.2 | 91.6 | 104,079 | 5.2 | 25.6 | 33.6 | 5.8 | 59.7 |
+| database | 100 | 100.0 | 92.0 | 90,187 | 5.1 | 26.1 | 34.0 | 4.8 | **66.5** |
+| network | 100 | 100.0 | 84.0 | 126,562 | 5.7 | 26.4 | 34.0 | 5.9 | **63.5** |
+| library | 100 | **98.0** | 98.0 | 76,211 | 2.8 | 30.2 | 30.6 | 2.6 | 40.2 |
+| data-analysis | 90 | 100.0 | 92.2 | 99,530 | 3.7 | 34.3 | 24.4 | 6.6 | 51.0 |
+| security | 90 | 100.0 | 95.6 | 67,940 | 3.4 | 50.0 | 27.8 | 5.0 | 37.7 |
+| iot | 80 | 100.0 | 95.0 | 76,683 | 2.7 | 43.9 | 36.2 | 5.1 | 42.7 |
+| media | 80 | 100.0 | 92.5 | 84,399 | 5.3 | 41.1 | 28.8 | 7.1 | **60.9** |
+| ui-games | 80 | 100.0 | 92.5 | 76,035 | 4.6 | 39.9 | 41.2 | **10.5** | **86.5** |
+| finance | 80 | 100.0 | 88.8 | 90,366 | 4.1 | 22.9 | 33.8 | **11.7** | **98.3** |
+| bots | 70 | 100.0 | 92.9 | 68,827 | 5.4 | 43.0 | 32.9 | 4.1 | 54.3 |
+| scraping | 70 | **98.6** | 94.2 | 65,430 | 2.7 | 28.4 | 40.6 | 4.6 | 59.5 |
+| maps | 70 | 100.0 | 92.9 | 84,178 | 6.1 | 38.9 | 28.6 | 8.4 | **63.5** |
+| documents | 70 | 100.0 | 88.6 | 79,313 | 2.7 | 37.4 | 27.1 | 6.7 | **85.6** |
+| **All** | 2,000 | 99.8 | 89.2 | 2,191,181 | 4.2 | 32.6 | 31.6 | 6.6 | **69.8** |
+
+Five runs did not finish: graphix and tldw_chatbook were stopped for lack
+of memory, pyTermTk and pyTooling (twice) took more than 600 s or all
+memory. Three of the four causes are fixed: graphix takes 82 s, pyTermTk
+66 s, and tldw_chatbook (63 MB of Python) stays within 12 GB. On pyTooling
+the call graph itself needs that much; `--pycg-cap 300` makes it 20 s.
+Six more were stopped for lack of memory next to other runs or could not be
+fetched, and finished alone.
+
+Of 100 other changed cases of high or medium confidence, five per field
+([`part3-findings.tsv`](part3-findings.tsv)), 98 are real changes of the
+commit. The other two are errors of the simulation, fixed since. Over the
+three parts 281 of 300 are real (94%): 88, 95 and 98 of 100.

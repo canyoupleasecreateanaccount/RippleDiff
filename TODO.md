@@ -90,12 +90,15 @@ cases are UNKNOWN, half of the runs take 8 s and 90% 70 s; 88 of 100
 findings checked by hand are real. Per field:
 [`research/corpus`](research/corpus/README.md). Part 2, with the fixes from
 part 1: 99.7% finish, 88.0% complete, 6.0% UNKNOWN, half within 6.5 s and
-90% within 67 s; 95 of 100 findings checked by hand are real.
+90% within 67 s; 95 of 100 findings checked by hand are real. Part 3: 99.8%
+finish, 89.2% complete, 4.2% UNKNOWN, half within 6.6 s and 90% within
+70 s; 98 of 100 findings are real.
 
 - [ ] At least 99% of the runs finish within 600 s and 12 GB, and none
       ends with a crash.
-- [ ] Findings of high and medium confidence: at least 90% of 300 checked
-      by hand (15 per field) are real.
+- [x] Findings of high and medium confidence: at least 90% of 300 checked
+      by hand (15 per field) are real: 281 (94%), five per field in each of
+      the first three parts.
 - [ ] Known regressions: the share the report names is measured and
       published, per kind of bug, with what kept the others from it.
 - [ ] No known case of a wrong "same", "same code" or "complete". Each one

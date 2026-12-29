@@ -6213,6 +6213,16 @@ impl<'s> Interp<'s> {
                 msg: format!("'{kind}' object has no attribute '{attr}'"),
             });
         }
+        // Whatever the class has under that name: `type` looks first.
+        let enums = self.snap.enums();
+        if attr == "__class__"
+            && (enums.record_def(c).is_some()
+                || enums.classes.contains_key(c)
+                || matches!(c, "abc.ABCMeta" | "enum.EnumType")
+                || kind.is_empty() && is_builtin_class(c))
+        {
+            return Ok(self.type_value(&Value::Class(c.into())));
+        }
         if let Some(v) = self.class_held(c, attr, None, depth)? {
             return Ok(v);
         }
@@ -10132,6 +10142,23 @@ impl<'s> Interp<'s> {
             && self.snap.enums().by_abc_meta(c)
         {
             return Some(Value::Class("abc.ABCMeta".into()));
+        }
+        if let Value::Class(c) = v {
+            if self.snap.enums().classes.contains_key(&**c) {
+                return Some(Value::Class("enum.EnumType".into()));
+            }
+            // `type(Song)` with `class Song(models.Model)`: the base may
+            // have a metaclass.
+            let foreign = |b: &String| {
+                b.contains('.')
+                    && !foreign_stdlib_class(b)
+                    && !["typing.", "abc.", "enum."]
+                        .iter()
+                        .any(|m| b.starts_with(m))
+            };
+            if self.outside_bases(c).iter().any(foreign) {
+                return self.external(&format!("type({c})"));
+            }
         }
         let Value::Object(o) = v else {
             return Some(Value::Class(class_of(v).into()));
@@ -24314,7 +24341,7 @@ impl<'s> Interp<'s> {
             // is there (`hasattr`) is a question.
             ("getattr" | "hasattr", [obj, n @ Value::Object(no)])
             | ("getattr", [obj, n @ Value::Object(no), _])
-                if value::is_external(&no.class)
+                if value::has_outside_items(&no.class)
                     && match obj {
                         Value::Module(_) => true,
                         Value::Object(o) => {
@@ -24355,7 +24382,7 @@ impl<'s> Interp<'s> {
             // that fit the known part of the name.
             ("getattr" | "hasattr", [obj, n @ Value::Object(no)])
             | ("getattr", [obj, n @ Value::Object(no), _])
-                if value::is_external(&no.class)
+                if value::has_outside_items(&no.class)
                     && let Some(names) = self.named_by(obj, n) =>
             {
                 for name in names {
@@ -24386,7 +24413,7 @@ impl<'s> Interp<'s> {
             // object, its code and the name.
             ("getattr" | "hasattr", [obj, n @ Value::Object(no)])
             | ("getattr", [obj, n @ Value::Object(no), _])
-                if value::is_external(&no.class)
+                if value::has_outside_items(&no.class)
                     && match obj {
                         Value::Object(o) => !value::is_placeholder(&o.class),
                         Value::Class(c) => self.snap.enums().record_def(c).is_some(),

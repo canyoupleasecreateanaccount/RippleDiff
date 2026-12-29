@@ -516,7 +516,7 @@ p.a: output_changed
 p.b: output_changed
 p.c: output_changed
 p.d: output_changed
-p.e: same_error
+p.e: output_changed
 p.f: output_changed
 q.a: output_changed
 q.b: output_changed

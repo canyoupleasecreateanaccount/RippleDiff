@@ -14,8 +14,8 @@ use anyhow::Result;
 use super::ran::{Statements, fails_alike, is_known};
 use super::towards::{Answers, Towards};
 use super::{
-    Exploration, ExploreOptions, SPENT, SimEnv, counts_of, explore_rounds, extend_share,
-    past_deadline, share_used_up,
+    Exploration, ExploreOptions, SPENT, SimEnv, carry_changed, counts_of, explore_rounds,
+    extend_share, fails_everywhere, past_deadline, share_used_up,
 };
 use super::{MethodKind, beside_share, explore_round, method_kind, objects, places};
 use crate::languages::python::eval::endless::is_interrupt;
@@ -29,14 +29,13 @@ use crate::model::ExploreCase;
 const ADDED: usize = 24;
 const EACH: usize = 6;
 
-/// Whether Explore tries all values of the type anyway.
-pub(super) fn finite(ty: Option<&str>, towards: Option<&Towards>) -> bool {
+/// Whether Explore tries all values of the type anyway, or builds objects of
+/// it (`builds`).
+pub(super) fn finite(ty: Option<&str>, builds: impl Fn() -> bool) -> bool {
     ty.is_some_and(|t| {
         let t = t.strip_prefix("optional:").unwrap_or(t);
         let is = |kinds: [&str; 2]| kinds.iter().any(|k| t.starts_with(k));
-        t == "bool"
-            || is(["enum:", "literal:"])
-            || is(["object:", "record:"]) && towards.is_none_or(Towards::builds_objects)
+        t == "bool" || is(["enum:", "literal:"]) || is(["object:", "record:"]) && builds()
     })
 }
 
@@ -99,6 +98,72 @@ fn is_likely(call: &str, class: &str) -> bool {
         "CalledProcessError" | "TimeoutExpired" => call.starts_with("subprocess."),
         _ => false,
     }
+}
+
+/// Every case of `best` ended with an exception, the same in both versions:
+/// what the function does was not seen. The values made up for it may lack
+/// what the code reads (`rows[0]["id"]` of a list of texts), or the object
+/// is as its constructor leaves it (`self.rows = []`, filled by other
+/// methods): runs it on inputs that stand for any value, then with what
+/// other code sets, and keeps the round in which some case comes to an end.
+pub(super) fn past_failures(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    best: &mut Exploration,
+    options: &ExploreOptions<'_>,
+) -> Result<()> {
+    let failing = best.counts.same_error as usize;
+    if best.skipped.is_some()
+        || best.same_code
+        || failing * 2 < best.cases.len().max(1)
+        || !fails_everywhere(best)
+        || super::is_placeholder(after.function(&best.entry).map(|(def, ..)| def))
+    {
+        return Ok(());
+    }
+    let entry = best.entry.clone();
+    let places = places::state(&entry, &[after, before], false);
+    // Objects of the analyzed classes are built at first: what their
+    // constructors refuse (`if not isinstance(name, str): raise`) can keep
+    // every case from the end.
+    for (state, stand_ins) in [(false, false), (true, false), (false, true)] {
+        if past_deadline() {
+            break;
+        }
+        if state && places.is_empty() {
+            continue;
+        }
+        SPENT.with(|s| s.set(0));
+        let any = ExploreOptions {
+            any_inputs: true,
+            stand_ins,
+            untyped_as_objects: true,
+            unfinished: state,
+            preferred: &[],
+            places: state.then_some(&places).or(options.places),
+            ..*options
+        };
+        let next = beside_share(FOR_A_WAY, || explore_rounds(before, after, &entry, &any))?;
+        let tells = |c: &ExploreCase| is_known(c) && !c.same_error;
+        if next.skipped.is_some() || !next.cases.iter().any(tells) {
+            continue;
+        }
+        let given: BTreeSet<&str> = (next.cases.iter().flat_map(|c| c.stubs.keys()))
+            .filter_map(|k| k.strip_suffix(SET_BEFORE))
+            .collect();
+        let given = match Vec::from_iter(given).join(", ") {
+            given if given.is_empty() => given,
+            given => format!(" and with what other code sets in {given}"),
+        };
+        let why = format!(
+            "all {failing} case(s) with made-up inputs ended with the same exception in both versions; run here on inputs that stand for any value{given}"
+        );
+        let earlier = std::mem::replace(best, next);
+        best.notes.push(why);
+        carry_changed(best, earlier.cases);
+        break;
+    }
+    Ok(())
 }
 
 /// Changed statements no case of `best` with a known outcome came to: runs

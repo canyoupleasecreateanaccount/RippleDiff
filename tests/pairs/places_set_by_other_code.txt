@@ -1,6 +1,7 @@
 Attributes that start as None, are set by other methods or have no value in the class, and
 module names another function binds: a method alone always fails on them, so they get a value
-of what the code stores there. `Never.go` reads one nothing sets.
+of what the code stores there. `Never.go` reads one nothing sets: a value from
+outside stands for it.
 === base m.py
 from __future__ import annotations
 
@@ -212,4 +213,4 @@ m.lookup: output_changed
 m.where: output_changed
 m.Site.rows: outside_changed
 m.report: outside_changed
-m.Never.go: same_error
+m.Never.go: outside_changed

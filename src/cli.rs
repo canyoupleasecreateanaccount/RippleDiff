@@ -28,6 +28,23 @@ pub const EXIT_REPORT: i32 = 4;
 /// `--strict` only: reports were written, but the analysis is partial.
 pub const EXIT_PARTIAL: i32 = 5;
 
+/// `println!` for a reader that may leave early (`ripplediff … | head`): the
+/// reports are files, so a line nobody reads ends nothing.
+macro_rules! say {
+    ($($text:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stdout(), $($text)*);
+    }};
+}
+
+/// The same for messages.
+macro_rules! warn {
+    ($($text:tt)*) => {{
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), $($text)*);
+    }};
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "ripplediff",
@@ -319,7 +336,7 @@ fn run_on_this_thread(cli: &Cli) -> i32 {
                 } else {
                     EXIT_ANALYSIS
                 };
-                eprintln!("error: {e:#}");
+                warn!("error: {e:#}");
                 code
             }
         }
@@ -658,12 +675,25 @@ fn scenario_template(args: &TemplateArgs) -> Result<i32> {
                 .open(path)
                 .and_then(|mut file| std::io::Write::write_all(&mut file, text.as_bytes()))
                 .map_err(|e| ReportError(format!("cannot write {}: {e}", path.display())))?;
-            eprintln!(
+            warn!(
                 "wrote {}; replace every FILL_ME before running it with --scenario",
                 path.display()
             );
         }
-        None => print!("{text}"),
+        // Here the text is the result: only a reader that left is no error.
+        None => {
+            use std::io::Write;
+            let mut stdout = std::io::stdout();
+            match stdout
+                .write_all(text.as_bytes())
+                .and_then(|()| stdout.flush())
+            {
+                Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => {
+                    return Err(ReportError(format!("cannot write the template: {e}")).into());
+                }
+                _ => {}
+            }
+        }
     }
     Ok(EXIT_OK)
 }
@@ -2110,7 +2140,7 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         report::write_prompt(&args.out, &prompt_text).map_err(|e| ReportError(format!("{e:#}")))?;
 
     let c = &report.comparison;
-    println!(
+    say!(
         "RippleDiff {}: before {} -> after {} ({})",
         env!("CARGO_PKG_VERSION"),
         short(&c.base_sha),
@@ -2125,9 +2155,9 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         .iter()
         .filter(|s| s.kind != model::NodeKind::Module)
         .collect();
-    println!("Changed callables: {}", callables.len());
+    say!("Changed callables: {}", callables.len());
     if report.change_sets.len() > 1 {
-        println!(
+        say!(
             "Change sets: {} independent ({})",
             report.change_sets.len(),
             report
@@ -2158,13 +2188,13 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
                     .count(),
             )
         });
-        println!(
+        say!(
             "  {} [{status}]: {direct} direct, {transitive} transitive caller(s)",
             s.symbol
         );
         if let Some(i) = impact {
             let count = |f: ValueFlow| i.callers.iter().filter(|c| c.value_flow == f).count();
-            println!(
+            say!(
                 "    callers using the returned value: {} proven, {} none, {} unknown",
                 count(ValueFlow::Proven),
                 count(ValueFlow::None),
@@ -2186,7 +2216,7 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
                 .iter()
                 .filter(|n| n.kind == model::NodeKind::Condition)
                 .count();
-            println!(
+            say!(
                 "    value flow: {} node(s) in {} function(s), {} condition(s)",
                 list.len(),
                 functions.len(),
@@ -2195,8 +2225,8 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         }
     }
     match report.completeness.static_status {
-        StaticStatus::Complete => println!("Analysis: complete for the supported static model"),
-        StaticStatus::Partial => println!(
+        StaticStatus::Complete => say!("Analysis: complete for the supported static model"),
+        StaticStatus::Partial => say!(
             "Analysis: partial{} ({})",
             model::followed_text(&report.completeness.flow),
             report.completeness.reasons.join("; ")
@@ -2204,12 +2234,12 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
     }
     let errors = &report.likely_errors;
     if !errors.is_empty() {
-        println!("Likely errors in the new version: {}", errors.len());
+        say!("Likely errors in the new version: {}", errors.len());
         for e in errors.iter().take(5) {
-            println!("  {}:{} {}", e.path, e.line, e.error);
+            say!("  {}:{} {}", e.path, e.line, e.error);
         }
         if errors.len() > 5 {
-            println!("  {} more in summary.md", errors.len() - 5);
+            say!("  {} more in summary.md", errors.len() - 5);
         }
     }
     let explored: Vec<&model::Exploration> = report
@@ -2220,7 +2250,7 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
     if !explored.is_empty() {
         let cases: Vec<&model::ExploreCase> = explored.iter().flat_map(|e| &e.cases).collect();
         let level = |l: model::Confidence| cases.iter().filter(|c| c.confidence == Some(l)).count();
-        println!(
+        say!(
             "Explore: {} function(s), {} case(s); changed output or error: {} high, {} medium, {} low confidence",
             explored.len(),
             cases.len(),
@@ -2235,20 +2265,20 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
             .collect();
         found.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
         for (e, _) in found.iter().take(5) {
-            println!(
+            say!(
                 "  {}: {}",
                 e.entry,
                 report::prompt::confidence_counts(&e.cases)
             );
         }
         if found.len() > 5 {
-            println!("  {} more in summary.md", found.len() - 5);
+            say!("  {} more in summary.md", found.len() - 5);
         }
         let not_run = (explored.iter())
             .filter(|e| simulation::explore::ran::not_run_note(e).is_some())
             .count();
         if not_run > 0 {
-            println!(
+            say!(
                 "  in {not_run} function(s) no case ran a changed line: the cases do not show what the change does there (see summary.md)"
             );
         }
@@ -2269,7 +2299,7 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
             .iter()
             .filter(|c| c.comparison == model::Comparison3::NotComparable)
             .count();
-        println!(
+        say!(
             "Scenario {}: before {} -> after {} (result {:?}); {differ} value(s) differ, {changed_status} execution status change(s), {not_comparable} not comparable",
             s.scenario_id,
             show(&s.before),
@@ -2284,7 +2314,7 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
                 .or_default() += 1;
         }
         let parts: Vec<String> = by.iter().map(|(k, n)| format!("{n} {k}")).collect();
-        println!("Configuration changes: {}", parts.join(", "));
+        say!("Configuration changes: {}", parts.join(", "));
     }
     if !report.secrets.is_empty() {
         let low = report
@@ -2294,7 +2324,7 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
             .count();
         let high = report.secrets.len() - low;
         if high > 0 {
-            println!(
+            say!(
                 "Possible secrets added: {high} (redacted; see summary.md){}",
                 if low > 0 {
                     format!(", and {low} in tests, documentation or examples")
@@ -2303,30 +2333,30 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
                 }
             );
         } else {
-            println!(
+            say!(
                 "Possible secrets added in tests, documentation or examples: {low} (redacted; see summary.md)"
             );
         }
         for f in report.secrets.iter().take(5) {
-            println!("  {}:{} {} ({})", f.path, f.line, f.kind, f.redacted);
+            say!("  {}:{} {} ({})", f.path, f.line, f.kind, f.redacted);
         }
     }
-    println!("Report: {}", path.display());
+    say!("Report: {}", path.display());
     if let Some(h) = &html {
-        println!("Interactive report: {}", h.display());
+        say!("Interactive report: {}", h.display());
         let bytes = std::fs::metadata(h).map_or(0, |m| m.len());
         if let Some(warning) = report::html::size_warning(bytes) {
-            println!("  {warning}");
+            say!("  {warning}");
         }
     }
-    println!("Summary: {}", summary.display());
-    println!(
+    say!("Summary: {}", summary.display());
+    say!(
         "Prompt to check the findings with an LLM: {}",
         prompt.display()
     );
-    println!("Static impact is not a verification of runtime behavior.");
+    say!("Static impact is not a verification of runtime behavior.");
     if args.strict && report.completeness.static_status == StaticStatus::Partial {
-        eprintln!("strict: the analysis is partial; exiting with code {EXIT_PARTIAL}");
+        warn!("strict: the analysis is partial; exiting with code {EXIT_PARTIAL}");
         return Ok(EXIT_PARTIAL);
     }
     Ok(EXIT_OK)

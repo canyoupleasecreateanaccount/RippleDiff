@@ -24,6 +24,8 @@ use crate::model::{CaseResult, Exploration, ExploreCase, NodeKind, RunStatus, Si
 pub(super) const ROUNDS: usize = 4;
 /// Most places given a value.
 const MOST: usize = 12;
+/// Places a round can always add.
+const AT_LEAST: usize = 3;
 /// Most values tried for one.
 const VALUES: usize = 2;
 
@@ -135,7 +137,8 @@ pub(super) fn wanted(
     });
     let new = |p: &String| !is_given(p) && !places.contains(p);
     let together: Vec<String> = together.into_iter().filter(new).collect();
-    let room = MOST.saturating_sub(given.len());
+    // What an object lacks is needed, whatever was given before.
+    let room = MOST.saturating_sub(given.len()).max(AT_LEAST);
     places.into_iter().chain(together).take(room).collect()
 }
 

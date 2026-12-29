@@ -1,0 +1,178 @@
+Functions whose made-up inputs all end with the same exception: the constructor of a class
+refuses them, other methods fill a list, `*args` is read by position, a text is told by what
+its slices are used for. They run on what stands for any value then.
+=== base m.py
+from __future__ import annotations
+
+from outside import Member, Module
+
+
+class Year:
+    def __init__(self, name, weeks):
+        if not isinstance(name, str):
+            raise TypeError("name must be a text")
+        if not weeks:
+            raise ValueError("a year has weeks")
+        for week in weeks:
+            if not week.days:
+                raise ValueError("a week has days")
+        self.name = name
+        self.weeks = weeks
+
+
+def first_day(year: Year):
+    return year.weeks[0].days[0] + 1
+
+
+class Queue:
+    def __init__(self):
+        self.jobs = []
+
+    def add(self, job):
+        self.jobs.append(job)
+
+    def first(self):
+        return self.jobs[0].name + "."
+
+
+class Trainer:
+    def __init__(self, model, name: str = "go"):
+        assert model.is_built, "build the model first"
+        assert hasattr(model, name), f"no {name}"
+        self.model = model
+        self.name = name
+
+    def step(self, batch):
+        return self.model.run(batch, train=False)
+
+
+def label(kind, size):
+    return kind[:size].ljust(size) + "|"
+
+
+def table(*args):
+    data, name = args[0], args[1]
+    return data.columns(name)
+
+
+def pair(*names: str):
+    first, second = names
+    return first + "-" + second
+
+
+def sized(*args):
+    if len(args) > 2:
+        return "many"
+    return "few"
+
+
+def owner(who: Member | int):
+    if isinstance(who, int):
+        return who
+    return who.team
+
+
+def named(parts: dict[str, Module] | Module | None = None):
+    if parts is None:
+        return []
+    if isinstance(parts, dict):
+        return sorted(parts)
+    return parts.names
+
+
+class Alone:
+    def show(self, *args):
+        return self.size(*args) + 1
+=== head m.py
+from __future__ import annotations
+
+from outside import Member, Module
+
+
+class Year:
+    def __init__(self, name, weeks):
+        if not isinstance(name, str):
+            raise TypeError("name must be a text")
+        if not weeks:
+            raise ValueError("a year has weeks")
+        for week in weeks:
+            if not week.days:
+                raise ValueError("a week has days")
+        self.name = name
+        self.weeks = weeks
+
+
+def first_day(year: Year):
+    return year.weeks[0].days[0] + 2
+
+
+class Queue:
+    def __init__(self):
+        self.jobs = []
+
+    def add(self, job):
+        self.jobs.append(job)
+
+    def first(self):
+        return self.jobs[0].name + "!"
+
+
+class Trainer:
+    def __init__(self, model, name: str = "go"):
+        assert model.is_built, "build the model first"
+        assert hasattr(model, name), f"no {name}"
+        self.model = model
+        self.name = name
+
+    def step(self, batch):
+        return self.model.run(batch, train=True)
+
+
+def label(kind, size):
+    return kind[:size].rjust(size) + "|"
+
+
+def table(*args):
+    data, name = args[0], args[1]
+    return data.rows(name)
+
+
+def pair(*names: str):
+    first, second = names
+    return first + "/" + second
+
+
+def sized(*args):
+    if len(args) > 2:
+        return "more"
+    return "few"
+
+
+def owner(who: Member | int):
+    if isinstance(who, int):
+        return who
+    return who.squad
+
+
+def named(parts: dict[str, Module] | Module | None = None):
+    if parts is None:
+        return []
+    if isinstance(parts, dict):
+        return sorted(parts)
+    return parts.labels
+
+
+class Alone:
+    def show(self, *args):
+        return self.size(*args) + 2
+=== expect
+m.Alone.show: output_changed
+m.Queue.first: output_changed
+m.Trainer.step: outside_changed
+m.first_day: output_changed
+m.label: same output_changed
+m.named: same outside_changed
+m.owner: same outside_changed
+m.pair: same_error output_changed
+m.sized: same output_changed
+m.table: same_error outside_changed

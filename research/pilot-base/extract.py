@@ -1,9 +1,10 @@
 """extract.py REPO SHA PILOT ROOT RC MS OUTDIR SUMMARY FULL: summarize one run.
 
 The summary keeps what the comparisons need: exit code and time, the static
-status and its reasons, per explored function the case counts and the most
-common reasons of UNKNOWN cases, the best confidence and a few of the cases whose
-output or error changed, and the number of secrets and configuration changes found.
+status and its reasons, the changed symbols, the likely errors, per explored
+function the case counts and the most common reasons of UNKNOWN cases, the
+best confidence and a few of the cases whose output or error changed, and the
+number of secrets and configuration changes found.
 """
 import collections
 import gzip
@@ -45,6 +46,8 @@ if os.path.exists(path):
     s["partial"] = c.get("reasons", [])
     s["notes"] = c.get("notes", [])
     s["changed"] = len(a.get("changed_symbols", []))
+    s["symbols"] = {x["symbol"]: x["status"] for x in a.get("changed_symbols", [])}
+    s["likely_errors"] = [{k: e[k] for k in ("function", "path", "line", "error", "cases")} for e in a.get("likely_errors", [])]
     s["unresolved"] = sum(len(a["snapshots"][k].get("unresolved_calls", [])) for k in ("before", "after"))
     s["secrets"] = len(a.get("secrets", []))
     s["config_changes"] = collections.Counter(x["category"] for x in a.get("config_changes", []))

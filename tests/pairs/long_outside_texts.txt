@@ -107,7 +107,7 @@ class FX:
         return f"{a} text {a} to make this one longer than what a name shows, so that it is cut there {a}" if limit() == 1 else f"{a} text{a} to make this one longer than what a name shows, so that it is cut there  {a}"
 === expect
 m.FX.one: output_changed
-m.FX.many: same same_error output_changed
+m.FX.many: same output_changed
 m.FX.same: same
 m.FX.moved: outside_changed
 m.FX.drawn: output_changed branch_changed

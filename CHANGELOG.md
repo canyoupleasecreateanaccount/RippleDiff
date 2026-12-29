@@ -14,6 +14,10 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 
 - When no made-up input comes to one of the changed lines, Explore runs the function again on inputs that stand for any value, and adds the cases that come there.
 
+- A function in which every made-up input ends with the same exception in both versions runs on inputs that stand for any value instead, with what other code sets on its objects and, when that is not enough, without the checks of the constructors of the classes it takes. "Fails the same" said nothing about the change: on eleven pull requests of the corpus, 112 functions of 187 are left with it. A note names these functions.
+
+- `*args` that a function reads by position (`args[0]`, `first, second = args`, `len(args) > 2`) gets values; before, it was always empty and such functions failed on every input. A parameter whose slices are used as a text (`name[:20].ljust(20)`) gets text, one used as a bound of a slice a whole number, and `Member | int` with `Member` from outside the repository also an object of that class.
+
 - A changed `except` clause is run: when no case comes to it, Explore lets a call in the `try` raise what the clause catches, in both versions. An exception that only the new version catches now shows as a changed error, and a clause that does something else with it as a changed result. A scenario can do the same with `"?requests.get()#1 raises requests.Timeout": true`.
 
 - Inputs are shaped as the code reads them, at every depth: for `event["issue"]["labels"]` Explore makes a dict with a dict that has a list, for `row.get("price", 0.0) * n` a number. It follows the value through names, loops, comprehensions and into the functions it is handed to, and does so for parameters, for fields of objects and for JSON texts. Before, only the outer keys were known, and such functions failed with the same error on every input.
@@ -55,6 +59,7 @@ All notable changes are listed here. Versions before 1.0 are development milesto
   - What a generator returns (`total = yield from count(rows)`, `StopIteration.value`), and `send()` to one that does not use what it is sent.
   - Coroutines written as generators (`@asyncio.coroutine` with `yield from`), and generator functions behind other decorators from outside (`@defer.inlineCallbacks`, `@pytest.hookimpl(hookwrapper=True)`), when Explore runs them.
   - `super().__doc__`, `fromkeys` of `OrderedDict` and on a dict, and `asyncio.TimeoutError` and `concurrent.futures.TimeoutError` as the `TimeoutError` they are.
+  - `Class.__class__`, `type(Color)` of an `Enum` class (`EnumType`; it was `type`), and the class of a class whose base outside the repository may have a metaclass; `hasattr(model, name)` and `getattr(model, name)` when Explore makes up both.
   - `__class__` in a method, `readline(n)` of `io.StringIO` and `io.BytesIO`, `"name" in Class.__dict__` of a class with a base from outside, annotations of `TypedDict` classes, `field(default_factory=list[str])`, `globals().update(...)`.
   - `dataclasses.fields`, `@dataclass(init=False)`, and the hooks of `json.loads` (`object_hook`, `parse_float`, ...).
   - `await event.wait()` of an event nobody has set: the run goes on as if another task had set it, with a note.
@@ -105,6 +110,8 @@ All notable changes are listed here. Versions before 1.0 are development milesto
 - Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
 
 ### Fixed
+
+- `ripplediff ... | head` ended with a panic ("failed printing to stdout: Broken pipe"). A reader that closes the output early is no error now.
 
 - Errors that Python does not raise, found with the list of likely errors:
   - `cli()` of a function decorated with `@click.command()` gave "missing 1 required positional argument". It is a call outside now, and a change of the command shows as code outside used differently.

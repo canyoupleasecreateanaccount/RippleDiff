@@ -163,6 +163,6 @@ m.handlers: output_changed
 m.set_by_name: output_changed
 m.outside_item: output_changed
 m.text_of: output_changed
-m.wrap: same_error
+m.wrap: same_error outside_changed
 m.wrap.apply: output_changed
 m.wrap.apply#2: output_changed

@@ -2542,7 +2542,9 @@ fn said_when_slow<T>(cap: u32, run: impl FnOnce() -> T) -> T {
             use std::sync::mpsc::RecvTimeoutError::Timeout;
             if matches!(waiting.recv_timeout(SLOW_CALL_GRAPH), Err(Timeout)) {
                 SAID.call_once(|| {
-                    eprintln!(
+                    use std::io::Write;
+                    let _ = writeln!(
+                        std::io::stderr(),
                         "The call graph has taken {} s so far. --pycg-cap {FAST_PYCG_CAP} needs less time and memory; some calls may then be unresolved.",
                         SLOW_CALL_GRAPH.as_secs()
                     );

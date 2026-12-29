@@ -70,7 +70,7 @@ class Alone:
     def show(self):
         return self.nowhere + 2
 === expect
-m.Alone.show: same_error
+m.Alone.show: output_changed
 m.PicturesMixin.thumbnail: same outside_changed
 m.Titled.lost: output_changed
 m.Titled.title: outside_changed

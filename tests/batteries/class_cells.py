@@ -1,5 +1,8 @@
 """`__class__` in methods, sizes given to `readline()`, what generators
-return, class dictionaries, dataclasses checked after their fields are set."""
+return, class dictionaries, dataclasses checked after their fields are set, the
+classes of classes."""
+import abc
+import enum
 import io
 from dataclasses import dataclass, fields
 
@@ -116,6 +119,45 @@ def places(name, code):
     return p.name, p.code, p == Place(name, code)
 
 
+class Meta(type):
+    def names(cls):
+        return cls.__name__ + "!"
+
+
+class Plain:
+    pass
+
+
+class Made(metaclass=Meta):
+    pass
+
+
+class Sub(Made):
+    pass
+
+
+class Abstract(abc.ABC):
+    pass
+
+
+class Color(enum.Enum):
+    RED = 1
+
+
+def classes_of_classes():
+    classes = (Plain, Made, Sub, Abstract, Color, int, ValueError)
+    return [(c.__class__.__name__, type(c).__name__) for c in classes]
+
+
+def checked(cls):
+    assert cls != Plain.__class__
+    return cls.__class__.__class__ is type, cls.__class__ is Meta, type(cls).__class__ == type
+
+
+def of_class(n):
+    return checked([Plain, Sub, Color][n]), Made.names()
+
+
 CASES = [
     ("cells", [0]),
     ("cells", [2]),
@@ -140,4 +182,8 @@ CASES = [
     ("stopped", [3]),
     ("places", ["ab cd", 4]),
     ("places", ["", 4]),
+    ("classes_of_classes", []),
+    ("of_class", [0]),
+    ("of_class", [1]),
+    ("of_class", [2]),
 ]

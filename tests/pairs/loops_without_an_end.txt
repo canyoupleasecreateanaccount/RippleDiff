@@ -180,7 +180,7 @@ def digits(n):
         n = n // 10
     return out[::-1]
 === expect
-m.Worker.run: same_error outside_changed
+m.Worker.run: same same_error outside_changed
 m.digits: same output_changed unknown
 m.handle: same_error output_changed
 m.monitor: same_error outside_changed

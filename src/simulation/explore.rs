@@ -56,6 +56,7 @@ use sampling::combinations;
 
 pub mod broken;
 mod date_texts;
+mod gathered;
 mod handed;
 mod json_texts;
 mod lookups;
@@ -1406,19 +1407,28 @@ fn candidates(
     if let Some(json) = ty.and_then(|t| t.strip_prefix("union:")) {
         // Members interleaved, so every type is tried early.
         let tags: Vec<String> = serde_json::from_str(json).ok()?;
-        let parts: Vec<Vec<Value>> = tags
+        let parts = tags
             .iter()
-            .filter_map(|t| candidates(Some(t), lits, cap, envs))
-            .collect();
-        if parts.is_empty() {
+            .map(|t| candidates(Some(t), lits, cap, envs))
+            .collect::<Vec<_>>();
+        if parts.iter().all(Option::is_none) {
             return None;
         }
+        // `Union[Member, int]`: also an object of the class not shown here,
+        // after two of the others.
+        let outside = (parts.iter().zip(&tags))
+            .filter(|(values, _)| values.is_none())
+            .find_map(|(_, tag)| Some(external_input(&opaque_class(tag)?.1)));
+        let parts: Vec<Vec<Value>> = parts.into_iter().flatten().collect();
         for k in 0..cap {
             for p in &parts {
                 if let Some(v) = p.get(k) {
                     push(&mut out, v.clone());
                 }
             }
+        }
+        if let Some(outside) = outside {
+            out.insert(out.len().min(cap.saturating_sub(1)).min(2), outside);
         }
         out.truncate(cap);
         return Some(out);
@@ -3317,6 +3327,8 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
         list: u32,
         /// Arithmetic with numbers (`p ** 2`, `p - 1`, `range(p)`, `p > 0`).
         num: u32,
+        /// Taken only as a whole number (`range(p)`, `text[:p]`).
+        whole: bool,
         /// Methods only dates have (`p.strftime(f)`, `p.replace(day=1)`).
         date: u32,
         /// Names its items are bound to (`for x in p`, `[f(x) for x in p]`).
@@ -3400,6 +3412,7 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                         && c.arguments.args.iter().any(&is_param)
                     {
                         self.num += 2;
+                        self.whole = true;
                     }
                     // `len(p)`, `sorted(p)`, `list(p)`, `sum(p)`: a container.
                     if matches!(c.func.as_ref(), Expr::Name(n) if matches!(n.id.as_str(), "len" | "sorted" | "list" | "tuple" | "sum" | "min" | "max" | "enumerate" | "reversed" | "set" | "any" | "all"))
@@ -3520,8 +3533,14 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                             self.str_ += 2;
                         }
                     }
+                    // `p.strip()`, and `p[:20].ljust(20)`: a part of a text
+                    // is one, too.
+                    let part = |e: &Expr| {
+                        matches!(e, Expr::Subscript(s)
+                            if is_param(&s.value) && s.slice.is_slice_expr())
+                    };
                     if let Expr::Attribute(a) = c.func.as_ref()
-                        && is_param(&a.value)
+                        && (is_param(&a.value) || part(&a.value))
                     {
                         let keywords = &c.arguments.keywords;
                         let of_date = |k: &ast::Keyword| {
@@ -3554,9 +3573,10 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                             | "upper" | "startswith" | "endswith" | "find" | "rfind"
                             | "replace" | "partition" | "rpartition" | "isdigit" | "isalpha"
                             | "encode" | "format" | "join" | "splitlines" | "title"
-                            | "casefold" | "removeprefix" | "removesuffix" | "zfill" => {
-                                self.str_ += 2
-                            }
+                            | "casefold" | "removeprefix" | "removesuffix" | "zfill" | "ljust"
+                            | "rjust" | "center" | "capitalize" | "swapcase" | "isalnum"
+                            | "isspace" | "isupper" | "islower" | "isnumeric" | "isdecimal"
+                            | "isidentifier" | "expandtabs" => self.str_ += 2,
                             name if no_dict_takes(name, &c.arguments) => {}
                             "get" | "items" | "keys" | "values" | "setdefault" | "update" => {
                                 self.dict += 2
@@ -3591,6 +3611,14 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
                         }
                         _ => {}
                     }
+                }
+                Expr::Slice(s)
+                    if [&s.lower, &s.upper, &s.step]
+                        .iter()
+                        .any(|e| e.as_deref().is_some_and(&is_param)) =>
+                {
+                    self.num += 2;
+                    self.whole = true;
                 }
                 Expr::Compare(c) => {
                     let operands: Vec<&Expr> = c.operands.iter().collect();
@@ -3755,6 +3783,7 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
         dict: 0,
         list: 0,
         num: 0,
+        whole: false,
         date: 0,
         items: Vec::new(),
         checked: Vec::new(),
@@ -3783,7 +3812,7 @@ fn infer_from_usage_at(def: &StmtFunctionDef, param: &str, depth: u32) -> Option
         Some(format!("list:{}", item.as_deref().unwrap_or("str")))
     };
     if v.num > 0 && v.num > best && v.bytes_ == 0 {
-        Some("number".into())
+        Some(if v.whole { "int" } else { "number" }.into())
     } else if v.bytes_ > 0 && v.bytes_ >= best {
         // `p.decode()` and `p == b"..."` beat the methods str shares.
         Some("bytes".into())
@@ -3938,6 +3967,7 @@ fn explore_unguarded(
         trial: false,
         untyped_as_objects: false,
         any_inputs: false,
+        stand_ins: false,
         unfinished: false,
         receiver: None,
         keys: None,
@@ -3990,6 +4020,7 @@ fn explore_unguarded(
         best = explore_rounds(before, after, entry, &options)?;
     }
     reach::the_change(before, after, &mut best, &options)?;
+    reach::past_failures(before, after, &mut best, &options)?;
     call_returned_functions(before, after, &mut best, &options)?;
     name_outside_changes(&mut best);
     note_hidden(&mut best);
@@ -4170,6 +4201,7 @@ fn call_returned_functions(
                 trial: false,
                 untyped_as_objects: false,
                 any_inputs: false,
+                stand_ins: false,
                 unfinished: false,
                 receiver: None,
                 keys: None,
@@ -6107,6 +6139,8 @@ struct ExploreOptions<'a> {
     /// Whether inputs are values from outside the analyzed code, which stand
     /// for any value (see `reach`).
     any_inputs: bool,
+    /// Whether those of the classes of the analyzed code are, too.
+    stand_ins: bool,
     /// Whether the constructor of `self` goes on after what fails in it (see
     /// `not_built`).
     unfinished: bool,
@@ -6283,6 +6317,7 @@ fn explore_round(
         answer_rest,
         untyped_as_objects,
         any_inputs,
+        stand_ins,
         unfinished,
         trial,
         receiver,
@@ -6294,6 +6329,8 @@ fn explore_round(
         handed,
     } = options;
     let skipped = |reason: String| Exploration::skipped(entry, reason);
+    let builds = || !stand_ins && towards.is_none_or(towards::Towards::builds_objects);
+    let finite = |ty: Option<&str>| reach::finite(ty, builds);
     // A method gets `self` from its class's constructor.
     let mut self_class: Option<String> = None;
     // A method of an Enum class: its first parameter is a member.
@@ -6670,35 +6707,34 @@ fn explore_round(
                         {
                             continue;
                         }
-                        let generated =
-                            if object || any_inputs && !reach::finite(ty.as_deref(), towards) {
-                                Some(vec![external_input(&pname)])
-                            } else {
-                                let envs: [&dyn SimEnv; 2] = [after, before];
-                                let ty = ty.as_deref();
-                                named::candidates_named(ty, &pname, &lits, 4, &envs).or_else(|| {
-                                    // A function or an object from outside the
-                                    // analyzed code (`on_save: Callable[[str],
-                                    // None]`, `session: AsyncClient`), as for the
-                                    // entry's own parameters. One with a default
-                                    // keeps that.
-                                    if ty.is_none_or(|t| !t.ends_with("Callable"))
-                                        && pd.default.is_some()
-                                    {
-                                        return None;
-                                    }
-                                    let (nullable, label) = opaque_class(ty?)?;
-                                    let label = match label.as_str() {
-                                        "Callable" => &pname,
-                                        _ => &label,
-                                    };
-                                    let mut values = vec![external_input(label)];
-                                    if nullable {
-                                        values.push(Value::None);
-                                    }
-                                    Some(values)
-                                })
-                            };
+                        let generated = if object || any_inputs && !finite(ty.as_deref()) {
+                            Some(vec![external_input(&pname)])
+                        } else {
+                            let envs: [&dyn SimEnv; 2] = [after, before];
+                            let ty = ty.as_deref();
+                            named::candidates_named(ty, &pname, &lits, 4, &envs).or_else(|| {
+                                // A function or an object from outside the
+                                // analyzed code (`on_save: Callable[[str],
+                                // None]`, `session: AsyncClient`), as for the
+                                // entry's own parameters. One with a default
+                                // keeps that.
+                                if ty.is_none_or(|t| !t.ends_with("Callable"))
+                                    && pd.default.is_some()
+                                {
+                                    return None;
+                                }
+                                let (nullable, label) = opaque_class(ty?)?;
+                                let label = match label.as_str() {
+                                    "Callable" => &pname,
+                                    _ => &label,
+                                };
+                                let mut values = vec![external_input(label)];
+                                if nullable {
+                                    values.push(Value::None);
+                                }
+                                Some(values)
+                            })
+                        };
                         let Some(mut values) = generated else {
                             if pd.default.is_some()
                                 && constructor_parameter_has_default(before, class, &pname)
@@ -6824,7 +6860,7 @@ fn explore_round(
             dims.push((name.clone(), "input", values));
             continue;
         }
-        if any_inputs && !reach::finite(ty.as_deref(), towards) {
+        if any_inputs && !finite(ty.as_deref()) {
             let mut values = vec![external_input(name)];
             values.extend(default.clone());
             dims.push((name.clone(), "input", values));
@@ -7315,6 +7351,9 @@ fn explore_round(
             values.insert(usize::from(any_inputs), none);
             dims.push((name, "input", values));
         }
+    }
+    if let Some((name, values)) = gathered::values([after, before], entry, &lits, any_inputs) {
+        dims.push((name, "input", values));
     }
     for (name, kind, values) in &mut dims {
         let more = keys.filter(|_| matches!(*kind, "input" | "field"));
@@ -9650,14 +9689,19 @@ mod tests {
                 .as_deref(),
             Some("list:str")
         );
-        // Arithmetic with numbers, `range`, comparisons with numbers.
-        for body in [
-            "    return g(minlength=p ** 2)",
-            "    return [g(i) for i in range(p)]",
-            "    if p > 0:\n        return p - 1",
+        // Arithmetic with numbers, comparisons with numbers; `range` and the
+        // bounds of a slice take whole ones only.
+        for (body, ty) in [
+            ("    return g(minlength=p ** 2)", "number"),
+            ("    if p > 0:\n        return p - 1", "number"),
+            ("    return [g(i) for i in range(p)]", "int"),
+            ("    return g[p:]", "int"),
+            ("    return g[0:p - 1] if p > 1 else g[:p]", "int"),
         ] {
-            assert_eq!(kind(body).as_deref(), Some("number"), "{body}");
+            assert_eq!(kind(body).as_deref(), Some(ty), "{body}");
         }
+        // What the parts of a text are used for.
+        assert_eq!(kind("    return p[:20].ljust(20)").as_deref(), Some("str"));
         // Items unpacked: a list of sequences.
         assert_eq!(
             kind("    for c in p:\n        x, y = c\n        g(x, y)").as_deref(),

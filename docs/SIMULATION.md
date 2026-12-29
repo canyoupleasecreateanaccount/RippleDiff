@@ -846,7 +846,7 @@ only for type checkers (`if TYPE_CHECKING: Word = Annotated[str, ...]`,
 with a class of that name at run time). `type[Shape]` gives the class
 `Shape` and the classes that derive from it, `Any` an object from outside
 next to the usual values, and a class from outside (also as the parameter
-of a constructor) an object of it.
+of a constructor, or beside other types: `Member | int`) an object of it.
 
 Objects are built as a program builds them. A dataclass runs its
 `__post_init__`, and an argument of a constructor may be an object built the
@@ -2106,8 +2106,28 @@ that says what was given and how many cases it added:
   (`if previous: ...`), `"?db.rows()#1 has a second item": true` gives the
   loop two; the second one is named `db.rows()#1[*2]`.
 
-Two more things bring cases to code they did not come to, in every round:
+### Functions whose every case fails alike
 
+Often no made-up input gets through a function at all: the constructor of the
+class it takes checks its arguments, a list it reads is filled by another
+method, a tensor library gets a number. When no case comes to an end and at
+least half of them end with the same exception in both versions, Explore runs
+the function on inputs that stand for any value instead, with objects of the
+analyzed code as they are, then also with what other code sets, and then with
+values that stand for any in place of these objects. The first of these rounds
+in which a case comes to an end takes the place of the made-up inputs; cases
+among those that showed a difference stay. A note says so: `all 64 case(s)
+with made-up inputs ended with the same exception in both versions; run here
+on inputs that stand for any value`. Functions that only raise
+`NotImplementedError`, or have no body, are left as they are.
+
+Three more things bring cases to code they did not come to, in every round:
+
+- **`*args` read by position.** For `args[0]`, `first, second = args` and
+  `len(args) > 2` the parameter gets as many values as the code reads there
+  (the three largest numbers of them, when there are several), and none. They
+  are of the type the annotation names (`*names: str`), or stand for any
+  value.
 - **`None`.** A parameter, a constructor's argument or a field gets `None`
   among its values when the code compares it with `None` (`if limit is
   None`, `self.pool is not None`, `x in (None, "")`, `case None`), whatever

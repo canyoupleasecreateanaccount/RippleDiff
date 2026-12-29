@@ -122,7 +122,7 @@ def sizes():
     return [c.size for c in Shelf.items]
 
 === expect
-m.App.run: same_error
+m.App.run: same
 m.Shelf.put: same
 m.has_two: output_changed
 m.names: output_changed

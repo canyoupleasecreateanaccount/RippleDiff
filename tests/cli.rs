@@ -3122,6 +3122,43 @@ fn summary_markdown_strict_and_artifact_url() {
     assert_eq!(complete.status.code(), Some(0));
 }
 
+/// `ripplediff … | head`: the reader leaves before the last line. The reports
+/// are written and the exit code is that of the analysis, without a panic.
+#[test]
+fn a_reader_that_leaves_early_ends_nothing() {
+    let repo = scenario_repo(
+        "def f():\n    return 1\n",
+        "def f():\n    return 2\n\n\ndef g(:\n    pass\n",
+    );
+    let out = tempfile::tempdir().unwrap();
+    let left = || std::process::Stdio::from(std::io::pipe().expect("pipe").1);
+    let dir = out.path().join("r");
+    let commits = ["--base", "HEAD~1", "--comparison", "direct"];
+    let analyzed = Command::new(BIN)
+        .args(["analyze", "--strict", "--repo"])
+        .arg(repo.path())
+        .arg("--out")
+        .arg(&dir)
+        .args(commits)
+        .stdout(left())
+        .stderr(left())
+        .status()
+        .expect("run ripplediff");
+    assert_eq!(analyzed.code(), Some(5));
+    for name in ["analysis.json", "report.html", "summary.md"] {
+        assert!(dir.join(name).exists(), "{name}");
+    }
+    let template = Command::new(BIN)
+        .args(["scenario-template", "--entry", "m.f", "--repo"])
+        .arg(repo.path())
+        .args(commits)
+        .stdout(left())
+        .output()
+        .expect("run ripplediff");
+    assert_eq!(template.status.code(), Some(0));
+    assert!(template.stderr.is_empty());
+}
+
 /// fixtures/pipeline: place_order -> bulk_discount (changed, in the middle) -> cap.
 fn pipeline_repo() -> Repo {
     let repo = Repo::new();

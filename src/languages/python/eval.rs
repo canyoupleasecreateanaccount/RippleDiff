@@ -10637,6 +10637,97 @@ impl<'s> Interp<'s> {
             })
     }
 
+    /// Whether neither the class nor its bases have `name`, nor something
+    /// that gives any name, nor has the run set it; `me` is read.
+    fn binds_nowhere(&mut self, class: &str, name: &str, me: &Value) -> bool {
+        let index = self.snap.enums();
+        let any = ["__getattr__", "__getattribute__"];
+        if index.class_binds(class, name)
+            || index.member(class, name).is_some()
+            || index.find_method(class, name).is_some()
+            || !matches!(me, Value::Class(_))
+                && any.iter().any(|n| index.find_method(class, n).is_some())
+        {
+            return false;
+        }
+        let kept = (self.reason.clone(), self.first_cause.clone());
+        let stored = self.class_stored(class, name, Some(me)).is_some();
+        (self.reason, self.first_cause) = kept;
+        !stored && !self.left_out(class, name)
+    }
+
+    /// The error for a method that `v` surely does not have.
+    fn missing_method(&mut self, v: &Value, method: &str, depth: usize) -> Option<Abort> {
+        let dunder = method.starts_with("__") && method.ends_with("__");
+        let msg = match v {
+            Value::Enum(m) if self.enum_def(&m.class).is_some() => {
+                return self
+                    .member_lacks(m, method)
+                    .filter(|_| self.binds_nowhere(&m.class, method, v));
+            }
+            Value::Object(o) => {
+                let plain = (self.snap.enums().record_def(&o.class)).is_some_and(|d| {
+                    d.opaque.is_none()
+                        && d.exception_base.is_none()
+                        && (d.kind != super::enums::RecordKind::NamedTuple
+                            || !method.starts_with('_') && !matches!(method, "count" | "index"))
+                });
+                let lacks = plain
+                    && (!dunder || self.lacks_dunder(o, method))
+                    && !o.unresolved
+                    && o.get(method).is_none()
+                    && o.reason_of(method).is_none()
+                    && self.outside_base(&o.class).is_none()
+                    && self.binds_nowhere(&o.class, method, v);
+                if !lacks {
+                    return None;
+                }
+                self.no_attribute(o, method)
+            }
+            Value::Class(c) => {
+                if !self.class_lacks(c, method) || !self.binds_nowhere(c, method, v) {
+                    return None;
+                }
+                let name = c.rsplit('.').next().unwrap_or(c);
+                format!("type object '{name}' has no attribute '{method}'")
+            }
+            Value::Module(m) => {
+                if self.module_state.contains_key(&format!("{m}.{method}"))
+                    || !self.module_lacks(m, method)
+                {
+                    return None;
+                }
+                format!("module '{m}' has no attribute '{method}'")
+            }
+            Value::Func(f) if !dunder => {
+                let (reason, first) = (self.reason.clone(), self.first_cause.clone());
+                let found = self.func_attribute(v, f, method, depth);
+                (self.reason, self.first_cause) = (reason, first);
+                if !matches!(found, Ok(None)) {
+                    return None;
+                }
+                format!(
+                    "'{}' object has no attribute '{method}'",
+                    func_attrs::looked_in(v)
+                )
+            }
+            _ => {
+                let attrs = builtin_attr_table(v)?;
+                if attrs.binary_search(&method).is_ok() {
+                    return None;
+                }
+                format!(
+                    "'{}' object has no attribute '{method}'",
+                    func_attrs::looked_in(v)
+                )
+            }
+        };
+        Some(Abort::Raise {
+            exc: "AttributeError".into(),
+            msg,
+        })
+    }
+
     /// `obj.__dict__` or `vars(obj)` as a value: a copy of the attributes,
     /// where the function only reads it.
     fn dict_view(&mut self, f: &Frame<'s>, at: &Expr, owner: &Value, depth: usize) -> R<Val> {
@@ -23386,35 +23477,9 @@ impl<'s> Interp<'s> {
         {
             return self.flow(r).map(Some);
         }
-        // A method these types do not have (`1 .split(".")`, `None.get(k)`):
-        // Python raises before looking at the arguments.
-        if let Some(type_name) = match obj {
-            Value::Int(_) | Value::BigInt(_) => Some("int"),
-            Value::Bool(_) => Some("bool"),
-            Value::Float(_) => Some("float"),
-            Value::None => Some("NoneType"),
-            _ => None,
-        } && !method.starts_with("__")
-            && !(type_name != "NoneType" && NUMBER_ATTRS.contains(&method))
-        {
-            return Err(Abort::Raise {
-                exc: "AttributeError".into(),
-                msg: format!("'{type_name}' object has no attribute '{method}'"),
-            });
-        }
-        // A method str, list, dict, tuple or set does not have at all
-        // (`text.get(k)`): the same AttributeError.
-        if matches!(
-            obj,
-            Value::Str(_) | Value::List(_) | Value::Dict(_) | Value::Tuple(_) | Value::Set(..)
-        ) && let type_name = obj.type_name()
-            && matches!(
-                type_name,
-                "str" | "list" | "dict" | "tuple" | "set" | "frozenset"
-            )
-            && let Some(attrs) = super::builtin_attrs::instance_attrs(type_name)
-            && attrs.binary_search(&method).is_err()
-        {
+        // A method these types do not have (`1 .split(".")`, `None.get(k)`,
+        // `text.get(k)`).
+        if let Some(type_name) = without_method(obj, method) {
             return Err(Abort::Raise {
                 exc: "AttributeError".into(),
                 msg: format!("'{type_name}' object has no attribute '{method}'"),
@@ -28248,7 +28313,18 @@ impl<'s> Interp<'s> {
             {
                 self.first_cause = first;
             }
-            receiver = Some((value, a.attr.id.to_string()));
+            // `rows.nope(f(x))`: Python looks for the method before it
+            // evaluates the arguments.
+            let method = a.attr.id.as_str();
+            if let Some(v) = &value
+                && !(call.arguments.args.iter())
+                    .chain(call.arguments.keywords.iter().map(|k| &k.value))
+                    .all(|a| a.is_name_expr() || a.is_literal_expr())
+                && let Some(error) = self.missing_method(v, method, depth)
+            {
+                return Err(error);
+            }
+            receiver = Some((value, method.to_owned()));
         }
         if let [_, value_expr] = &*call.arguments.args
             && dotted(&call.func)
@@ -34371,6 +34447,38 @@ fn declared_globals(body: &[Stmt]) -> HashSet<String> {
     let mut v = V(Default::default());
     v.visit_body(body);
     v.0
+}
+
+/// The name of the type of a number, a text, a container or `None` that has
+/// no method by the name at all.
+fn without_method(v: &Value, method: &str) -> Option<&'static str> {
+    let simple = match v {
+        Value::Int(_) | Value::BigInt(_) => Some("int"),
+        Value::Bool(_) => Some("bool"),
+        Value::Float(_) => Some("float"),
+        Value::None => Some("NoneType"),
+        _ => None,
+    };
+    if let Some(name) = simple {
+        let known = name != "NoneType" && NUMBER_ATTRS.contains(&method);
+        return (!method.starts_with("__") && !known).then_some(name);
+    }
+    let name = match v {
+        Value::Str(_) | Value::List(_) | Value::Dict(_) | Value::Tuple(_) | Value::Set(..) => {
+            match v.type_name() {
+                "str" => "str",
+                "list" => "list",
+                "dict" => "dict",
+                "tuple" => "tuple",
+                "set" => "set",
+                "frozenset" => "frozenset",
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let attrs = super::builtin_attrs::instance_attrs(name)?;
+    attrs.binary_search(&method).is_err().then_some(name)
 }
 
 /// A call's arguments or callee contain another call.

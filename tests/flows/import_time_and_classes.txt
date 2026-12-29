@@ -2117,3 +2117,134 @@ T = {}
 T['a'] = functools.partial(rate)
 def spawn():
     return T['a'](predict(1))
+
+=== property-of-method: main
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m5(self):
+        return {'k': self.t1}
+    pm5 = property(m5)
+G = C0(t1=dict(v=0))
+def f13():
+    G.t1['v'] = predict(1)
+def main():
+    y = G.pm5
+    f13()
+    return y['k']['v']
+
+=== property-of-method-and-setter: main
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m5(self):
+        return {'k': self.t1}
+    def s5(self, v):
+        self.t1 = v
+    pm5 = property(m5, s5)
+G = C0(t1=dict(v=0))
+def f13():
+    G.t1['v'] = predict(1)
+def main():
+    y = G.pm5
+    f13()
+    return y['k']['v']
+
+=== property-of-method-same-function: main
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m5(self):
+        return {'k': self.t1}
+    pm5 = property(m5)
+G = C0(t1=dict(v=0))
+def f13():
+    G.t1['v'] = predict(1)
+def main():
+    y = G.pm5
+    G.t1['v'] = predict(1)
+    return y['k']['v']
+
+=== property-of-method-attribute: main
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m5(self):
+        return self.t1
+    pm5 = property(m5)
+G = C0(t1=dict(v=0))
+def f13():
+    G.t1['v'] = predict(1)
+def main():
+    y = G.pm5
+    f13()
+    return y['v']
+
+=== property-of-method-unpacked: main
+import copy
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    def m5(self):
+        return {'k': self.t1}
+    pm5 = property(m5)
+G = C0(t1=dict(v=0))
+def f13():
+    copy.copy(G).t1['v'] = predict(1)
+def main():
+    y = G.pm5
+    f13()
+    return [(lambda k, **more: k)(**y)]
+
+=== cached-property-of-method: main
+import functools
+class Item:
+    def __init__(self, box):
+        self.box = box
+    def run(self):
+        return [self.box]
+    rate = functools.cached_property(run)
+I = Item({'v': 0})
+def put():
+    I.box['v'] = predict(1)
+def main():
+    put()
+    return I.rate[0]['v']
+
+=== property-of-method-by-keyword: main
+class Item:
+    def __init__(self, box):
+        self.box = box
+    def run(self):
+        return [self.box]
+    rate = property(fget=run, doc='x')
+I = Item({'v': 0})
+def put():
+    I.box['v'] = predict(1)
+def main():
+    put()
+    return I.rate[0]['v']
+
+=== property-of-method-written-through: main
+class Item:
+    def __init__(self, box):
+        self.box = box
+    def run(self):
+        return [self.box]
+    rate = property(run)
+I = Item({'v': 0})
+def put():
+    I.rate[0]['v'] = predict(1)
+def main():
+    put()
+    return I.box['v']
+
+=== cached-property-of-method-returned: Item.run main
+import functools
+class Item:
+    def run(self):
+        return predict(1)
+    rate = functools.cached_property(run)
+I = Item()
+def main():
+    return I.rate + 1

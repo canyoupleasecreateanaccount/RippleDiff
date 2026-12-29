@@ -1129,6 +1129,9 @@ pub(super) struct Aliases<'m> {
     computed_in: HashMap<u32, Vec<u32>>,
     /// Properties by name.
     properties: HashMap<&'m str, Vec<u32>>,
+    /// Functions properties are made of by an assignment
+    /// (`size = property(get_size)`) -> the names of those.
+    gives: HashMap<u32, Vec<&'m str>>,
     /// Properties -> the functions an assignment runs.
     setters: HashMap<&'m str, Vec<u32>>,
     /// Functions that set properties -> the names of those.
@@ -1241,6 +1244,9 @@ pub(super) struct Aliases<'m> {
     /// Lambdas by their unit and offset.
     lambdas: HashMap<(u32, u32), &'m ExprLambda>,
     value_calls: Vec<Rc<ValueCall<'m>>>,
+    /// Those of a function a class holds by the name `methodcaller` gets:
+    /// what it gives is called there.
+    by_name: HashSet<u32>,
     /// The calls that get what a place holds, not looked at yet.
     given_at: HashMap<u32, VecDeque<u32>>,
     /// All of these in the order they were found; and the calls of what places
@@ -1627,6 +1633,7 @@ impl<'m> Aliases<'m> {
             stored_by: HashSet::default(),
             computed_in: HashMap::default(),
             properties: HashMap::default(),
+            gives: HashMap::default(),
             setters: HashMap::default(),
             sets: HashMap::default(),
             named: HashMap::default(),
@@ -1690,6 +1697,7 @@ impl<'m> Aliases<'m> {
             read_parts: Parts::default(),
             lambdas: HashMap::default(),
             value_calls: Vec::new(),
+            by_name: HashSet::default(),
             callee_at: Vec::new(),
             given_at: HashMap::default(),
             given_log: Vec::new(),
@@ -2295,6 +2303,8 @@ impl<'m> Aliases<'m> {
             computed: Vec<(String, u32)>,
             /// Properties and the symbols of the functions that set them.
             setters: Vec<(&'m str, String)>,
+            /// The same of the functions that give what it holds.
+            made_of: Vec<(&'m str, String)>,
             /// The class or module the statement is in; none: a function.
             around: Option<String>,
             kept_names: Vec<(&'m str, &'m Expr)>,
@@ -2411,12 +2421,15 @@ impl<'m> Aliases<'m> {
                                         && let Some(class) = &self.around
                                     {
                                         self.computed.push((class.clone(), self.here()));
-                                        if let [Expr::Name(n)] = a.targets.as_slice()
-                                            && let Some(f) =
-                                                super::on_classes::setter_given(&a.value)
-                                        {
-                                            let f = format!("{class}.{f}");
-                                            self.setters.push((n.id.as_str(), f));
+                                        if let [Expr::Name(n)] = a.targets.as_slice() {
+                                            use super::on_classes::{getter_given, setter_given};
+                                            let name = n.id.as_str();
+                                            if let Some(f) = setter_given(&a.value) {
+                                                self.setters.push((name, format!("{class}.{f}")));
+                                            }
+                                            if let Some(f) = getter_given(&a.value) {
+                                                self.made_of.push((name, format!("{class}.{f}")));
+                                            }
                                         }
                                     }
                                     a.targets.iter().for_each(|t| self.class_name(t))
@@ -2592,6 +2605,9 @@ impl<'m> Aliases<'m> {
                             self.stored.insert(s.value.to_str());
                             self.stored_in.push((s.value.to_str(), None));
                         }
+                        if let Some(name) = held_method(c) {
+                            self.mention(name);
+                        }
                         // `partial(f, x)`.
                         let last = |e: &'m Expr| match e {
                             Expr::Name(n) => n.id.as_str(),
@@ -2649,6 +2665,7 @@ impl<'m> Aliases<'m> {
                 stored_in: Vec::new(),
                 computed: Vec::new(),
                 setters: Vec::new(),
+                made_of: Vec::new(),
                 around: Some(name.clone()),
                 values: HashSet::default(),
                 parents: Vec::new(),
@@ -2683,6 +2700,7 @@ impl<'m> Aliases<'m> {
                 stored_in,
                 computed,
                 setters,
+                made_of,
                 values,
                 parents: found,
                 defaulted,
@@ -2748,6 +2766,12 @@ impl<'m> Aliases<'m> {
                 if let Some(u) = self.unit_of.get(&f) {
                     self.setters.entry(name).or_default().push(*u);
                     self.sets.entry(*u).or_default().push(name);
+                }
+            }
+            for (name, f) in made_of {
+                if let Some(u) = self.unit_of.get(&f) {
+                    self.properties.entry(name).or_default().push(*u);
+                    self.gives.entry(*u).or_default().push(name);
                 }
             }
             for (class, unit) in computed {
@@ -4843,9 +4867,13 @@ impl<'m> Aliases<'m> {
         ];
         // `methodcaller("run", x)` gives a function that calls the method.
         if let Some(name) = held_method(c) {
+            // One set on a class: `Shape.area = compute_area`.
+            let on_class =
+                (self.on_classes.has(name)).then(|| self.place(Place::Attr(0, name.to_owned())));
             if self.open_calls.contains(&(r.unit, at)) {
                 let asked = Asked {
                     units: self.held_by_name(name),
+                    held: on_class.iter().map(|at| (*at, HERE)).collect(),
                     ..Asked::default()
                 };
                 self.asked.entry((r.unit, at)).or_insert(asked);
@@ -4860,13 +4888,14 @@ impl<'m> Aliases<'m> {
                 self.see_result(r, c, at, path, does);
                 out.extend(Self::at(at, path));
             }
-            // One set on a class: `Shape.area = compute_area`.
-            if self.on_classes.has(name) {
-                let at = self.place(Place::Attr(0, name.to_owned()));
+            if let Some(at) = on_class {
                 let seen = args.iter().skip(1).map(|a| self.seen_at(a)).collect();
                 let values = values.into_iter().map(|v| (false, v)).collect();
                 let held = (Self::at(at, HERE), None);
                 let result = self.call_held(r, c, held, values, seen, true);
+                if let Place::Called(i) = self.place_list[result as usize] {
+                    self.by_name.insert(i);
+                }
                 self.see_result(r, c, result, path, does);
                 out.extend(Self::at(result, path));
             }
@@ -4909,6 +4938,12 @@ impl<'m> Aliases<'m> {
             && let Some(name) = held_method(m)
         {
             called.extend(self.held_by_name(name));
+            if self.on_classes.has(name) {
+                let at = self.place(Place::Attr(0, name.to_owned()));
+                let values = args.iter().map(|a| (false, self.found_at(r, a))).collect();
+                let seen = args.iter().map(|a| self.seen_at(a)).collect();
+                self.call_held(r, c, (Self::at(at, HERE), None), values, seen, true);
+            }
         }
         // `type(x)(...)`.
         if called.is_empty()
@@ -5203,7 +5238,20 @@ impl<'m> Aliases<'m> {
         {
             let mut held: Vec<(u32, Path)> = Vec::new();
             for a in args.iter().chain(keywords.iter().map(|k| &k.value)) {
-                if matches!(a, Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_)) {
+                // `map(Scaler(2), rows)`: a new object that can be called.
+                let object = |x: &mut Self, c: &ruff_python_ast::ExprCall| match x
+                    .dotted_ref(r.unit, &c.func)
+                {
+                    Some(Ref::Name(s)) => (x.families.get(&s).copied())
+                        .is_some_and(|f| !x.methods_named(f, &["__call__"]).is_empty()),
+                    _ => false,
+                };
+                let may_be_called = match a {
+                    Expr::Name(_) | Expr::Attribute(_) | Expr::Subscript(_) => true,
+                    Expr::Call(c) => object(self, c),
+                    _ => false,
+                };
+                if may_be_called {
                     let found = self.found_at(r, a);
                     held.extend(
                         found
@@ -5933,6 +5981,11 @@ impl<'m> Aliases<'m> {
             return start;
         }
         if family != 0 {
+            // `map(Scaler(2), rows)`: the object itself is called.
+            if name == "__call__" {
+                let at = self.place(Place::Instance(family));
+                start.push(on(at, HERE));
+            }
             // Taken by name from any object, or from one of its class.
             if self.values.contains(name) {
                 for f in [0, family] {
@@ -6646,8 +6699,9 @@ impl<'m> Aliases<'m> {
         let (found, _) = self.calls_from(start);
         let found = found.into_iter().filter(|i| self.fits(*i, unit, 0));
         found
+            .filter(|i| !self.value_calls[*i as usize].handed || self.by_name.contains(i))
             .map(|i| &self.value_calls[i as usize])
-            .filter(|c| !c.handed && !self.units[c.unit as usize].outside_scope)
+            .filter(|c| !self.units[c.unit as usize].outside_scope)
             .map(|c| self.units[c.unit as usize].code.span(c.range))
             .collect()
     }
@@ -8388,6 +8442,9 @@ impl<'m> Aliases<'m> {
                             .flatten(),
                     );
                 }
+                for name in self.gives.get(u).into_iter().flatten() {
+                    found.extend(self.attr_units.get(name).into_iter().flatten());
+                }
                 found
             }
             Place::Instance(f) => {
@@ -9700,6 +9757,34 @@ impl<'m> Aliases<'m> {
         let Some((p, skip)) = self.parameters(unit, 0) else {
             return Vec::new();
         };
+        let u = &self.units[unit as usize];
+        // `shape.area(x)` of `Shape.area = compute_area`: the object is the
+        // first argument.
+        let held = u.family == 0
+            && matches!(c.func.as_ref(), Expr::Attribute(a) if self.on_classes.has(a.attr.as_str()))
+            && self.on_classes.holds(&u.symbol);
+        if !held {
+            return Self::taken_after((p, skip), c, offset);
+        }
+        let given = &c.arguments;
+        let several = given.args.iter().any(Expr::is_starred_expr)
+            || given.keywords.iter().any(|k| k.arg.is_none());
+        let places = p.posonlyargs.iter().chain(&p.args);
+        let needed = places.filter(|x| x.default.is_none()).count();
+        let direct = several || given.args.len() + given.keywords.len() >= needed;
+        let mut out = Self::taken_after((p, 1), c, offset);
+        if direct {
+            out.extend(Self::taken_after((p, 0), c, offset));
+        }
+        out
+    }
+
+    /// The same when the call gives the first `skip` parameters itself.
+    fn taken_after(
+        (p, skip): (&'m Parameters, usize),
+        c: &ruff_python_ast::ExprCall,
+        offset: u32,
+    ) -> Vec<&'m str> {
         let name = |x: &'m ruff_python_ast::ParameterWithDefault| x.parameter.name.id.as_str();
         let positional: Vec<&'m str> = p.posonlyargs.iter().chain(&p.args).map(name).collect();
         let (rest, others) = (

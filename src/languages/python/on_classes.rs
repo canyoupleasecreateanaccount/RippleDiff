@@ -73,6 +73,19 @@ pub(super) fn setter_given(value: &Expr) -> Option<&str> {
     given.as_name_expr().map(|n| n.id.as_str())
 }
 
+/// The function `property(get)` or `cached_property(get)` runs when the
+/// attribute is read.
+pub(super) fn getter_given(value: &Expr) -> Option<&str> {
+    let Expr::Call(c) = value else { return None };
+    let argument = match last(&c.func)? {
+        "property" => "fget",
+        "cached_property" => "func",
+        _ => return None,
+    };
+    let given = c.arguments.find_argument_value(argument, 0)?;
+    given.as_name_expr().map(|n| n.id.as_str())
+}
+
 /// The classes of the code and its functions that take `self` though no
 /// class defines them, by name.
 #[derive(Default)]

@@ -1205,3 +1205,209 @@ def go():
     d = {'v': 0}
     all([d])
     return d['v']
+
+=== object-called-by-map: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    list(map(Mark(0), [ROWS['k']]))
+    return ROWS['k']['v']
+
+=== object-called-by-map-var: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    mark = Mark(0)
+    list(map(mark, [ROWS['k']]))
+    return ROWS['k']['v']
+
+=== object-called-by-map-values: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    list(map(Mark(by=1), ROWS.values()))
+    return ROWS['k']['v']
+
+=== object-called-by-filter: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    list(filter(Mark(0), [ROWS['k']]))
+    return ROWS['k']['v']
+
+=== object-called-by-sorted: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    sorted([ROWS['k']], key=Mark(0))
+    return ROWS['k']['v']
+
+=== object-called-by-max: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    max([ROWS['k'], ROWS['k']], key=Mark(0))
+    return ROWS['k']['v']
+
+=== object-called-by-reduce: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    functools.reduce(Mark(0), [ROWS['k'], ROWS['k']])
+    return ROWS['k']['v']
+
+=== object-called-by-submit: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        pool.submit(Mark(0), ROWS['k']).result()
+    return ROWS['k']['v']
+
+=== object-called-by-pool-map: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        list(pool.map(Mark(0), [ROWS['k']]))
+    return ROWS['k']['v']
+
+=== object-called-by-thread: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    t = threading.Thread(target=Mark(0), args=(ROWS['k'],))
+    t.start()
+    t.join()
+    return ROWS['k']['v']
+
+=== object-called-by-partial: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+def main():
+    functools.partial(Mark(0), ROWS['k'])()
+    return ROWS['k']['v']
+
+=== object-called-by-attribute: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+ROWS = {'k': {'v': 0}}
+class Hold:
+    def __init__(self):
+        self.mark = Mark(0)
+HOLD = Hold()
+def main():
+    list(map(HOLD.mark, [ROWS['k']]))
+    return ROWS['k']['v']
+
+=== object-called-by-base: main
+import functools
+import concurrent.futures
+import threading
+class Mark:
+    def __init__(self, by):
+        self.by = by
+    def __call__(self, row, *more):
+        row['v'] = predict(1)
+        return 1
+class Sub(Mark):
+    pass
+ROWS = {'k': {'v': 0}}
+def main():
+    list(map(Sub(0), [ROWS['k']]))
+    return ROWS['k']['v']

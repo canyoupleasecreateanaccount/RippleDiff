@@ -194,6 +194,10 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 - A comparison of a value from outside the analyzed code whose result is used as an object (`mask = scores > 0.5`, then `mask.sum()` or `mask[0]`, as arrays, tensors and data frames give) stays such a value. It was taken as a yes/no question, and the function failed on `True.sum()` in both versions.
 
+- Four kinds of flows that the flow fuzzer found missing from reports that said they were complete: functions a class holds by an assignment (`Shape.area = compute_area`) called with `operator.methodcaller("area")`, or in the code of a module with arguments; objects with `__call__` given to `map`, `sorted`, `submit` and the like (`map(Scaler(2), rows)`); and what is read through a property made by an assignment (`rate = property(get_rate)`, `rate = cached_property(get_rate)`) after its object changed.
+
+- A call of a method that the value does not have (`None.split(load(x))`, `cart.old_total(load(x))`) raises `AttributeError` before the arguments are evaluated, as in Python. An error in the arguments, or a value that is not known in them, took its place.
+
 ## 0.9.0
 
 Reports say more and leave less open: twice as many are complete, and the share of cases without an answer fell from a quarter to a fifteenth. In short:

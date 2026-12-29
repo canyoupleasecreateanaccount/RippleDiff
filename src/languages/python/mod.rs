@@ -5450,7 +5450,16 @@ fn build_flow(
         Some(infos.get(&c.id)?.params.get(i + 1)?.1.clone())
     };
     let prefix = side.prefix();
-    record_links(&mut g, &made, &slots, &selves, enums, prefix, &hook_param);
+    let held = |s: &str| on_classes.holds(s);
+    record_links(
+        &mut g,
+        &made,
+        &slots,
+        &selves,
+        enums,
+        prefix,
+        (&hook_param, &held),
+    );
     self_attributes(
         &mut g,
         &selves,
@@ -5651,7 +5660,9 @@ fn call_links(
     }
     let mut label_parts = label.rsplit('.');
     let name = label_parts.next().unwrap_or_default().trim();
+    // (`methodcaller` gives the object in place of the name.)
     let method = info.required.is_some()
+        && !holds
         && if has_receiver {
             on_class(name) && !label_parts.next().is_some_and(|c| is_class(c.trim()))
         } else {
@@ -6935,9 +6946,14 @@ fn instance_class<'r>(enums: &'r enums::EnumIndex, module: &str, text: &str) -> 
     (!r.bases.iter().any(protocol)).then_some(k.as_str())
 }
 
+/// The parameter of `__post_init__` of a class that gets the `InitVar` with a
+/// number.
+type HookParam<'f> = &'f dyn Fn(&str, usize) -> Option<String>;
+
 /// Links what a call gives the generated `__init__` of a dataclass, a named
 /// tuple or a model to the reads of the fields: through `self` in the methods
-/// of the class and its bases, and through parameters annotated with them.
+/// of the class and its bases and in functions some class holds (`on_class`:
+/// `Shape.area = compute_area`), and through parameters annotated with them.
 /// The object itself may get there through code outside the analyzed code.
 /// One a class of other code defines (a model of pydantic or Django) keeps
 /// the arguments by their names. An `InitVar` is given to `__post_init__`.
@@ -6948,14 +6964,20 @@ fn record_links(
     selves: &[MethodSelf],
     enums: &enums::EnumIndex,
     prefix: &str,
-    hook_param: &dyn Fn(&str, usize) -> Option<String>,
+    (hook_param, on_class): (HookParam<'_>, &dyn Fn(&str) -> bool),
 ) {
     if made.is_empty() {
         return;
     }
     let mut reads: HashMap<&str, Vec<&flow::AttrRead>> = HashMap::default();
+    let mut of_any: Vec<&flow::AttrRead> = Vec::new();
     for m in selves {
+        let any = m.class.is_none() && on_class(&m.symbol);
         for r in m.reads.iter().filter(|r| r.consumer.is_some()) {
+            if any && r.via_self {
+                of_any.push(r);
+                continue;
+            }
             let own = m.class.as_deref().filter(|_| r.via_self);
             let class = own.or_else(|| {
                 let t = r.receiver.as_deref().filter(|_| r.given)?;
@@ -7010,7 +7032,8 @@ fn record_links(
                 let hub = format!("{prefix}:hub:field:{class}.{field}");
                 if !g.hubs.contains(&hub) {
                     let classes = std::iter::once(*class).chain(record.bases.iter().map(|b| &**b));
-                    let of = classes.filter_map(|c| reads.get(c)).flatten();
+                    let of = classes.filter_map(|c| reads.get(c)).chain([&of_any]);
+                    let of = of.flatten();
                     let of = of.filter(|r| r.attr == field || r.attr == flow::WHOLE_OBJECT);
                     let to: Vec<FlowLink> = of
                         .filter_map(|r| Some((r.consumer.as_ref()?, r.slot.clone())))

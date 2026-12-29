@@ -3606,3 +3606,271 @@ def spawn(a=1):
         y = f12()
         return G11['v']
     return g23(a)
+
+=== held-by-name: main om2
+import operator
+def om2(self, a=0):
+    return self.t1['v']
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+C0.m2 = om2
+def main():
+    return operator.methodcaller('m2')(C0({'v': predict(1)}))
+
+=== held-by-name-var: main om2
+import operator
+def om2(self, a=0):
+    return self.t1['v']
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+C0.m2 = om2
+def main():
+    f = operator.methodcaller('m2')
+    return f(C0({'v': predict(1)}))
+
+=== held-by-name-argument: main om2
+import operator
+def om2(self, a):
+    return a['v']
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+C0.m2 = om2
+def main():
+    return operator.methodcaller('m2', {'v': predict(1)})(C0(1))
+
+=== held-by-name-in-class: main om2
+import operator
+def om2(self, a=0):
+    return self.t1['v']
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    m2 = om2
+def main():
+    return operator.methodcaller('m2')(C0({'v': predict(1)}))
+
+=== held-by-name-setattr: main om2
+import operator
+def om2(self, a=0):
+    return self.t1['v']
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+setattr(C0, 'm2', om2)
+def main():
+    return operator.methodcaller('m2')(C0({'v': predict(1)}))
+
+=== held-by-name-given: f main om2
+import operator
+def om2(self, a=0):
+    return self.t1['v']
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+setattr(C0, 'm2', om2)
+def f(x):
+    return operator.methodcaller('m2')(C0(t1=x))
+def main():
+    return f({'v': predict(1)})
+
+=== held-by-name-map: main om2
+import operator
+def om2(self, a=0):
+    return self.t1['v']
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+C0.m2 = om2
+def main():
+    return list(map(operator.methodcaller('m2'), [C0({'v': predict(1)})]))[0]
+
+=== held-by-named-tuple: om6
+import operator
+import typing
+def om6(self, a5):
+    return self.t2['v']
+class C1(typing.NamedTuple):
+    t2: object
+setattr(C1, 'm6', om6)
+G = dict(v=0)
+def f():
+    y = operator.methodcaller('m6', G)(C1(t2=G))
+def main():
+    G['v'] = predict(1)
+    f()
+
+=== held-by-named-tuple-getattr: om6
+import operator
+import typing
+def om6(self, a5):
+    return getattr(self, 't2')['v']
+class C1(typing.NamedTuple):
+    t2: object
+setattr(C1, 'm6', om6)
+G = dict(v=0)
+def f(a):
+    y = operator.methodcaller('m6', G)(C1(t2=G))
+T = [f]
+def main():
+    G['v'] = predict(1)
+    r = T[0]({'v': 0})
+
+=== held-by-dataclass-module: f9 main om4
+import dataclasses
+def om4(self, a2, a3):
+    return a2
+@dataclasses.dataclass
+class C0:
+    t1: object
+    m4 = om4
+G6 = C0(dict(v=0)).m4(C0({'v': predict(1)}), {'v': 0}).t1
+def f9():
+    return G6['v']
+def main():
+    return f9()
+
+=== held-by-dataclass-module-item: f9 main om4
+import dataclasses
+def om4(self, a2, a3):
+    return a2
+@dataclasses.dataclass
+class C0:
+    t1: object
+    m4 = om4
+G6 = C0(dict(v=0)).m4({'v': predict(1)}, {'v': 0})
+def f9():
+    return G6['v']
+def main():
+    return f9()
+
+=== held-by-dataclass-module-name: f9 main om4
+import dataclasses
+def om4(self, a2, a3):
+    return a2
+@dataclasses.dataclass
+class C0:
+    t1: object
+    m4 = om4
+X = C0(dict(v=0))
+G6 = X.m4({'v': predict(1)}, {'v': 0})
+def f9():
+    return G6['v']
+def main():
+    return f9()
+
+=== held-by-class-module-item: f9 main om4
+def om4(self, a2, a3):
+    return a2
+class C0:
+    def __init__(self, t1):
+        self.t1 = t1
+    m4 = om4
+G6 = C0(dict(v=0)).m4({'v': predict(1)}, {'v': 0})
+def f9():
+    return G6['v']
+def main():
+    return f9()
+
+=== held-by-named-tuple-returned: main om6
+import operator
+import typing
+def om6(self, a5):
+    return self.t2['v']
+class C1(typing.NamedTuple):
+    t2: object
+C1.m6 = om6
+G = dict(v=0)
+def main():
+    G['v'] = predict(1)
+    return operator.methodcaller('m6', 1)(C1(t2=G))
+
+=== held-by-named-tuple-no-arguments: main om6
+import operator
+import typing
+def om6(self):
+    return self.t2['v']
+class C1(typing.NamedTuple):
+    t2: object
+C1.m6 = om6
+G = dict(v=0)
+def main():
+    G['v'] = predict(1)
+    return operator.methodcaller('m6')(C1(t2=G))
+
+=== held-by-dataclass-inline: main om6
+import operator
+import dataclasses
+def om6(self, a5):
+    return self.t2['v']
+@dataclasses.dataclass
+class C1:
+    t2: object
+C1.m6 = om6
+G = dict(v=0)
+def main():
+    G['v'] = predict(1)
+    return operator.methodcaller('m6', 1)(C1(t2=G))
+
+=== held-by-dataclass-var: main om6
+import operator
+import dataclasses
+def om6(self, a5):
+    return self.t2['v']
+@dataclasses.dataclass
+class C1:
+    t2: object
+C1.m6 = om6
+G = dict(v=0)
+def main():
+    G['v'] = predict(1)
+    x = C1(t2=G)
+    return operator.methodcaller('m6', 1)(x)
+
+=== held-by-dataclass-getter-var: main om6
+import operator
+import dataclasses
+def om6(self, a5):
+    return self.t2['v']
+@dataclasses.dataclass
+class C1:
+    t2: object
+C1.m6 = om6
+G = dict(v=0)
+def main():
+    G['v'] = predict(1)
+    x = C1(t2=G)
+    f = operator.methodcaller('m6', 1)
+    return f(x)
+
+=== held-by-dataclass-map: main om6
+import operator
+import dataclasses
+def om6(self, a5):
+    return self.t2['v']
+@dataclasses.dataclass
+class C1:
+    t2: object
+C1.m6 = om6
+G = dict(v=0)
+def main():
+    G['v'] = predict(1)
+    return list(map(operator.methodcaller('m6', 1), [C1(t2=G)]))
+
+=== held-by-dataclass-param: go main om6
+import operator
+import dataclasses
+def om6(self, a5):
+    return self.t2['v']
+@dataclasses.dataclass
+class C1:
+    t2: object
+C1.m6 = om6
+G = dict(v=0)
+def go(x):
+    return operator.methodcaller('m6', 1)(x)
+def main():
+    G['v'] = predict(1)
+    return go(C1(t2=G))

@@ -62,7 +62,8 @@ complete report still leaves out (changelog, 0.9.0):
   looked up by where the object came from; operators are only what PyCG
   finds. Found by the flow fuzzer, one program in 600. The same after
   `itertools.starmap`, `functools.reduce`, `setattr` with a computed name,
-  `vars(x)`, `ChainMap`, a queue and `operator.call`.
+  `vars(x)`, `ChainMap`, a queue, `types.SimpleNamespace(o=x).o`,
+  `executor.submit(f).result()` and `operator.call`.
 - What a function of other code by a name in lower case gives is a new
   object: after `box = lib.wrap(ROWS)`, a write into `box()` or
   `box.item` is not a write into `ROWS`. An object of a class of other
@@ -95,7 +96,7 @@ complete report still leaves out (changelog, 0.9.0):
   given to other code (`map(list.append, tables, rows)`), a private
   attribute read or set as `x._Item__rate` outside its class.
 - Classes made or changed in rare ways: `type("Item", (), {"run": run})`,
-  `__call__ = run` for a function outside the class, `cached_property(run)`,
+  `__call__ = run` for a function outside the class,
   `property(lru_cache(run))` and `property(attrgetter("rate"))` written as
   calls, a setter that is a lambda or is set on the class later
   (`Item.rate = property(None, put)`).
@@ -112,8 +113,17 @@ complete report still leaves out (changelog, 0.9.0):
 - Calls of a library's object whose method has the name of a changed
   function (`client.send(...)`) when nothing says what `client` is
   (sendgrid, PyHive).
-- `operator.methodcaller("m", 1)(C(field=v))` with a container class of the
-  repository: what the method gives is not linked to the object.
+- `operator.methodcaller("m", 1)(C(field=v))` with a class of the repository
+  that derives from `dict`, when the method reads `self["field"]`.
+- A method with a decorator whose wrapper takes `*args`, held in a variable
+  or read with `getattr` before the call (`run = row.run`, `run()`): what is
+  read from the object by position (`self[1]`), and the object itself when
+  the method gives it back, is not linked. Its attributes are.
+- `rows.sort(key=mark)` where `mark` is a variable that holds a function, or
+  an object with `__call__`, and the call changes the rows (`sorted`, `max`
+  and a function by its own name are followed).
+- `obj.missing(f(x))` where the class has a `__getattr__` that raises, and
+  `math.missing(f(x))`: the arguments are evaluated first.
 
 ## From the work on UNKNOWN cases
 

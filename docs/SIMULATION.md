@@ -61,7 +61,8 @@ method or attribute that a builtin type does not have (`text.get(...)` on
 a `str`, `.key` of an `int`) raises CPython's `AttributeError`, whose
 text a handler can read (`except Exception as e: str(e)` gives `'str'
 object has no attribute 'get'`); one it has but the evaluator does not
-model is UNKNOWN.
+model is UNKNOWN. As in Python, a call of a method that a value surely does
+not have raises before its arguments are evaluated.
 
 `id(x)` gives each object a number, in the order the run first asks for
 it: the same number for the same object and different numbers for

@@ -113,4 +113,5 @@ def main():
     print(f"{failed} without a later commit")
 
 
-main()
+if __name__ == "__main__":
+    main()

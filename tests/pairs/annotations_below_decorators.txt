@@ -115,4 +115,4 @@ m.logged: same_code
 m.twice: same_code
 m.opened: same_code
 m.used: same_code
-kept.shrunk: outside_changed
+kept.shrunk: same

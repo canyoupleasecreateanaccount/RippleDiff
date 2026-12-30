@@ -8,7 +8,7 @@ use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
 
 use super::names::{names_of, no_annotations, parameters};
-use super::value::{self, FuncVal, Value};
+use super::value::{self, FuncVal, Object, Value};
 use super::{Abort, Interp, R, Val, dotted, is_identity_decorator, is_method_kind_decorator};
 
 /// `f.cache_clear` of a function whose results are kept, as a value.
@@ -263,6 +263,7 @@ impl<'s> Interp<'s> {
                 }
             }
         }
+        let reason_before = self.reason.clone();
         let known = match name {
             "__class__" => return Ok(Some(self.type_value(obj))),
             "__name__" => Some(Value::str(f.symbol.rsplit('.').next().unwrap_or(&f.symbol))),
@@ -279,6 +280,11 @@ impl<'s> Interp<'s> {
             "__code__" => self.code_object(f),
             "__defaults__" | "__kwdefaults__" => self.defaults_of(f, name, depth),
             "__annotations__" if !self.annotated(f) => Some(Value::dict(Vec::new())),
+            "__annotations__" if self.of_module_or_class(&f.symbol) => {
+                let made = self.annotations_dict(&f.symbol, depth);
+                self.reason = reason_before;
+                made
+            }
             "__isabstractmethod__" if self.is_abstract(f) => Some(Value::Bool(true)),
             _ => None,
         };
@@ -739,6 +745,12 @@ impl<'s> Interp<'s> {
         if f.lambda.is_some() {
             return None;
         }
+        // One for all functions a `def` makes: two of them are equal only
+        // when they are the same.
+        let full = format!("{}.__code__", f.symbol);
+        if let Some(made) = self.class_parts.get(&full) {
+            return Some(made.clone());
+        }
         let (def, _, module) = self.snap.function(&f.symbol)?;
         let p = &def.parameters;
         let texts = |names: &[&str]| Value::tuple(names.iter().map(|n| Value::str(n)).collect());
@@ -778,9 +790,59 @@ impl<'s> Interp<'s> {
         let text = &module.text[def.range()];
         let code = self.environment_name(&format!("{}.__code__.co_code", f.symbol), text)?;
         o.set("co_code", code);
+        self.class_parts.insert(full, obj.clone());
         Some(obj)
     }
+
+    /// What a code object has as `name` besides what `code_object` sets:
+    /// where the function is written comes from outside, the rest is what
+    /// the compiler makes.
+    pub(super) fn code_attribute(&mut self, o: &Object, name: &str) -> Option<Val> {
+        if o.class != CODE {
+            return None;
+        }
+        if matches!(name, "co_filename" | "co_firstlineno")
+            && let Some(Value::Object(code)) = o.get("co_code")
+            && let Some(of) = value::placeholder_label(&code.class).strip_suffix("co_code")
+        {
+            let full = format!("{of}{name}");
+            return Some(self.external_name(&full));
+        }
+        CODE_ATTRIBUTES.binary_search(&name).is_ok().then(|| {
+            self.unknown(format!(
+                "attribute .{name} of a code object is outside the simulation subset"
+            ))
+        })
+    }
 }
+
+/// What code objects have, sorted.
+const CODE_ATTRIBUTES: [&str; 24] = [
+    "_co_code_adaptive",
+    "_varname_from_oparg",
+    "co_argcount",
+    "co_cellvars",
+    "co_code",
+    "co_consts",
+    "co_exceptiontable",
+    "co_filename",
+    "co_firstlineno",
+    "co_flags",
+    "co_freevars",
+    "co_kwonlyargcount",
+    "co_lines",
+    "co_linetable",
+    "co_lnotab",
+    "co_name",
+    "co_names",
+    "co_nlocals",
+    "co_positions",
+    "co_posonlyargcount",
+    "co_qualname",
+    "co_stacksize",
+    "co_varnames",
+    "replace",
+];
 
 /// Whether `at` is in a lambda or a generator expression of `body`.
 fn in_other_function(body: &[Stmt], at: ruff_text_size::TextRange) -> bool {

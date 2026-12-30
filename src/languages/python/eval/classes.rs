@@ -1368,16 +1368,10 @@ impl<'s> Interp<'s> {
         })
     }
 
-    /// `Class.__annotations__`: of the names annotated in its body, `None`
-    /// when they are not known.
-    fn class_annotations(&mut self, class: &str, depth: usize) -> R<Val> {
-        let full = format!("{class}.__annotations__");
-        if let Some(part) = self.class_parts.get(&full) {
-            return Ok(Some(part.clone()));
-        }
-        let Some((_, body)) = self.class_body(class) else {
-            return Ok(None);
-        };
+    /// The annotations of the names of a class body; `None` when some may
+    /// not be made.
+    pub(super) fn class_notes(&self, class: &str) -> Option<Vec<(&'s str, &'s Expr)>> {
+        let (_, body) = self.class_body(class)?;
         let mut notes: Vec<(&'s str, &'s Expr)> = Vec::new();
         for s in body {
             match s {
@@ -1389,11 +1383,24 @@ impl<'s> Interp<'s> {
                 }
                 // One that may not run.
                 Stmt::If(_) | Stmt::Try(_) | Stmt::With(_) | Stmt::For(_) | Stmt::While(_) => {
-                    return Ok(None);
+                    return None;
                 }
                 _ => {}
             }
         }
+        Some(notes)
+    }
+
+    /// `Class.__annotations__`: of the names annotated in its body, `None`
+    /// when they are not known.
+    fn class_annotations(&mut self, class: &str, depth: usize) -> R<Val> {
+        let full = format!("{class}.__annotations__");
+        if let Some(part) = self.class_parts.get(&full) {
+            return Ok(Some(part.clone()));
+        }
+        let Some(notes) = self.class_notes(class) else {
+            return Ok(None);
+        };
         let module = match self.snap.enums().record_def(class) {
             Some(rec) => rec.module.clone(),
             None => return Ok(None),

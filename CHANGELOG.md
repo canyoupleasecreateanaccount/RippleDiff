@@ -105,6 +105,10 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
   - `list(rows)`, `sorted(rows, key=...)`, `max(rows, default=0)` and `"-".join(rows)` of an object whose `__iter__` is a generator that changes a class or a module.
   - Exceptions of classes from outside the repository that the code raises itself: the object is known with everything it was made with, so `except HTTPException as e: return e.detail`, `raise e`, `last = e` ... `raise last` and `isinstance(e, HTTPException)` run on. The same goes for exceptions made first and raised later (`error = Failed("x"); raise error`), held in an attribute or a list, or given by a function, a method or an input (`raise ERRORS[code](text)`, `raise failure(e) from e`), for classes of the standard library (`zipfile.BadZipFile`, `argparse.ArgumentTypeError`, `queue.Empty`) and for what `subprocess.CalledProcessError`, `TimeoutExpired` and `json.JSONDecodeError` keep (`e.returncode`, `e.timeout`, `e.pos`).
   - `Class.__dict__` of classes with `__slots__` and in class decorators that read it, `__doc__` of builtin methods, builtins, logger methods and dict methods held in names, and `f.__dict__` asked for a name.
+  - `typing.get_type_hints` of functions and classes, and `f.__annotations__`: decorators that check or keep annotations (pants, Qualtran, torchx) run.
+  - `await` of an object whose class has its own `__await__`; what it asks the code that runs the coroutine for is compared between the versions.
+  - `issubclass(object, Base)` and the like: a class of Python is no subclass of a class of the repository, unless it was registered.
+  - `Class.make.__func__(Other)` of class methods, `obj.__module__`, and `co_firstlineno`, `co_filename` of `f.__code__`.
   - `json.dumps(value, cls=Encoder)` with an encoder of the repository, `skipkeys`, `check_circular`, and `sort_keys` with a `default`; `io.BytesIO` and `bytearray` with parts from outside; `asyncio.Semaphore` with the errors of its constructor.
   - `del x` of a local name (what reads it afterwards raises `UnboundLocalError`), `print >> sys.stderr, "text"`, `await` of an object with a base from outside, membership in an iterator (`"a" in iter(names)`), type variables in calls (`T(x)`), and `globals()` held in a name.
   - Values that a module computes from outside while it is imported and another one takes, also under a name with an underscore (`__version__ = importlib.metadata.version("pkg")`), and attributes set on functions there (`total.short_description = _("Total")`).
@@ -136,7 +140,7 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - Loops that only something outside stops (`while True:` around `time.sleep(5)`, `while self.running:`) are run: Explore interrupts them in their third pass and compares what both versions did until then. They were UNKNOWN after using up the steps of a run, and took the longest. A scenario does the same with the stub `"?while in app.monitor is interrupted": true`.
 - Packages installed in the repository (`site-packages`, `dist-packages`, `node_modules`, a directory with a `pyvenv.cfg`) are not analyzed: they are not the project's code. The report names them (RD002), and is partial when a file in them changed. `--source-root` with a directory in them analyzes it. On a repository with a committed virtual environment a run went from 197 s to under a second.
 
-- Large repositories take less memory: a repository with 34 MB of Python needs 3.1 GB instead of 5.2, one with 72 MB 9 GB instead of more than 12, and most others a quarter less.
+- Large repositories take less memory: a repository with 34 MB of Python needs 3.1 GB instead of 5.2, one with 72 MB 10 GB instead of more than 12, and most others a quarter less.
 
 - `impacts[].callers[].path` in `analysis.json` ends early when the way to the changed function is longer than ten calls: at a caller whose own `path` goes on from there. Reports of changes with thousands of far callers are smaller; the page still shows the whole way.
 
@@ -241,6 +245,8 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - Exceptions of classes from outside the repository were compared by their name and by a number at the start of their text: `ProgrammingError(msg="x", errno=1)` against `errno=2`, `Failed("x", 1)` against `Failed("x", 2)` and `CalledProcessError(returncode=1, ...)` against `2` were the "same error", and what the arguments did (`msg=log.append(n)`) was missing. The same class imported another way (`raise errors.Failed(...)`, then `from lib.errors import Failed`) was a changed error; now the full names are compared, so `requests.Timeout` against `httpx.Timeout` still is one, also when both are written `Timeout`.
 
 - What the import of a module does was taken for what the function does when only one version reads that module: a class that keeps its one object (`CONFIG = Config()` with a `__new__` that stores it) showed as a changed state in a function that did nothing to it.
+
+- Errors that Python does not raise: `f.__code__.co_firstlineno` was an `AttributeError`; `f.__code__ == f.__code__` was false; `self.__getattribute__("_options")` inside a `__getattr__` was taken for a call of that `__getattr__`, so the function ended in a `RecursionError`.
 
 - `name + "s"` with a text from outside is true without a question about it.
 

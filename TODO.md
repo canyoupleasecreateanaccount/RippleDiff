@@ -70,7 +70,8 @@ of 8,719 repositories.
       or reverts them and names them. Each has a note of what broke. They
       show how many real regressions the report names; so far only false
       findings were counted, not missed ones. (540 are found, the notes
-      are written with the hand checks of each part.)
+      are written with the hand checks of each part; those of parts 1 to 4
+      are in [`known-findings.tsv`](research/corpus/known-findings.tsv).)
 - [x] Only names, commit ids, fields, notes and counts go into the
       repository (as in [`results/`](research/pilot-base/README.md)), no code. The code is fetched to be read, never installed or run.
 - [x] Split before the first run: 2,000 commits (the same mix) are held
@@ -99,8 +100,10 @@ finish, 89.2% complete, 4.2% UNKNOWN, half within 6.6 s and 90% within
 - [x] Findings of high and medium confidence: at least 90% of 300 checked
       by hand (15 per field) are real: 281 (94%), five per field in each of
       the first three parts.
-- [ ] Known regressions: the share the report names is measured and
-      published, per kind of bug, with what kept the others from it.
+- [x] Known regressions: the share the report names is measured and
+      published, per kind of bug, with what kept the others from it: of
+      276 that can be compared the repaired function is named in 79%
+      ([`research/corpus`](research/corpus/README.md#known-regressions)).
 - [ ] No known case of a wrong "same", "same code" or "complete". Each one
       found is fixed or named in the limitations.
 - [ ] In every field, not only on average: at least 60% of the reports
@@ -127,7 +130,8 @@ From the final rerun for 0.9.0 (docs/BACKLOG.md has the details):
 - [ ] Reports a browser cannot open (over 500 MB), and the size of large
       reports in general.
 - [ ] Memory and time of the static phase: vLLM, mlx-vlm and modelscope need
-      over 11 GB, ludwig over 600 s.
+      over 11 GB, ludwig over 600 s. In 1.0.0 repositories of up to about
+      70 MB of Python stay within 600 s and 12 GB.
 - [ ] The time of a run: twice that of 0.8.0.
 
 ## 4. A stable interface

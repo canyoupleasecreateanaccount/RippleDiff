@@ -43,6 +43,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "inspect.isclass",
     "inspect.signature",
     "inspect.getfullargspec",
+    "typing.get_type_hints",
     "inspect.isfunction",
     "inspect.ismethod",
     "inspect.isroutine",
@@ -281,7 +282,7 @@ impl Interp<'_> {
             // `eval_str` makes text annotations into values; the values of
             // annotations are not known in either case.
             "inspect.signature" => &["eval_str", "follow_wrapped"],
-            "inspect.getmembers" => &["*"],
+            "inspect.getmembers" | "typing.get_type_hints" => &["*"],
             _ => &[],
         };
         if !allowed.contains(&"*")
@@ -372,6 +373,9 @@ impl Interp<'_> {
         }
         if matches!(name, "inspect.signature" | "inspect.getfullargspec") {
             return self.signature_call(name, &args, &kwargs, depth);
+        }
+        if name == "typing.get_type_hints" {
+            return self.type_hints_call(args, kwargs, depth);
         }
         if name == "inspect.getmembers" {
             return self.members_call(args, kwargs, depth);

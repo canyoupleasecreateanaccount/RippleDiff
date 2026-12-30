@@ -21,6 +21,9 @@ Python, so that a field with few stars is measured too.
 | [`part4.tsv`](part4.tsv) | The fourth part: 1,814 repositories, 101 known regressions |
 | [`held-out.tsv`](held-out.tsv) | The held-out part: 1,787 repositories, 97 known regressions |
 | [`report.py`](report.py) | The numbers of one part by field, against the goals in `TODO.md` |
+| [`later.py`](later.py) | For each known regression: the functions the later commit had to repair |
+| [`known.py`](known.py) | What the reports say about these functions |
+| [`known-findings.tsv`](known-findings.tsv) | The 443 known regressions of parts 1 to 4: how each was found, what its report says, and the notes of the hand check |
 
 ```bash
 python3 search.py found.tsv                   # needs `gh`, can be stopped and started again
@@ -195,6 +198,62 @@ Of 100 other changed cases of high or medium confidence, five per field
 ([`part3-findings.tsv`](part3-findings.tsv)), 98 are real changes of the
 commit. The other two are errors of the simulation, fixed since. Over the
 three parts 281 of 300 are real (94%): 88, 95 and 98 of 100.
+
+## Known regressions
+
+443 pull requests of parts 1 to 4 were later reverted (253) or named by a
+later commit as the cause of what it repairs (179); for 11 `later.py` did
+not find that commit again. It takes from the commit the functions that it
+changes; `known.py` looks what the report of the pull request says about
+them.
+
+Not each of them is a bug. All 81 that a later commit names and that share a
+changed function with it were read by hand
+([`known-findings.tsv`](known-findings.tsv)): 62 broke something, 19 did
+not (a later feature, a tidying, a refactoring that names the pull request).
+With the reverts that makes 315 regressions:
+
+| What the report says | Reverted | Named and checked | All |
+|---|---|---|---|
+| **Error**: only the new version fails, or a likely error in it | 46 | 9 | 55 (17%) |
+| **Result**: another result, state or way through the function | 76 | 12 | 88 (28%) |
+| **Outside**: code outside the repository is used differently | 61 | 14 | 75 (24%) |
+| **Elsewhere**: one of these, but only in another function | 19 | 18 | 37 (12%) |
+| Every case the same | 8 | 4 | 12 (4%) |
+| No case could be compared | 1 | 2 | 3 (1%) |
+| No case of the function | 6 | 0 | 6 (2%) |
+| New functions only: nothing to compare with | 18 | 2 | 20 (6%) |
+| No function changed by both commits | 13 | 0 | 13 (4%) |
+| The run did not finish | 5 | 1 | 6 (2%) |
+| **All** | 253 | 62 | 315 |
+
+Of the 276 that finished and have a function to compare, the repaired
+function itself is named in 218 (**79%**): 84% of the reverted and 59% of the
+others. 37 more (13%) are named in another function only, 21 (8%) not at
+all. By part it is 83%, 75%, 80% and 78%: parts 1 to 3, which were studied
+for fixes, do no better than part 4, which has not been run as a whole yet.
+
+That the function is named does not mean that the case shown is the bug: a
+revert takes back everything the pull request changed, and a report lists
+what is different, not what is wrong.
+
+What kept the others:
+
+- the changed line is not reached by any case, because of a condition on
+  outside values or on state that other code sets;
+- the parameters changed so much that no input fits both versions, or the
+  function is new and runs alone;
+- what broke is not compared: log messages and warnings, `print`, the text
+  of an error, time and memory;
+- classes that are not run: a metaclass of the library's own,
+  `__getattribute__`;
+- the repair is in another place than the fault (a caller, a setting, a new
+  check), so the function named and the function repaired differ.
+
+Each run had 600 s and 12 GB, the 16 with the most Python alone on the
+machine: 436 of the 443 finish (98.4%). Five take more than 600 s (72 to
+148 MB of Python: airflow, sentry twice, xtm-one, ouroboros), two need more
+memory (xtm-one with 138 MB, azure-sdk-for-python with 591 MB).
 
 ## Time of a run on a quiet machine
 

@@ -65,6 +65,15 @@ const CALLS: &[&str] = &[
 /// Whether the value a question names `label` is an object of a class of
 /// the libraries, or what a call of [`CALLS`] gives.
 pub fn never_none(label: &str) -> bool {
+    // An annotation `None` is given as `NoneType`.
+    if let Some(rest) = label.strip_prefix("typing.get_type_hints(")
+        && let Some((of, name)) = rest.split_once(")['")
+    {
+        return !of.contains('(')
+            && name
+                .strip_suffix("']")
+                .is_some_and(|n| n.chars().all(|c| c.is_alphanumeric() || c == '_'));
+    }
     // `typing.List[str]`.
     if let Some((name, rest)) = label.split_once('[')
         && let Some(name) = name.strip_prefix("typing.")
@@ -123,6 +132,7 @@ mod tests {
             "torch.nn.Linear()#1",
             "queue.Queue()#1",
             "typing.List[str]",
+            "typing.get_type_hints(m.go)['size']",
         ] {
             assert!(never_none(label), "{label}");
         }
@@ -135,6 +145,7 @@ mod tests {
             "typing.get_args()#1[*]",
             "gdal.Open()#1",
             "requests.get()#1",
+            "typing.get_type_hints(m.go)['size'].a",
         ] {
             assert!(!never_none(label), "{label}");
         }

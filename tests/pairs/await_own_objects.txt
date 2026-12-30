@@ -1,0 +1,121 @@
+`await` of an object with its own `__await__`: what a `yield` in it hands to
+the code that runs the coroutine is compared as the arguments of an outside
+call are, and what it gives is a value from outside.
+=== base m.py
+"""Requests to an engine written as awaited objects."""
+
+
+class Get:
+    def __init__(self, product, *subject):
+        self.product = product
+        self.subject = subject
+
+    def __await__(self):
+        result = yield self
+        return result
+
+
+class All:
+    def __init__(self, *gets):
+        self.gets = gets
+
+    def __await__(self):
+        result = yield self.gets
+        return tuple(result)
+
+
+class Later:
+    def __init__(self, size):
+        self.size = size
+
+    async def _run(self):
+        return self.size + 1
+
+    def __await__(self):
+        return self._run().__await__()
+
+
+async def same_request(name):
+    tool = await Get("tool", name)
+    return tool.path
+
+
+async def other_request(name):
+    tool = await Get("tool", name)
+    return tool.path
+
+
+async def other_use(name):
+    tool = await Get("tool", name)
+    return tool.path
+
+
+async def one_more(names):
+    found = await All(*[Get("tool", n) for n in names])
+    return len(found)
+
+
+async def later(size):
+    return await Later(size)
+=== head m.py
+"""Requests to an engine written as awaited objects."""
+
+
+class Get:
+    def __init__(self, product, *subject):
+        self.product = product
+        self.subject = subject
+
+    def __await__(self):
+        result = yield self
+        return result
+
+
+class All:
+    def __init__(self, *gets):
+        self.gets = gets
+
+    def __await__(self):
+        result = yield self.gets
+        return tuple(result)
+
+
+class Later:
+    def __init__(self, size):
+        self.size = size
+
+    async def _run(self):
+        return self.size + 1
+
+    def __await__(self):
+        return self._run().__await__()
+
+
+async def same_request(name):
+    asked = Get("tool", name)
+    return (await asked).path
+
+
+async def other_request(name):
+    tool = await Get("tool", name.strip())
+    return tool.path
+
+
+async def other_use(name):
+    tool = await Get("tool", name)
+    return [tool.path]
+
+
+async def one_more(names):
+    found = await All(*[Get("tool", n) for n in names[1:]])
+    return len(found)
+
+
+async def later(size):
+    return await Later(size * 2)
+=== expect
+m.same_request: same
+m.other_request: same outside_changed
+m.other_use: output_changed
+m.one_more: same outside_changed
+m.later: same output_changed

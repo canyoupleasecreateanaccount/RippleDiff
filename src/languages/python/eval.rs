@@ -1377,6 +1377,9 @@ pub struct Interp<'s> {
     cell_serials: Vec<u64>,
     /// The next `async def` call runs its body (it is being awaited).
     run_coroutine: bool,
+    /// The next function run is an `__await__` written as a generator, run
+    /// as a coroutine.
+    run_await: bool,
     /// The first reason in the run that a value is unknown which is not a
     /// consequence of an earlier unknown value.
     first_cause: Option<String>,
@@ -4567,6 +4570,7 @@ impl<'s> Interp<'s> {
             cell_bound: Vec::new(),
             cell_serials: Vec::new(),
             run_coroutine: false,
+            run_await: false,
             first_cause: None,
             capture_def: None,
             captured_def: None,
@@ -11509,7 +11513,7 @@ impl<'s> Interp<'s> {
         }
         // Calling an `async def` makes a coroutine; its body runs when it
         // is awaited (the entry function is run as an event loop would).
-        let awaits = self.made_coroutine(symbol, def);
+        let awaits = self.made_coroutine(symbol, def) || std::mem::take(&mut self.run_await);
         if (def.is_async || awaits) && depth > 0 && !std::mem::take(&mut self.run_coroutine) {
             let (args, kwargs) = match binding {
                 Binding::Call { args, kwargs } => (args, kwargs),
@@ -11987,6 +11991,27 @@ impl<'s> Interp<'s> {
                     );
                     return Ok(self.external_of_object(&o, "__await__()", note));
                 }
+                if own.is_none()
+                    && self.snap.enums().record_def(&o.class).is_some()
+                    && !self.snap.enums().class_binds(&o.class, "__await__")
+                {
+                    return Err(Abort::Raise {
+                        exc: "TypeError".into(),
+                        msg: format!(
+                            "object {} can't be used in 'await' expression",
+                            v.type_name()
+                        ),
+                    });
+                }
+                if let Some((symbol, kind)) = own.map(|(s, k)| (s, k.to_owned()))
+                    && let Some((def, _, _)) = self.snap.function(&symbol)
+                    && kind.is_empty()
+                    && !def.is_async
+                    && def.decorator_list.is_empty()
+                {
+                    let generator = is_generator(&def.body);
+                    return self.await_method(v, &symbol, generator, depth);
+                }
                 Ok(self
                     .unknown("awaiting an object with __await__ is outside the simulation subset"))
             }
@@ -11997,6 +12022,53 @@ impl<'s> Interp<'s> {
                     other.type_name()
                 ),
             }),
+        }
+    }
+
+    /// `await v` of an object whose class has the `__await__` called
+    /// `symbol`: a generator runs as a coroutine does, and the value of a
+    /// `yield` in it is what the code that runs the coroutine sends.
+    fn await_method(&mut self, v: &Value, symbol: &str, generator: bool, depth: usize) -> R<Val> {
+        let binding = Binding::Call {
+            args: vec![Some(v.clone())],
+            kwargs: Vec::new(),
+        };
+        self.run_coroutine = generator;
+        self.run_await = generator;
+        let given = self.invoke(symbol, binding, depth + 1);
+        self.run_coroutine = false;
+        self.run_await = false;
+        let Some(given) = given? else { return Ok(None) };
+        if generator {
+            return Ok(Some(given));
+        }
+        // `return self._run().__await__()`.
+        match &given {
+            Value::Coro(_) => self.await_value(&given, depth),
+            Value::Object(o) if value::is_placeholder(&o.class) => self.await_value(&given, depth),
+            Value::Gen(g) => {
+                let done = {
+                    let g = g.borrow();
+                    g.items.is_empty() && g.kind.is_none() && g.end == value::GenEnd::Done
+                };
+                if done {
+                    return Ok(g.borrow_mut().take_returned());
+                }
+                Ok(self.unknown(
+                    "what the generator __await__ gives yields goes to the code that runs it",
+                ))
+            }
+            other if builtin_value(other) => Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!(
+                    "__await__() returned non-iterator of type '{}'",
+                    other.type_name()
+                ),
+            }),
+            _ => {
+                Ok(self
+                    .unknown("awaiting an object with __await__ is outside the simulation subset"))
+            }
         }
     }
 
@@ -15604,12 +15676,22 @@ impl<'s> Interp<'s> {
                         {
                             return Ok(d);
                         }
+                        if attr == "__module__"
+                            && self.snap.enums().record_def(&o.class).is_some()
+                            && let of = Value::Class(o.class.as_str().into())
+                            && let Some(Some(v)) = self.get_attribute(&of, attr, depth)?
+                        {
+                            return Ok(Some(v));
+                        }
                         if let Some(v) = self.made_up_dunder(o, attr, true) {
                             return Ok(v);
                         }
                         return Ok(self.unknown(format!(
                             "attribute .{attr} of an object is outside the simulation subset"
                         )));
+                    }
+                    if let Some(v) = self.code_attribute(o, attr) {
+                        return Ok(v);
                     }
                     if let Some(v) = self.exception_attr(o, attr) {
                         return Ok(Some(v));
@@ -16141,6 +16223,18 @@ impl<'s> Interp<'s> {
             Expr::YieldFrom(y) if f.awaits => self.await_expr(f, &y.value, depth),
             // A bare `yield` lets other tasks run and gives None.
             Expr::Yield(y) if f.awaits && y.value.is_none() => Ok(Some(Value::None)),
+            Expr::Yield(y) if f.awaits && f.symbol.ends_with(".__await__") => {
+                let Some(e) = &y.value else { return Ok(None) };
+                let Some(given) = self.eval(f, e, depth)? else {
+                    return Ok(None);
+                };
+                self.notes.insert(
+                    "what a `yield` in __await__ gives was sent by the code that runs the coroutine"
+                        .into(),
+                );
+                let name = format!("{}().send", f.symbol);
+                Ok(self.external_call(&name, &[Some(given)], &[]))
+            }
             Expr::Yield(_) if f.awaits => {
                 let why =
                     "what a coroutine written as a generator yields goes to the code that runs it";
@@ -16951,7 +17045,9 @@ impl<'s> Interp<'s> {
     /// code, which CPython calls when the usual lookup finds nothing; `None`
     /// when the class defines none.
     fn getattr_hook(&mut self, o: &std::rc::Rc<value::Object>, name: &str) -> Option<R<Val>> {
+        // The usual lookup finds what every object has.
         if value::is_placeholder(&o.class)
+            || every_object_has(name)
             || self
                 .without_getattr
                 .as_ref()
@@ -20691,6 +20787,9 @@ impl<'s> Interp<'s> {
                         Err(why) => self.unknown(why),
                     }));
                 }
+                if let Some(v) = self.code_attribute(o, name) {
+                    return Ok(Some(v));
+                }
                 if let Some(base) = self.outside_init_shadows(o, name) {
                     return Ok(Some(self.set_outside(o, name, &base)));
                 }
@@ -23444,6 +23543,15 @@ impl<'s> Interp<'s> {
             g.returned = Some(Value::None);
             return Ok(Some(Some(Value::None)));
         }
+        // Kept as the coroutine, whose items nobody but the code that runs
+        // it takes.
+        if let Value::Coro(_) = obj
+            && method == "__await__"
+            && args.is_empty()
+            && kwargs.is_empty()
+        {
+            return Ok(Some(Some(obj.clone())));
+        }
         // `coro.send(None)` runs a coroutine to its next wait, which the
         // simulation does not have.
         if let Value::Coro(_) = obj
@@ -25970,6 +26078,15 @@ impl<'s> Interp<'s> {
             if is_known_exception(t) {
                 return exception_matches(c, t);
             }
+            return Some(false);
+        }
+        // No class of Python derives from one of the analyzed code; one that
+        // is registered is found before.
+        let own = super::library::module_of(t).is_none()
+            && (e.classes.contains_key(t)
+                || e.record_def(t)
+                    .is_some_and(|r| !r.bases.iter().any(|b| b == "typing.Protocol")));
+        if own && (is_builtin_class(c) || self.snap.module_of(c).is_none()) {
             return Some(false);
         }
         match (c, t) {
@@ -29060,6 +29177,13 @@ impl<'s> Interp<'s> {
             if method == "__call__" && matches!(cv, Value::Func(_)) {
                 return self.call_value(&cv.clone(), args, kwargs, depth);
             }
+            // `Class.make.__func__(Other)`.
+            if method == "__func__"
+                && matches!(cv, Value::Func(_))
+                && let Some(Some(f)) = self.get_attribute(&cv.clone(), method, depth)?
+            {
+                return self.call_value(&f, args, kwargs, depth);
+            }
             return Ok(self.unknown(format!(
                 "calling .{method} of {} is outside the simulation subset",
                 cv.type_name()
@@ -29614,6 +29738,7 @@ impl<'s> Interp<'s> {
                     }
                     // What the class's `__getattr__` gives for the name.
                     None if !value::is_placeholder(&o.class)
+                        && !every_object_has(method)
                         && self
                             .snap
                             .enums()
@@ -35818,6 +35943,12 @@ fn is_protocol(attr: &str) -> bool {
                     super::builtin_attrs::instance_attrs(t)
                         .is_some_and(|a| a.binary_search(&attr).is_ok())
                 }))
+}
+
+/// Whether the usual lookup finds `name` on every object, so that no
+/// `__getattr__` is asked for it.
+fn every_object_has(name: &str) -> bool {
+    EVERY_OBJECT_HAS.contains(&name) || matches!(name, "__getstate__" | "__hash__" | "__module__")
 }
 
 /// What `object` gives every object and class.

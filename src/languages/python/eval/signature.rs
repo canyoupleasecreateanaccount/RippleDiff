@@ -8,6 +8,7 @@ use super::*;
 use crate::languages::python::library;
 use crate::languages::python::value::{EnumKind, EnumMember, Object, ObjectKind};
 use crate::languages::python::watch::Tracked;
+use ruff_python_ast::visitor::Visitor;
 use std::rc::Rc;
 
 const KINDS: [&str; 5] = [
@@ -173,6 +174,78 @@ fn after_partial(
     }
     out.append(&mut last);
     Ok(out)
+}
+
+const HINTS: &str = "typing.get_type_hints";
+
+/// The annotations of a function in the order of `f.__annotations__`, which
+/// has the parameters given only by position after the others.
+fn annotations_of(def: &ast::StmtFunctionDef) -> Vec<(&str, &Expr)> {
+    let p = &def.parameters;
+    let given = p.args.iter().chain(&p.posonlyargs).map(|p| &p.parameter);
+    let named = p.kwonlyargs.iter().map(|p| &p.parameter);
+    given
+        .chain(p.vararg.as_deref())
+        .chain(named)
+        .chain(p.kwarg.as_deref())
+        .filter_map(|p| Some((p.name.id.as_str(), p.annotation.as_deref()?)))
+        .chain(def.returns.as_deref().map(|r| ("return", r)))
+        .collect()
+}
+
+/// The names a module has only for type checkers (`if TYPE_CHECKING:`).
+fn names_for_checkers(module: &ParsedModule) -> Vec<&str> {
+    let mut out = Vec::new();
+    for s in &module.ast.body {
+        let Stmt::If(i) = s else { continue };
+        if !dotted(&i.test).is_some_and(|p| p.last() == Some(&"TYPE_CHECKING")) {
+            continue;
+        }
+        for s in &i.body {
+            let names = match s {
+                Stmt::Import(i) => &i.names,
+                Stmt::ImportFrom(i) => &i.names,
+                Stmt::ClassDef(c) => {
+                    out.push(c.name.as_str());
+                    continue;
+                }
+                Stmt::Assign(a) => {
+                    out.extend(a.targets.iter().filter_map(|t| match t {
+                        Expr::Name(n) => Some(n.id.as_str()),
+                        _ => None,
+                    }));
+                    continue;
+                }
+                _ => continue,
+            };
+            out.extend(names.iter().map(|a| match &a.asname {
+                Some(n) => n.as_str(),
+                None => a.name.split('.').next().unwrap_or_default(),
+            }));
+        }
+    }
+    out
+}
+
+/// The names an annotation reads.
+#[derive(Default)]
+struct NamesOfNote<'e> {
+    names: Vec<&'e Expr>,
+    /// Text within it, which may name something, and what annotations
+    /// hardly have.
+    other: bool,
+}
+
+impl<'e> Visitor<'e> for NamesOfNote<'e> {
+    fn visit_expr(&mut self, e: &'e Expr) {
+        match e {
+            Expr::Name(_) => self.names.push(e),
+            Expr::StringLiteral(_) | Expr::Call(_) | Expr::Lambda(_) | Expr::Await(_) => {
+                self.other = true;
+            }
+            e => ruff_python_ast::visitor::walk_expr(self, e),
+        }
+    }
 }
 
 impl Interp<'_> {
@@ -589,19 +662,40 @@ impl Interp<'_> {
     /// what the module has under it; another annotation is a value from
     /// outside, the same while its text is.
     fn annotation_values(&mut self, symbol: &str, depth: usize) -> Vec<(String, Val)> {
+        // The run may have changed what it has read.
+        if let Some(Value::Dict(d)) = self.class_parts.get(&format!("{symbol}.__annotations__")) {
+            let named = |(k, v): &(Value, Value)| match k {
+                Value::Str(k) => Some((k.to_string(), Some(v.clone()))),
+                _ => None,
+            };
+            return d.borrow().iter().filter_map(named).collect();
+        }
         let Some((def, _, _)) = self.snap.function(symbol) else {
             return Vec::new();
         };
         let module = self.snap.module_of(symbol).unwrap_or_default().to_owned();
-        let p = &def.parameters;
-        let given = p.posonlyargs.iter().chain(&p.args).chain(&p.kwonlyargs);
-        let rest = p.vararg.iter().chain(&p.kwarg).map(|p| p.as_ref());
-        let of_params = given.map(|p| &p.parameter).chain(rest);
-        let notes = of_params
-            .filter_map(|p| Some((p.name.id.as_str(), p.annotation.as_deref()?)))
-            .chain(def.returns.as_deref().map(|r| ("return", r)))
+        self.notes_as_values(symbol, &module, annotations_of(def), depth)
+    }
+
+    /// `f.__annotations__` of a function of a module or a class: one dict
+    /// for the whole run.
+    pub(super) fn annotations_dict(&mut self, symbol: &str, depth: usize) -> Val {
+        let full = format!("{symbol}.__annotations__");
+        if let Some(made) = self.class_parts.get(&full) {
+            return Some(made.clone());
+        }
+        let notes = self.annotation_values(symbol, depth);
+        // `__name` of a method has the name of its class before it.
+        if notes.iter().any(|(k, _)| k.starts_with("__")) {
+            return None;
+        }
+        let items: Option<Vec<_>> = notes
+            .into_iter()
+            .map(|(k, v)| Some((Value::str(&k), v?)))
             .collect();
-        self.notes_as_values(symbol, &module, notes, depth)
+        let made = Value::dict(items?);
+        self.class_parts.insert(full, made.clone());
+        Some(made)
     }
 
     /// What the annotations `notes` of the function or class `owner` are,
@@ -641,6 +735,144 @@ impl Interp<'_> {
             out.push((name.to_owned(), v));
         }
         out
+    }
+
+    /// `typing.get_type_hints(v)` of a function or a class of the analyzed
+    /// code: its annotations by name, those written as text as what they
+    /// name. One that is no class is a value from outside, the same while
+    /// its text is. The whole is one when a name among them is there only
+    /// for type checkers, and for all else that is asked.
+    pub(super) fn type_hints_call(
+        &mut self,
+        args: Vec<Value>,
+        kwargs: Vec<(String, Value)>,
+        depth: usize,
+    ) -> R<Val> {
+        let extras = match kwargs.as_slice() {
+            [] => Some(false),
+            [(k, Value::Bool(b))] if k == "include_extras" => Some(*b),
+            _ => None,
+        };
+        if let ([v], Some(extras)) = (args.as_slice(), extras) {
+            let reason = self.reason.clone();
+            let found = match v {
+                Value::Func(f) => self.hints_of_function(f, extras, depth),
+                Value::Class(c) => self.hints_of_class(c, extras, depth),
+                _ => None,
+            };
+            self.reason = reason;
+            if let Some(hints) = found {
+                let items = hints.into_iter().map(|(k, v)| (Value::str(&k), v));
+                return Ok(Some(Value::dict(items.collect())));
+            }
+        }
+        let args: Vec<Val> = args.into_iter().map(Some).collect();
+        let kwargs: Vec<(String, Val)> = kwargs.into_iter().map(|(n, v)| (n, Some(v))).collect();
+        Ok(self.external_call(HINTS, &args, &kwargs))
+    }
+
+    /// `None`: they are not known.
+    fn hints_of_function(
+        &mut self,
+        f: &value::FuncVal,
+        extras: bool,
+        depth: usize,
+    ) -> Option<Vec<(String, Value)>> {
+        let plain = f.lambda.is_none() && !f.is_partial();
+        if !plain || !f.raw && self.has_decorators(&f.symbol) || self.sets_annotations() {
+            return None;
+        }
+        let (def, _, _) = self.snap.function(&f.symbol)?;
+        let module = self.snap.module_of(&f.symbol)?.to_owned();
+        let notes = annotations_of(def);
+        // `__name` of a method has the name of its class before it.
+        if notes.iter().any(|(n, _)| n.starts_with("__")) {
+            return None;
+        }
+        self.hints(&f.symbol, &module, notes, extras, depth)
+    }
+
+    /// Those of a class and of what it derives from, the farthest first.
+    fn hints_of_class(
+        &mut self,
+        class: &str,
+        extras: bool,
+        depth: usize,
+    ) -> Option<Vec<(String, Value)>> {
+        let line = self.class_line(class)?;
+        if self.sets_annotations() {
+            return None;
+        }
+        let mut out: Vec<(String, Value)> = Vec::new();
+        for c in line.iter().rev() {
+            let module = self.snap.enums().record_def(c)?.module.clone();
+            let notes = self.class_notes(c)?;
+            for (name, v) in self.hints(c, &module, notes, extras, depth)? {
+                match out.iter_mut().find(|(n, _)| *n == name) {
+                    Some(held) => held.1 = v,
+                    None => out.push((name, v)),
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Whether some code writes to the annotations of what it has.
+    fn sets_annotations(&self) -> bool {
+        let changed = &self.snap.enums().class_changed_names;
+        let written = |n: &str| changed.contains(n) || self.class_stores.contains(n);
+        written("__annotations__") || written("__no_type_check__")
+    }
+
+    fn hints(
+        &mut self,
+        owner: &str,
+        module: &str,
+        notes: Vec<(&str, &Expr)>,
+        extras: bool,
+        depth: usize,
+    ) -> Option<Vec<(String, Value)>> {
+        let parsed = self.snap.parsed_module(module)?;
+        let unbound = names_for_checkers(parsed);
+        let all = if extras { ", include_extras=True" } else { "" };
+        let mut out = Vec::new();
+        for (name, note) in notes {
+            let (mut e, mut text) = (note, &parsed.text[note.range()]);
+            let written;
+            if let Expr::StringLiteral(s) = note {
+                text = s.value.to_str();
+                written = crate::languages::python::nesting::parse_expression(text)?;
+                e = written.expr();
+            }
+            let mut names = NamesOfNote::default();
+            names.visit_expr(e);
+            if names.other {
+                return None;
+            }
+            let mut frame = self.module_frame(module, parsed);
+            for n in &names.names {
+                // One that is not there is an error.
+                let there = matches!(n, Expr::Name(n) if !unbound.contains(&n.id.as_str()));
+                if !there || !matches!(self.eval(&mut frame, n, depth), Ok(Some(_))) {
+                    return None;
+                }
+            }
+            let v = match e {
+                Expr::NoneLiteral(_) => self.type_value(&Value::None),
+                Expr::Name(_) | Expr::Attribute(_) => {
+                    match self.eval(&mut frame, e, depth).ok()?? {
+                        Value::None => self.type_value(&Value::None),
+                        v @ Value::Class(_) => Some(v),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let label = format!("{HINTS}({owner}{all})['{name}']");
+            let v = v.or_else(|| self.environment_name(&label, text))?;
+            out.push((name.to_owned(), v));
+        }
+        Some(out)
     }
 
     fn full_arg_spec(&mut self, v: &Value, mut params: Vec<Param>, depth: usize) -> Val {

@@ -1,0 +1,444 @@
+repository	commit	found_by	kind	real	note
+1200wd/bitcoinlib	2c7d9e62607ba65bacd442f85160426d3a19b265	revert	error		
+agentscope-ai/ReMe	a367c2ce13bb9b7496a404e6b979aa361a723c4f	revert	elsewhere		
+AI-Hypercomputer/maxtext	73f1df2f0f2f267e3ae243f9cbf0c7b3093df9e0	blamed	other		
+aiidateam/aiida-core	8d562b44ee37bc8ef9840f1806c48702a70b638e	blamed	other		
+aiidateam/aiida-core	e68883eb2957ccc03f72840a5c078a70ed0a0288	revert	elsewhere		
+aio-libs/aiosmtpd	2973c41237c82537726d806d6b19b6c7b9f48b26	blamed	result	no	the later commit only mentions the pull request
+akaszubski/autonomous-dev	c1786ca75d2dcd28a15e052dc6038efea8b6cd69		no later commit		
+Akuli/porcupine	5146fcbc3a0b511eae5208eff4b75493c4348bbc	revert	unknown		
+Akuli/porcupine	f358666da6cfb5c471b890705c0cb37c311ce044	revert	other		
+Aletheore/Aletheore	639a0b98319b06d1a9c69cbe6948aa8e9d14a7d4	revert	outside		
+Aletheore/Aletheore	9ad19649506f4becb5a38f20518f7ee92fbf5205	revert	same		
+alexei-led/ccgram	1eaac47e70e67c5b6f983bb0f9711d77a6fda261	blamed	outside	no	the later commit is a feature
+alexgolec/tda-api	16df483c9ed6f6913d43d7d9db3c07c6c78eca55	revert	error		
+algorithmiaio/langpacks	192e005a8c64cd950229cfd5783bd79533e17001	revert	new		
+alisw/alibuild	0d66d2261fe9ce57558b584e1ad947dc925d086b	blamed	other		
+alisw/alibuild	f150599ce6f249642c8b45019515fe5df5b9dc3b	blamed	outside		
+aliyevaladddin/AladdinAI	babe7bc34bf0b5780381d6fec6b07fcf2461d2e2	blamed	other		
+AMWA-TV/nmos-testing	c2edb4b0b334c44e75a9ba009926d21b2a1a14f1	blamed	error	yes	named
+andela/mrm_api	48bc40e47abc8ff979aa58becdd7a584df8cdb5f	revert	outside		
+andela/mrm_api	d403edf2ee8522ae97848a654b754fd338ef8cb0	revert	result		
+andrewbartels1/SolidworksMCP-python	b65bc528e1be793d8406daf5a7b1bab169d496bd	blamed	outside	yes	outside code used differently
+andyluu98/midas-agent	78ea029a0bbe3ea23c0016c1f54d022bc8c28459	revert	outside		
+angelosalatino/cso-classifier	86a18c8ce2f76c0becfa02bf188b5abeca083e03	revert	error		
+ansible-collections/amazon.aws	14a45072de33c43e35c95fb6ee66fe1815e25566	blamed	outside		
+ansible-collections/community.elastic	ea1aabe5762dbc2ce8cf1bb7825f94bedb0f876a	revert	result		
+ansible-collections/kubernetes.core	003d8020653efcea99bfaa74f350fe1fab5ab84a	revert	outside		
+ansible-collections/kubernetes.core	4ccb15d4ad21c379dfca24cfc799f9baf6ab97f9	revert	outside		
+ansible-community/antsibull-docs	ae44ef08a6425bcb8990d7f5cee4abf96bb5d821	revert	result		
+ansible/ansible-lint	119b236c7a68b4468ee435e279268494dacef57a	blamed	error	yes	another error named
+ansible/ansible-lint	2ee193b3d61949712a010d6230f2992c8137d32c	blamed	elsewhere	yes	only other functions named
+apache/airflow	51140809d2a7299955bdba51588947eeb6f015c1	revert	no report		
+apache/airflow	eda782f76eaeebcd41f47869ec249a58c6db8fb4	revert	new		
+apache/tvm	71f0271942532a8011814092e498f4a61dbb97ea	blamed	elsewhere	yes	cases of the repaired functions the same; only other functions named
+apache/tvm	d27ed727ce8417d84e8210548ae52ccac868162a	blamed	other		
+apify/apify-sdk-python	cd8b05eccf2f92fc47d09fa4879f78d95c6d8ac3	blamed	other		
+aramis-lab/clinica	449aa3498079c10ecb86d8e5acb3f8f5b08a88c3	revert	result		
+aramis-lab/clinica	b4a4bf79f20f63c440ba7afc1c7296416133306b	revert	outside		
+Archmonger/django-dbbackup	af665e759bbba078afef0366a47adc9521eec2f8	revert	outside		
+aryn-ai/sycamore	60d31b175ab43e6cd87d24e6fdfb541341d10677	revert	outside		
+assafkip/kipi-system	e7b85c1087a9fd4b765b5f01d7797bec58d65164	blamed	other		
+astrolabsoftware/ztf.fink-portal.org	034e89d58415fdf113171bb2eac116e0c381ae9d	blamed	error		
+astronomer/agents	d8ff2c0e882cae291fdfb31963e524f5a04d1f0b	blamed	other		
+astronomer/astronomer-providers	89ccc7ec1ad5c38a1665b50f649e9153d3ca2f37	revert	result		
+astronomer/astronomer-providers	d6cbd8ea5fa0b660e6f734c32914df4950ac02e6	revert	result		
+astropy/astroquery	1944001a0031814699b9f1d67fe119abe1a5cf5b	blamed	elsewhere		
+astropy/astroquery	304ab75091fa5f50ca20c45692f27a9bc5f477db	blamed	elsewhere		
+Aureliolo/synthorg	0dec9da5ce88aa212a1b74d99340497f3d4bd843	blamed	other		
+Aureliolo/synthorg	a4f96b1c0e8fa28718cee1c21b4d5f90f9e9ddf1	blamed	other		
+aws-cloudformation/cfn-lint	265f69aa45113a5678e906fa504c41ff4af5b3c5	revert	result		
+aws-cloudformation/cfn-lint	71e52f6596aaaac2cb420d4093532eb848a1a2e3	revert	result		
+aws-deadline/deadline-cloud-for-blender	0159265ac6092f175aa5c5c6465f1c2682a995f9	revert	elsewhere		
+aws-samples/sample-aws-genai-ops-demos	400df9d53cce4cdfc459bfc2fe6b2986d5221780		no later commit		
+aws/sagemaker-python-sdk	5bc3ccf2f44f51251662828b9b38cab651d660a9	revert	error		
+aws/sagemaker-python-sdk	fb0d789db4fd5fecde5509963939369f4c7ce63b	revert	error		
+Azure/azure-functions-python-library	bd11d48b19dd226876ae96f7ca26a91ffa8beff6	revert	new		
+Azure/azure-sdk-for-python	3e96bca6d065ea66e222114078d57a62b129e83b	blamed	no report		
+bachya/ecowitt2mqtt	ea28c241f8b02dd0756eabd0c8eae5d59709d2a8	revert	result		
+bcgov/lear	5eaaab3fe6ce7ef17be7f150dd3c1dc0077f123d	revert	result		
+bcgov/lear	c29629ba4339162e67277d447ea909395390a902	revert	outside		
+bcgov/wps	09cb9ca8200a591fa15b29b179af1ff3d215ac37	revert	result		
+bcgov/wps	1322133e1aa0d6f3c4ef3c59714a08cf8e6e0a71	blamed	elsewhere		
+benseverndev-oss/goldenmatch	31949cf3ada96f4043cbb4e038c210708faee5cd	blamed	new		
+benseverndev-oss/goldenmatch	6ed33271871e3efe67f722e6dc443dcc60c5de72	revert	error		
+bndct-devops/tome	ff56a042df826a16daa517934467b16bfb25e45c	blamed	other		
+branover/hexgraph	d4904fd24855f32c7589f318c2a0a9df67e373d1	blamed	outside		
+browser-use/browser-use	e0504b1c7dd4f0fbec091354f4e2a5ba9776e1bd	revert	result		
+bubbuild/bub	9c864855d8ee2d2e0e5d23b204ed0de3a2bc6619	revert	outside		
+Bubobubobubobubo/sardine	647088401bccfa1dd76fe615099918f995c97d33	revert	error		
+byexamples/byexample	483c17cb691e6d1e544ca53dcff4ad21bec40cfe	revert	error		
+CandleViewer/CandleViewer	4dc6bb7ad474bbaeffb5c0edfa0b8038071c5be1	blamed	other		
+CandleViewer/CandleViewer	f758ccdf648df74d8405ff3863bfd5af2c371f03	blamed	other		
+canonical/maas	9d021c24297f26b36701144e04e466ee2874ae41	blamed	other		
+canonical/maas	d6747ef33047ce2a6c1d8f660586db2a9be11646	blamed	other		
+CastagnaIT/plugin.video.netflix	06be00933c74036943123c98071db2b165cb1db8	blamed	result	yes	named
+catduckgnaf/print-handy	4ef8a4434950a91ace82300a867d1c1f1cb1b27a	blamed	other		
+catduckgnaf/print-handy	69d632db043918d5167fb38f8d043367ac943044	blamed	outside	yes	outside code used differently
+catkin/catkin_tools	5b121260a75ffcda863d4588a8e9efc7b4945477	revert	same		
+cdeust/Cortex	20da8fee9cfdaefdd0201292e89cfeac8a599fa8	blamed	error		
+ceccopierangiolieugenio/pyTermTk	373f26dc37e4c3b6c47a460d109de34de90bfa23	revert	other		
+chrisguidry/docket	85f293c6b6cc3b8e3032b438c4963870807d1583	revert	outside		
+ciromattia/kcc	9a2a09eab96c237e76737fb6954162169e0ad10a	revert	error		
+ciromattia/kcc	b528dab7111ca3b1e36f8da6d82d13ae3d5c669e	revert	outside		
+ClaudioDrews/memory-os	bae035f8fba993f09a17cf69cfad6bd3bb97bb48	blamed	other		
+Clinical-Genomics/BALSAMIC	250f9fb8cedc7381970ed35696fa25d825b8823c	revert	error		
+cobanov/teslamate-mcp	73533a9ad26cd4d8af26827c4e395a63f1206fb4	blamed	other		
+coderxio/sagerx	064881c66912f85f6e1907671484fe728284b6cc	revert	other		
+codingjoe/django-crontask	3b297cc0451e5fb206e7e7acb954b97ec2345af3	blamed	other		
+Cog-Creators/Red-DiscordBot	066bf516d9b1ac27b1f7459a5f42aea56fffa4b1	revert	result		
+Cog-Creators/Red-DiscordBot	e595f1859a017ded487390f71d897548656dde8e	revert	error		
+cognitx-leyton/codegraph	fa1a43986fd0cc77aee75f6124fe8c18c8ef233e	blamed	other		
+Continuum-AI-Corp/OrcaRouter-Lite	b6fed3393b1e70cb212558b7de6dc4b89b23620f	blamed	other		
+crate/crate-operator	e59064715d4e6a139f850dbe239ca6e508fb35e0	revert	error		
+crytic/slither	6971f3005d2d8b060e3601d95a6c6983b0c94f4e	blamed	other		
+CS-SI/eodag	6ca2b90f1997aa10e66ddee2b1e33a385014bf7f	revert	outside		
+custom-components/places	ebc21a0e49ad8f62c95f96c9408d28af3b8ccc07	revert	result		
+CybercentreCanada/assemblyline-service-cape	67da6a471fa140c681a4e33e166830502acc15bb	revert	outside		
+da4089/simplefix	9f5096a5c71b803f645347fbdcb107bc35c64e9d	blamed	outside		
+dagster-io/dagster	068089b9d98bd6dfbc33458bf8d81d2c3628fc52	blamed	elsewhere	no	an option of a new command is taken back
+dagster-io/dagster	ef529d0075ef78472004cfde2c5d6f7ec41341ae	blamed	other		
+danielgtaylor/python-betterproto	deb623ed14cea65f0a0d17e9c770426d71198ae0	revert	result		
+dapr/python-sdk	69de8fcc08adf228d3d9409cb672bdf9163bd8ca	revert	other		
+DataDog/datadog-api-client-python	1c813ad0cc5eeaa3348f8cddb044b8bfa090c90f	revert	outside		
+DataDog/datadog-api-client-python	e69ac55dc68f8d5100158aca17d0c0e305d0541b	revert	result		
+DataDog/dd-trace-py	23f857d0cef3f69198fc567bd5ee3ede87d7c165	blamed	outside	yes	memory held longer; only a different use of outside code named
+DataDog/dd-trace-py	ae017265bd9a291ae0ceff2014931bb5c0981c1e	blamed	elsewhere	no	the later commit is a feature
+datamodel-code-generator/datamodel-code-generator	2d6275cc86d5b6925e44dc80a94d317de44cdef6	revert	new		
+datamodel-code-generator/datamodel-code-generator	c416d2c93d7739c238267ac251bcb0058de1600b	revert	result		
+dcaribou/transfermarkt-datasets	903a4283e2d115fac365bf262f2cb91966339b85	revert	outside		
+DefectDojo/django-DefectDojo	cda462d284171b66f021ce28ac7e62e840069afc	blamed	other		
+dhrumilp15/haystackfs	6fcc30f1635ee8dc7be4263f22cb9c0b14363473	revert	result		
+django-commons/django-polymorphic	bbabcaaedb74fe1410e3617881c3c54c89ba5275	blamed	other		
+django-webpack/django-webpack-loader	fffb88952ceb5ee75e670f92cc53ad1fc0127c21	blamed	other		
+dlt-hub/verified-sources	be42d73b89dd109c9e0c9b7786e550cb565cc571	revert	new		
+dlt-hub/verified-sources	de9c0960700319024e578d497ddc023c508ebcbe	revert	outside		
+dmlc/gluon-nlp	e88d55e77e55b8e562881ed9d12160053810961b	revert	outside		
+docarray/docarray	3b169d4dbbd32381611d70a7ff3a604213bc2d86	revert	elsewhere		
+docqai/docq	4d9078d171cb8d7247c1ff831b3613de337cf9d3	revert	error		
+dooit-org/dooit	ddc5b58044d54b50dce90ce8bad51160b7473eb7	revert	result		
+drt-hub/drt	2ed8014cff7df312e5f57e6397ec49c3f7f15fdd	blamed	other		
+drt-hub/drt	c06871e19b35d55348f4e2858d008bced3b03ed8	blamed	result	no	the later commit goes on with a refactoring
+dstackai/dstack	5dc90e592ee57055e712dd7938086658eddd908a	blamed	other		
+ECCC-CCCS/geomet-climate	2573e41cdc8e540c6c353e54a47720b8c85a7593	revert	outside		
+edtechre/pybroker	ab4c8433b9e990791d168ae5d64820535068b2bb	revert	new		
+edtechre/pybroker	e4baa5c678a07c3bb331f1ae881b27eccb17f1b2	blamed	other		
+elastic/elasticsearch-dsl-py	b9c83432a6a5d68a0904d591b44d9556d48bc415	revert	elsewhere		
+electricitymaps/electricitymaps-contrib	24cfdd915d1a8638355df0322ca440ef54f2a4bd	revert	elsewhere		
+electricitymaps/electricitymaps-contrib	b0b67c56550031786c1594d9014c79c4cdaefa31	revert	new		
+elyra-ai/elyra	3e88c24c25916551d1f2a47f533144cc3b8e51ab	blamed	error		
+elyra-ai/elyra	a60ae7251ba0995e33c6ca64e378d460fb4ce5c5	revert	outside		
+emmtrix/emx-onnx-cgen	a3ac99c1a8497eb93cdf068ff3c532b15a8ca0d2	blamed	result	yes	result differs
+emmtrix/emx-onnx-cgen	ba5478e1b28e0f6e8615f9d1eb5ff4e4921db51d	blamed	other		
+EnricoMi/publish-unit-test-result-action	145335521936b27b6de81aa3c4b560a748ff90d8	revert	result		
+epsagon/epsagon-python	5b300ab69eee15667847bb64aa41c52083db25ad	revert	result		
+epsagon/epsagon-python	a93f3a9f91894c3251923bc4649767c74386e461	revert	result		
+etiennechabert/terraform-aws-sp-autopilot	24beea2c68d4f622e7d763d973b6567f259c64f9	revert	same		
+etiennechabert/terraform-aws-sp-autopilot	4912d573d423123b3a9b19ba2e5a7e5719278ef6	revert	same		
+eulerlab/QDSpy	6dd8f5083f703092eab73a75279bd4d073f33350	revert	result		
+evilsocket/opensnitch	81a66805a59587a8f55434fb3f77908c04caed5b	revert	new		
+explosion/curated-transformers	08a5d2de941259230e1fefe236f818716b74a9c4	revert	outside		
+explosion/curated-transformers	68a355af7706094ded587a6895e70e70d727133b	revert	result		
+F5Networks/f5-ansible	57accec711624808914e0d98a6b3978d648b4e83	revert	result		
+FAForever/server	beaa8f34176fb7720f6f902a366969c2d51c187c	revert	not run		
+FalkorDB/Auryn	f4cb205ef8786f851cf107a8d489e8fff137b615	blamed	result	yes	named in one function, outside code used differently in two
+finchvox/finchvox	1a85f6b3d1056d8189fbbdf0239bd0106d27dc1e	revert	outside		
+fivetran/great_expectations	8f878bc574f666be0f8c97160d5dc3943e9c16b6	revert	other		
+frankbria/codeframe	cc001899a2d9c7115e24d9b56628bf7dd7465a7c	blamed	elsewhere	yes	named exactly: objects that were dicts, in 10 functions
+frappe/bench	0d4ace95a66f1f373a151ea48367325b1520970c	revert	not run		
+frappe/frappe	2ca04e7179c7dba62ba4a2705800705bb6e02521	revert	same		
+frappe/frappe	a8c835190d930a75128c8786c5d2d8d756ff687a	revert	elsewhere		
+freelabz/secator	8ffd136e7e55e23fa3049760397fa207506dd934	blamed	elsewhere	yes	the function is unknown, others named
+functime-org/functime	da8b6a2d547c930f7e424f75967ab7624a08ffec	revert	result		
+FutureTense/keymaster	024eb0759d4e4b6faf9ceb020ce67befcb86fb83	revert	result		
+FuzzyGrim/Yamtrack	61230e35b350c5bae339cf05a3b9534fa334cde6	revert	new		
+GalacticDynamics/unxt	10d003cf07a78cf3d504b546ae6bfd966d62b6fc	blamed	other		
+GeoNode/geonode	59e2148654f4cae3edfc12429af6bfe7fc7512f3	revert	result		
+GeoNode/geonode	e5bb6b7ca0a3c0b99d0daa988dacc0d0adc13fb4	revert	result		
+getsentry/sentry	13a011b45518c2386b0da1c41a2b76976e85ccbb	revert	no report		
+getsentry/sentry	e7d578288be6d65d12647649ea6c71790493ee26	revert	no report		
+GIScience/ohsome-quality-api	8f6677d8a8ecd9a6cc4c60e5a985c30f9b5736ba	blamed	other		
+google/clusterfuzz	45c41eb326f53333dd4a683900b67cbe3c153d39	blamed	error	yes	named
+google/clusterfuzz	787e77df9b6ddb74338e034b147ac370c82e3964	revert	result		
+google/megalista	28834a7d38a1b9b800aca159e97c51118c752c72	blamed	outside	no	the later commit is a feature
+google/oss-fuzz-gen	a666ac84066b3fd5c56778865266e734a3290299	blamed	other		
+google/oss-fuzz-gen	fbd0145d025c82c31ea6658bc4f70ab814472533	blamed	result	yes	result differs
+google/tensorflow-recorder	7982cdba18e091bf4700d79947e2cd432f33fd9f	revert	result		
+GoogleCloudPlatform/cymbal-air-toolbox-demo	280894ac3df5e14ae924f1b063216ea0a08135fa	revert	result		
+GPlates/gplately	760d1417bace392fd86220a02fb720c28b075272	blamed	other		
+Graphify-Labs/graphify	e395ff9b433a441da3848a18bd4c82c0c9b888fc	blamed	same	yes	changed lines not run
+Graphify-Labs/graphify	fb4d45226e9ac3e7103c5f413d31b71c0f7de741	blamed	other		
+graphistry/pygraphistry	658dfdf3f5e3165373b2a937516ef587c2bf61d6	blamed	elsewhere	no	the later commit is a feature
+graphistry/pygraphistry	ce55b011bb3d54c1850ba5468e2a123c97e094a1	blamed	error	yes	named
+GreedyBear-Project/GreedyBear	3367c703cd01be1c9cb7e9ee65fca03b453d1d35	revert	error		
+greenbone/pontos	7176fa3e94bc9de9ec9fc1da7b7310fa7af2130a	revert	outside		
+greghesp/ha-bambulab	519a3d61af233993ba12f720e13061302f6ca6da	revert	elsewhere		
+gridhead/sanctuary-zero	2851290cb163aec655f1b772c0d53e315176298e	revert	result		
+hah23255/adb-android-control	2c882ed878f7873eab987b40af762990917ac656	blamed	result	no	the later commit formats the code
+hail-is/hail	97e7833f028907fc772bcc09408b13d026072f3b	blamed	other		
+hail-is/hail	bf3c9da2bc89d2128e0b633fce00d5f8e37b9008	blamed	elsewhere	yes	the new check named in its callers
+HandyHat/ha-hildebrandglow-dcc	034374ef8fc6770306fa95de79543d9f230a0e85	blamed	elsewhere	no	the later commit formats the code
+HandyHat/ha-hildebrandglow-dcc	ebb226b02d88d561bc63cc6f88c2200f84a8837b	blamed	result	no	the later commit formats the code
+Hashevolution/James-RAG-Evol	6deca662bdefe5f712902263a37c6f076fe0b2ea	blamed	result		
+HEInventions/docnado	365477864c0205555ca22213c7a85cec57c47e04	revert	outside		
+horovod/horovod	3efc229a8d12c250ea4a3493dc01aa8241a10899	revert	outside		
+horovod/horovod	b2c00602c584fb5a3b41a85f0393e2b7677ae067	revert	error		
+huggingface/dataset-viewer	e42783bdd2839129570377be16adbd55a18c2f72	revert	other		
+huggingface/dataset-viewer	f47c4a7d14a74bb698c0b304b773e07c10ed4eea	revert	new		
+huggingface/text-generation-inference	2d56f106a60c7b698705494e7539f8a7e4c85dd9	revert	error		
+hydrogram/hydrogram	b517204435719fa5e513d75ee86d7c928ca7ee14	revert	outside		
+Hyundai-Kia-Connect/hyundai_kia_connect_api	866408d4e42841ecaf58eabe578a6c2d0b165408	blamed	other		
+Hyundai-Kia-Connect/hyundai_kia_connect_api	ce4b0da6db1421954b369451cce05146dac613fc	blamed	result	yes	named
+Hyundai-Kia-Connect/kia_uvo	b2f925aad2b03e14e42c4f63d924ae2a6459ff35	revert	error		
+ibis-project/ibis	0ff595ea70748e13ac5f3f3fed0fe8eece208cb7	revert	error		
+ibis-project/ibis	feeb8ae0924432e083b6eb8a239cd74b52b18b68	blamed	outside	yes	outside code used differently
+ifm-ai/xllm	d9f3ab87e6ed9a39db18b35ee27a13c62b68b487	revert	error		
+IMAP-Science-Operations-Center/imap_processing	cdfd0aeddc390c0129b1cf75f97176126597f305	revert	error		
+IMAP-Science-Operations-Center/imap_processing	e0016b3a9effe5b55ef2da0f7e34c631da2f908e	revert	outside		
+IMAP-Science-Operations-Center/sds-data-manager	7774ceb8e032aeefd122bd8fb26f979cf7c11b9c	revert	elsewhere		
+imatza-rh/mcp-zuul	3d008b5ad67e0e9ad4fc69edbeca915a549a4783	blamed	same	yes	texts read as dates not made
+indico/indico	9fbfe7f9d38041173fd838162e75c201e2e09a7c	blamed	same	yes	every case the same
+infobloxopen/infoblox-client	e96059a4c0ca2c8bab08b74dc565a0f6c1d45ebd	revert	result		
+IntelPython/sdc	e3f53bcdd6edc4920e7cfea0cac93d4673ae8808	revert	error		
+InternetHealthReport/internet-yellow-pages	6e8630711b966ccaaa8cdeabc66c18e9719a976c	blamed	elsewhere		
+InternetHealthReport/internet-yellow-pages	e17467454ffd114fb28d0a8901eedb01575fda6f	blamed	elsewhere		
+InternLM/lmdeploy	e4f36542a044d591ce2536266eb2254d4d89e087	blamed	outside	yes	an option without effect; outside code used differently
+InternLM/lmdeploy	fe86170963409424883474f673e7c8b49479f572	revert	result		
+iprak/winix	6884ca626d6579393b5386ca2a572c793dbc80e7	revert	other		
+IR0NBYTE/Jadart	7718d9ae64e418ae5448d41b8b5e5c5355378025	revert	result		
+jbms/beancount-import	d811ca084955fa26f1486a7cb1530ca1402a9d4e	blamed	other		
+jejellyroll-fr/fpdb-3	06821c548ae213f65b4e13b548ccd60a31e2de95	blamed	other		
+jeremylongshore/tons-of-skills-marketplace	4801da6b43dfc3338e17031cdcbe458c3d45ff11	blamed	error	yes	named exactly: a name used before it is set
+jettify/pytorch-optimizer	4bb5e4bb5dcbec5bc6c77ae8333ea4412ddea3e2	revert	other		
+jiazhenz026/SciStudio	a63eced47e970e2abb96688b1c1ef406c539bb47	revert	result		
+jieter/django-tables2	c8c403793f6825c7b424d1c1674ee9f38bbe8c2f	revert	error		
+jina-ai/clip-as-service	4fe5a1b1dc9672be98638ba57023936b5ed69a6c	revert	error		
+jmbannon/ytdl-sub	60cdbad8c7cbbba51ebfead3c6c59abbce6f7341	revert	result		
+jmbannon/ytdl-sub	a970fb9d0627cb1e550c6b966b2a8b548fc8b411	revert	outside		
+jmcollin78/versatile_thermostat	b7347f20764e65a45c50f90645fe405fe9238e39	revert	elsewhere		
+jmcollin78/versatile_thermostat	ffb348069efc4a5d954e778b45f8a9a6e9f7e947	revert	result		
+jobovy/galpy	34fc47ac75d87fa91b6bc1d1cb58257f61c65d8f		no later commit		
+joonan-lab/cwas	193ccba5f20b1ad0897d8f1f52f83c1528038fed		no later commit		
+jumpstarter-dev/jumpstarter	ea2d51aab344b51af753fbff92a425508e520bb9	blamed	other		
+jupytext/jupytext	3b47cdeb38939634a8fc7542f0296ce6bfadd9c3	revert	result		
+Kangkangnice/epic7-arky-assistant	ab44d1e4950eed2b3cd925bf3a239e696182b30e	blamed	other		
+KCNyu/clawock	69208d3e59ae3a743bf440c5f372684190d82323	blamed	result	no	the later commit goes on with the feature
+KCNyu/clawock	8031a40e6b27ac415fcaa6230af83abe8989566f	blamed	error		
+kokabsc/gwkokab	3fd14d1f77c600c0bad5efa5846bbff45d81f108	revert	elsewhere		
+kornia/kornia	78432080d3653dea4afe379303a474fe1d948e82	blamed	other		
+kornia/kornia	c61dad2bbfe4afc8503fe131c674518da31e8d11	blamed	other		
+kospex/kospex	761795c2b05a1b3a4cadd0755d286a7f37c693d0	blamed	other		
+krau/kmua-bot	1cee703e6e6204e4df5286f402245c6ec22e6171	revert	outside		
+lacclab/scanpath-studio	4b0a0fdfd4dd5fe06bef2f7a755cf9d2734f59b6	revert	error		
+langchain-ai/deepagents	681e184e69c0e70514a68b1b9417fe53ea33d76f	revert	error		
+leocder07/spectra	f36fd2b261fa85a42dc1dbf7ffa627241deb44e9		no later commit		
+Lexonight1/thermalright-trcc-linux	485cef52dd456f681d4d961016281a7b5dd8fa59	blamed	other		
+Lexonight1/thermalright-trcc-linux	771ed92a08049c38b24b09159ce7472d4b145788	revert	elsewhere		
+Lightning-AI/litgpt	54ec15375f87f501aaa33246165ebaa03f4fedac	revert	outside		
+Lightning-Universe/lightning-bolts	3a5b5bde05407898784c6d4dafa26bad84815475	revert	error		
+liquidinvestigations/hoover-search	3c22ec640b8bc4f8912d896c1a865fd81d2291a9	revert	outside		
+littlebearapps/untether	fb517084731307cbb110b234c4fee375d1deb8e1	blamed	other		
+localstack/localstack	2c35ba9bedfae2fe6597a3b4a47a4bf510d0edfb	revert	elsewhere		
+localstack/localstack	94f9ddf07d72c9d8a200c26150a3967481698fb6	revert	elsewhere		
+lux-org/lux	1f61d76cc90b8e4c1818b019b52213d7cdcea030		no later commit		
+marketcalls/openalgo	f5451babcb828d59205798591d463d4504ec0384	blamed	result	no	the later commit goes on with the feature
+martinarva/dynamic_energy_cost	1c96809c45e3ef4d558d81b563ab3aa577af246a	blamed	other		
+massive-com/client-python	7cb520843437dea4804e10dcb5457ab21c40f847	revert	outside		
+matplotlib/matplotlib	2329fd4720688dd608b7a03af1659c67f0449a1d	blamed	other		
+matrix-nio/matrix-nio	d5fea6cf66c1a92e9fcc9ac166a812be731e07d9	revert	outside		
+mcp-hangar/mcp-hangar	db307636685604fcdeb6a647ed9c254a3644eb46	blamed	elsewhere	no	the later commit is a feature
+meltano/meltano	063922a6a8299f3dae6fb923766c9eae61646a8f	blamed	elsewhere	yes	class with a metaclass not run
+meltano/meltano	f3fa5b45075261ec32e770bc9e4454d23dbb932c	blamed	outside	yes	only slower; outside code used differently
+memtomem/memtomem	37aa52a12a709607b1bc82fd53d8d848787b432e	blamed	result	yes	result differs
+memtomem/memtomem	f7006c8b2d9c7bebb8d6588407cd083adcba737d	blamed	other		
+meta-pytorch/torchx	1e51b5931bc0410a8d4273f6270cd99647f942b1	blamed	other		
+meta-pytorch/torchx	a1dcec58f1d717003b3803d258c18055234c74b7	revert	error		
+michplunkett/ucpd-incident-scraper	cc1f211f773d4b08eeb23dd28a617073eaa8c7d4	revert	result		
+microsoft/azure-quantum-python	44301d808233b855429196612f1278397d7a73e5	revert	other		
+microsoft/dbt-fabricspark	dc748f8273ab94f236128af91f64c9bf58b9a9d2	blamed	other		
+microsoft/InnerEye-DeepLearning	01c31ed0e50e7836120cf25b4b30cd10c86c236c	blamed	elsewhere	yes	new function; only other functions named
+microsoft/promptflow	240865f4b2c1e67049b0df36beafe8317ee4fbe6	revert	outside		
+microsoft/promptflow	9af98e8d0877cae7f8be36cf0ded3c0df3277bbd	revert	error		
+ministackorg/ministack	12ce8d14c59a9c0dacb15958a9100dc37b698ec9	blamed	elsewhere	yes	new function; only other functions named
+mir-dataset-loaders/mirdata	ab84b06122a5e05334b9fdc002c74b8a80f008f4	revert	new		
+mlc-ai/mlc-llm	e9a4a0bf719a7c4fd42b438cf9e159a1e8d72590	revert	error		
+mlc-ai/mlc-llm	f57c9c9ccd80d9afb21928a561cf0feb4565e2f0	blamed	result	yes	named: another way through the function
+modelscope/FunASR	1367973f9818d8e15c7bf52ad6ffba4ddb6ac2b2	revert	result		
+modelscope/FunASR	c1e365fea09aafda387cac12fdff43d28c598979	blamed	outside	yes	named as a different use of code outside
+modin-project/modin	4c2332c52454b6638b1064dc8dd42aee7d8a3386	blamed	unknown	yes	every case unknown
+modin-project/modin	6fa14eeae50c19d761831a79c6691c3fc49b40e1	blamed	elsewhere	yes	every case the same; an error named elsewhere
+modmail-dev/Modmail	4222da3c0112c9fba3264985de00e73b7dc57e94	revert	outside		
+morganstanley/testplan	c3e5747cb4bcf633a35d6591a1b0503b64a89d1e	revert	outside		
+mozilla-ai/otari	1ca6ac4951decdbbd5f2eced5227d36981e0bb7b	blamed	other		
+mozilla-ai/otari	6b34b02cc8240376ee838e30d562bfe9b86d03d7	blamed	same	no	a feature that touches the same function
+mozilla/MozDef	06b9dd1a731d4fabb1add0c954afbac0849f874a	revert	outside		
+mozilla/MozDef	f246cc35261cd9c5dcea7a998361531c1786aa98	revert	outside		
+mozilla/telemetry-airflow	2125323a97ecc4eb36994ffded25a6bcf8b24ef6	revert	other		
+mozilla/telemetry-airflow	96356adb22df438166d8e7ceab1d4e692e593e42	revert	result		
+mtgjson/mtgsqlive	2c2e51ddd3c43313b9891022250270ec04256264	revert	result		
+nandinigoyaldev/Open-Source-Contribution-Atelier	f99ce464cbb042c2037237ecce0725ad155692ea	revert	outside		
+nanome-ai/nanome-lib	a1f8a4c6ca3473639178fc4dbdb6b5b2220fd274	revert	outside		
+nextcord/nextcord	396513d20f35877718a3d8c2bfb4c077a7a2e8b8	revert	result		
+nextcord/nextcord	cdfb193a07fef31a3eb7003bebd67acc2a5cfa75	revert	result		
+nfstream/nfstream	22cd21355090650adbf7544c312f4c7c243852a0	revert	not run		
+nfstream/nfstream	b1b2ee87e2fff2820266b794d3a7aeb938b837d1	revert	not run		
+NiklasRosenstein/pydoc-markdown	7fa3d5b14338efbaa4c66b9cddef453494a797ce	blamed	result	yes	named
+NNPDF/nnpdf	5ef51cd98a6001122470827939bdd3dc000b36ff	blamed	outside	yes	named (another call of outside code)
+NOAA-OWP/hydrotools	5b71e06308888cc898e3a93cd5d87f6790531be2	revert	new		
+NOAA-OWP/hydrotools	705cec566df6da8c341dae5c7a11020b416c3973	revert	other		
+NVIDIA-NeMo/Curator	b852ef7a85a75950c6980791f80745424ec07d0b	revert	same		
+NVIDIA-NeMo/Curator	c4805aee4c244f7ec060c53cdeea0fcc060e4ebe	revert	error		
+okken/pytest-check	c7920de8ff645c8fcc53abe96274a491e26418af	revert	outside		
+OpenCTI-Platform/client-python	14531e6167d13da64153d7926b3727623b6610e8	revert	result		
+openonion/connectonion	6863e4531b2ef7fe1bee0de62b8eba641e853a3c	blamed	other		
+openscientist-io/openscientist	ecccf8ab6bc9334117353df496fd2f3ee34bcd2b	revert	new		
+openstax/openstax-cms	3a52cb9be3f3d5180f9791c73765250499aec56a	revert	elsewhere		
+openstax/openstax-cms	4a8945c053f953f55949cc24b13734e228b923f6	revert	other		
+openSUSE/obs-service-tar_scm	52e38b63573a58a02c5b2df80e84fbb3c8775270	revert	result		
+opsdroid/opsdroid	fb36f5c3150e854f0ab852f19eb1a4160ae05c6c	revert	outside		
+oshied/directord	91618aad6b2e51006b4de239f7a1f69bffec65e2	revert	outside		
+otsaloma/dataiter	7bb5a571a719034e3a8863f096dea729e04c7d5d	blamed	elsewhere	yes	class with __getattribute__ not run
+oxsecurity/megalinter	0c8eebfd23b6f5cb969c5aba115ab5d582a6b127	revert	result		
+paireks/dotbim-blender	085c5a733168b2c5fa87613ad75a04e635d3977a	blamed	new	yes	new function; a limit of outside code
+pandas-dev/pandas	9dcce6330f22f48e51fc3f8301d23b6c3e784f6a	revert	elsewhere		
+pandas-dev/pandas	b0ffccd489badea508d0a83431f1aea019e294b7	revert	outside		
+panther-labs/panther-analysis	28e3bd779501a26ce9c88382140c2754bd34622b	revert	new		
+panther-labs/panther-analysis	d64f697add4079fce0551ac680a05a3476346d13	revert	result		
+pantsbuild/pants	5cb1a91e32030a87c7aff1a6ea9a646c5470597f	blamed	elsewhere	no	a refactoring that names the pull request
+pantsbuild/pants	785b8f2119631cfab2c73347e486709936f0aa9e	blamed	outside	yes	outside code used differently
+pbrissaud/suivi-bourse	341885ea989c27f273ee8128528ea827a1ff4a0a	revert	new		
+PDFMathTranslate/PDFMathTranslate	860f4bc59ea551d5beaaf563b47c54a4685f5cf9	revert	result		
+PegaProx/project-pegaprox	c953132f2c2d4f25845344aa3875c5fc01e09d86	blamed	same	yes	changed lines not run
+PennyLaneAI/pennylane	e0b21748136c69e924be7d776c2588f47508f0b1	revert	outside		
+PennyLaneAI/pennylane	ff11d0a0611953776f9ab183d1582c4b63fdb708	blamed	other		
+perrette/papers	1b28026b7095b191595ce77ef331abce3e036fba	blamed	result	no	an argument given back years later; result differs
+pgrls/pgrls	322b3da50522f94043ddde24b32fcb682293e0d1	blamed	other		
+PhasesResearchLab/ESPEI	3463ea7282a2822599f2a6a8151574ae979ca63d	blamed	outside		
+PhasesResearchLab/ESPEI	80179160d3aa830449e4bd5e7ead5c8222046834	blamed	result	yes	named
+pineforge-4pass/pineforge-codegen-oss	8d1b254e4868a7869dd9da8b4fee2d922445b414	revert	error		
+pipefunc/pipefunc	d5d326de5277e267a478fe28cfa47e2efd192b3b	blamed	elsewhere	yes	parameters changed: not run
+pipefunc/pipefunc	f1956524809a0eb3f74d8af01fe3f017c8b7f5e5	revert	outside		
+PnX-SI/GeoNature	f295a1f99c600a6067ecd65ef1a7039a3dbcc39b	blamed	error		
+pozar87/apts	84365e596dfd5fd377a62ec0bb4656950f7b89e4	revert	result		
+prefeitura-rio/pipelines	4ebc2dad8d0a4e5d82d523d9dc674463b29b8ae0	revert	new		
+prefeitura-rio/pipelines	bb5092736245ac3a3a4695fbc2a3c3ba284154c9	revert	error		
+pretix/pretix	b638c009523dc687e053fe0cca71e1657961f22b	blamed	other		
+pretix/pretix	ff4d3cd403fb64a2359671004b6572e4a83932ff	revert	result		
+protoLabsAI/protoAgent	83e4a3f49cbf72583353d988773e71e3cfa1890b	blamed	other		
+purduesigbots/pros-cli	62ee4b8a3da8a190c2249f6a461f7897f22a5cd3	revert	result		
+pwndbg/pwndbg	16c75e6c24f1343496ae00e6a6ada559fbfc5883	revert	result		
+pwndbg/pwndbg	7ed76041b9cdc7e58a6a62be82a827d17135df8c	revert	new		
+pycalphad/pycalphad	f10fd8a390e0dc22a545f65a947a49bfe700e951	blamed	other		
+pyodide/pyodide-build	8c92fb9c7c486f3add2db65ab5f73aa4075efd98	revert	result		
+pyodide/pyodide-build	b82b7e60550d0ac3303c0d4d61b7d19784bc23ed	revert	result		
+pyouroboros/ouroboros	99d459de646fe4315404f5cdfee19605cc56222d	revert	result		
+python-discord/bot	c1c51e409a0c2a8aa010f9358eb83e059abe9580	revert	outside		
+python-discord/bot	dd22088a0e709d4f1f612591e7c3c93364c84441	blamed	outside	yes	outside code used differently
+pytorch/executorch	5ef276786635b579faa60b38c8556ce712d209c5	revert	outside		
+pytorch/executorch	d1c0b0d6bfa676b21435a8c5e24bc72709fb50dc	revert	outside		
+pytorch/rl	235a1ac1ceecd9985dc1fa7f7b5bdba404ad5ab0	revert	error		
+pytorch/rl	7c2889563ad29129d32c8caaa762b7303a33ce45	revert	elsewhere		
+Q00/ouroboros	833ce57fade9c824d65fa77e8112970d99145db3	blamed	other		
+qgis-deployment/qgis-deployment-toolbelt-cli	5fd63eccc40852e2e565373de093dfd675716d99	blamed	other		
+qgis-deployment/qgis-deployment-toolbelt-cli	baafaa019fa9c5b4420c8657afd984328823cbd3	blamed	other		
+qodo-ai/qodo-cover	10aac9e5d83aaed93aa203b693ff4b668d1fb3d8	revert	error		
+qodo-ai/qodo-cover	f46980fd9ff64420708753cd9c8545842242ce4f	revert	error		
+quantumlib/Qualtran	252639d594bad818ea10df0ebd1857c5f7a320e8	blamed	other		
+quantumlib/Qualtran	29a86bb731a1f44cba57493922b23b7f96321aca	blamed	elsewhere	yes	only slower; the cases are the same, as they should be
+QuEraComputing/bloqade-analog	22dd0d24397e922ff48f17523e95d25e6400ecd4	blamed	other		
+QuEraComputing/bloqade-analog	ce1cb3515e3c508a8b21ed1306bc133fa7756012	revert	error		
+quora/pyanalyze	b3d2824f7ce9c6ca3ff6cb58f6f7f7c8ecacb2d3	revert	result		
+ralforion/orionbelt-semantic-layer	418a1ac5333ceaf0792a86fbe3ec14ef245614e0	blamed	outside	yes	named: what is given to outside code differs
+rapiddweller/datamimic	a1d0f5b138b1ad46f788d704dbe88b7987a0fc02	blamed	result	yes	named: the changed except clause runs
+razzant/ouroboros	12d9963f8dcfa8178c5970fcbd2075783967b157	blamed	no report	yes	no report: memory
+RDFLib/rdflib	b74c6574fd982b410aed1aa43853eed37504bf15	revert	outside		
+ResponsiblyAI/responsibly	bef7289aa80ce88c9f551fbb74ac22eddecabe8b	revert	error		
+rmusser01/tldw_chatbook	73a3733fffb85ad0bfc9d4ea4109d76f1fc49d93	blamed	outside	yes	no report: memory
+RoboFinSystems/robosystems	3e5a3131a144b43c2a9217cc2b563aed6432106c	revert	result		
+robotframework/robotframework	b72a399a33b241161597c5a3c55091d5707526bf	blamed	error	yes	named: another error for an empty name
+rpatrik96/bibtexupdater	229fad0040d2e434f85ce36d373f7dbc42e512a3	blamed	result	yes	only slower: logins wait for each other
+run-house/kubetorch	0cb005c0306e55ff5efa6c808512aa6db1f2a6df	revert	result		
+scdl-org/scdl	a95b8d61ae3455d591193b58cd78b1a03aaa8512	revert	error		
+Sceptre/sceptre	5c0ab398b3a634336ce9dbd234b3d4b7d288ae8c	blamed	result		
+Sceptre/sceptre	bc828dc70a9e970f5294d7eb76f6a259dfc47bf7	revert	error		
+scidsg/hushline	15af56449721a7c92c3e48ca08961eb23bbbbd89	revert	result		
+scidsg/hushline	ef353416a6e8d85274fbdae287c77a9e8f760c31	revert	elsewhere		
+ScienciaLAB/streamlit-pdf-viewer	51e2ba3a4cea40a65835ef41b5b2176d6d4c6e8f	revert	same		
+scverse/pertpy	1992a2b1a81e3c11207ae0c9f3837d6238ab2434	blamed	other		
+Seagate/cortx-test	6513b992b0c9a84859cf6c827231a33045825432	revert	same		
+sergeeey/Claude-cod-top-2026	f737cb350c6d7350f073372a9bdc6248b05a840b	blamed	other		
+seriaati/shenhe_bot	6953ea33332365bbe42f25b16f28d0990443761a	revert	error		
+shuaigroup/Renormalizer	254b9819d0e9124736d9c1681de0ec7bc60792bb	blamed	outside	yes	named: another tolerance is given to outside code
+skypilot-org/skypilot	2d8f9384949048cd3b45e727bb618ec462533f25	revert	outside		
+skypilot-org/skypilot	f7f7936b2aec43d4b8f31805d95de4499db606ab	revert	result		
+slidoapp/dbt-superset-lineage	d65823c428b23851142a4a275adbda53ac6a9772	revert	outside		
+slowkow/harmonypy	9556f8c6b533a10382b5d96296ac42b20b1cad55	blamed	error	yes	named as a likely error: an attribute never set
+snowflakedb/snowflake-connector-python	586abdc1890820b10c374174cf1359b3e73d8158	revert	outside		
+snowflakedb/snowflake-connector-python	6398696a03f3a13b0ee0f2d140988f2b146423eb	revert	result		
+snowflakedb/snowpark-python	0f89c0526b1a484d4a869ab5cc93f8210687287f	blamed	other		
+snowflakedb/snowpark-python	549a17c1e0a5134602bbb9150349957f03609b0e	revert	result		
+sotetsuk/pgx	24dc18b9c34ac11029d97d16f8b2aa03ea1149e8	revert	outside		
+spectrochempy/spectrochempy	2eef56a3f005b6d2c383f2e3c64a0a0e347db82a	blamed	other		
+spectrochempy/spectrochempy	c34fcc799328dfb72a9b99cb3cb7031164e5024a	blamed	outside	no	more history kept later
+spesmilo/electrum	05226437bff20b78bcbaafbd7ab50fd01b4a6d7d	blamed	elsewhere	yes	not run: the time of the exploration was over
+spesmilo/electrum	28dc1928a0cd3a2bfa8fa1f15fc5a6fcdf5112b3	blamed	error	yes	named: AssertionError for what was accepted
+sphinx-doc/sphinx	5d13215b58f93c6be8255ef2e3e20836508c7d47	revert	result		
+stbenjam/skillsaw	05979d8ff85a7065bc8a970b72a560d5b01bca40	revert	result		
+streamlit/streamlit	3c69953871488025d4903a7375f9fb4797c62403	blamed	other		
+streamlit/streamlit	98258bf6e0f590d8fd9acd284a9c8ae05ba7fc04	revert	result		
+superdesk/superdesk-core	141583d62d79cd6876cdab9ac4fb9b0df38da185	revert	outside		
+superdesk/superdesk-core	49ea161c4e92c0724be530efdf484d9065517de8	revert	error		
+sususweet/midea_auto_cloud	a62087aee4124dd8c30bf62ff08adc64bb43efc5	revert	result		
+svthalia/concrexit	8cdcecda2957f1a92c0199374540a066c88b26fc	blamed	elsewhere	yes	parameters changed: not run
+svthalia/concrexit	e3bc4972a8fd85fd9034fa3453f96350c10b6c03	blamed	new	yes	new code run; an item that is None not tried
+syrupy-project/syrupy	64173a7b10c4939be4c1e1908e0e7d5712b9d670	revert	not run		
+tabsdata/tabsdata	99e4fd53d34d03bc1d0a178b867f5efd279e5d90	blamed	other		
+TakeLab/spacy-udpipe	f6cd30abb5cd2111a774027c28524134eb43ae3e	revert	result		
+taoshidev/vanta-network	7d036e60c3ea557818ec93fb33886f4e6943a84f	revert	error		
+tatopenn-cell/Dense-Armor	b2487de7453900eb56a50ba036415892e1a5cc92	blamed	other		
+tcgoetz/GarminDB	0435847b74329c956080c88be86e9d6893906718	revert	result		
+TeamGraphix/graphix	0206d747a85c1c785c17e6c9158af1a89ba5459a	blamed	other		
+TeamGraphix/graphix	a07197ae2097403ae0b2d62108b46ef7659a4331	blamed	other		
+teemtee/fmf	f00dacc1fe5c37aed438568981a92edcd4440083		no later commit		
+teemtee/tmt	aeca52bfe525bfa3d7514dbab20193196b354645		no later commit		
+teemtee/tmt	d8a6af43e3f47a43f726b28c339629ef6eae16d9	blamed	unknown	yes	every case unknown
+tekumara/fakesnow	e8012e39da96a91349b29e110c373e70c788dd17	blamed	elsewhere	no	a later feature
+Tencent/AngelSlim	86479dbace65880af080679c9b422dba9c19c479	blamed	other		
+tensorflow/addons	706e22f8a8818873a01fd009f7420f61b7132a4f	revert	not run		
+theislab/DRVI	5794bcb98b84f4aca78b472f9b828d565801fa0a	revert	error		
+timescale/tiger-agents-for-work	bf68e4b0954769907b2808d7729cdf4edf1e1d6a	revert	elsewhere		
+tmux-python/tmuxp	129300d8d7d84cb7edcac7842ab333b045bcb093	blamed	other		
+trailofbits/manticore	65c89302d7bd3f672f9ad1ee2c98c8cc811a82b3	revert	result		
+TransformerOptimus/SuperAGI	e15831e7ba604f7753c5417105ff1a2b22ed2f9e	revert	other		
+tushar5526/sarthi	be08d71490f7484755466af551164dcc3204f72b	revert	error		
+TyrusRC/praetor	9a807c5bd95ce2727800f3ab59db4cb439c50c0c		no later commit		
+ultralytics/mkdocs	3cdfd50f6cc7c004fe311d87947d03e09c858ece	blamed	other		
+unicef-drp/GeoSight-OS	516c4db786d48336f35694f975758ccb4cd7b204	blamed	other		
+unionai-oss/pandera	ae2ae88d6299272595b5d3a64d916f1ac8a8c338	revert	error		
+vas3k/vas3k.club	77b1dea606af1f58d9a4d57c48b85d515d7b1504	revert	outside		
+vas3k/vas3k.club	a0cbf709842c517947957970c5f0790bb59c4535	revert	new		
+vimalloc/flask-jwt-extended	cb988e1a777ae69a5e9c7906969dab8f15bfc5b9	blamed	result	yes	named: a header without a token is accepted
+vnpy/vnpy	a9a1fbcb8c568069aea2e8209ba88112871a1b66	revert	result		
+voila-dashboards/voila	0b013b4dd9969a97071945acc2d025a57f00f5ab	revert	outside		
+vyperlang/vyper	6843e7915729f3a3ea0d8c765dffa52033f5818e	blamed	elsewhere	yes	imports not followed deeper: every case fails or is unknown
+vyperlang/vyper	a06f7df76fc071250e92a614b7608bdb4047577a	blamed	outside	yes	named: an empty value is made another way
+wscott/fplan	7f09ad8c17cf255a28b07b850a9173cb0cc4300c	revert	outside		
+xixugi/eunhamirror	66ecc6fd0877871f06c3d0f3708f9421f1cc369b	revert	outside		
+xorq-labs/xorq	1a9809e19103c7587ef77dcd59dc89deaac5696f	blamed	elsewhere	no	a later tidying
+xorq-labs/xorq	a8a17f9077a1fb4430877528ac43dddc182f1593	blamed	elsewhere	yes	type of an input not modelled; the other function fails or is unknown
+xsolla/xsolla-ai-kit	4126ae075277cc68177ce2074ebbf28fbb404792		no later commit		
+XTM-One-Platform/xtm-one	451c088434359f9b6934f38739da46c4d41385bb	revert	no report		
+XTM-One-Platform/xtm-one	78c250695f463756bcac312139d7c1d1d1bd091a	revert	no report		
+yandex/ch-backup	1f7f8c89c90a45e8f0c49232f92a0971cf1621ae	revert	result		
+yandex/ch-backup	b13db95d4af91b789b2d3f4f08040654e5b1ea45	revert	result		
+Yelp/Tron	10353457221d11f2a587c665bae05b16f3cba447	revert	outside		
+Yelp/Tron	33ad2a1657aeea61f899380dada42825e137083b	revert	outside		
+yeongseon/azure-functions-openapi-python	a5a9852330a035d8442d86c4df999493ca91e565	blamed	other		
+ypollak2/llm-router	f5b1a7647d6562af7737e69581858ec878c5a026	blamed	other		
+ytdl-patched/ytdl-patched	0852947fcc32a423f048d8eec40ad4d318993554	blamed	error	yes	named as a likely error: an attribute that does not exist
+ytdl-patched/ytdl-patched	cd7c66cf014b3a5c3f7482dbcdda3343338f8d7c	blamed	elsewhere	yes	a comma left out in a list: the function has a new name and runs alone
+ZelinZhou-THU/stem-tutor-agent	7ac06aefb8fec4b580903d08b38f0866438d55da		no later commit		
+zenml-io/zenml	260d2df33043eeffe758a95135c244f25c7ede6e	revert	error		
+zenml-io/zenml	e93c687f3fb61823446b0e044ca43df35e9f49c3	revert	result		
+Zhonghao1995/agentic-swmm-workflow	cff4187e051cba713b4d8c3f716aebcceb074778	blamed	elsewhere	yes	the line with the call not run
+zigpy/zigpy-znp	469f5900e1b58191233d76ad317a750fb6dbaa3c	blamed	other		

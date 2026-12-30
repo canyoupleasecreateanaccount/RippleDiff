@@ -1,0 +1,115 @@
+A decorator that keeps what the annotations of a function name: another
+annotation changes what is kept.
+=== base m.py
+from typing import get_type_hints
+
+
+class Goal:
+    pass
+
+
+class Lint(Goal):
+    pass
+
+
+class Report:
+    pass
+
+
+RULES = {}
+
+
+def rule(func):
+    hints = get_type_hints(func)
+    result = hints.get("return")
+    if not isinstance(result, type):
+        raise TypeError(func.__name__)
+    RULES[func.__name__] = (result, [k for k in hints if k != "return"])
+    return func
+
+
+@rule
+def lint(files: int) -> Lint:
+    return Lint()
+
+
+@rule
+def report(files: int) -> Report:
+    return Report()
+
+
+def is_goal(name: str):
+    if name not in RULES:
+        return None
+    return issubclass(RULES[name][0], Goal)
+
+
+def inputs(name: str):
+    return RULES[name][1] if name in RULES else []
+
+
+def result_of_report():
+    return report.__annotations__["return"].__name__
+
+
+def result_of_lint():
+    return lint.__annotations__["return"].__name__
+=== head m.py
+from typing import get_type_hints
+
+
+class Goal:
+    pass
+
+
+class Lint(Goal):
+    pass
+
+
+class Report:
+    pass
+
+
+RULES = {}
+
+
+def rule(func):
+    hints = get_type_hints(func)
+    result = hints.get("return")
+    if not isinstance(result, type):
+        raise TypeError(func.__name__)
+    RULES[func.__name__] = (result, [k for k in hints if k != "return"])
+    return func
+
+
+@rule
+def lint(files: int) -> Lint:
+    return Lint()
+
+
+@rule
+def report(files: int) -> Lint:
+    return Lint()
+
+
+def is_goal(name: str):
+    if name not in RULES:
+        return None
+    return issubclass(RULES[name][0], Goal)
+
+
+def inputs(name: str):
+    return RULES[name][1] if name in RULES else []
+
+
+def result_of_report():
+    return report.__annotations__["return"].__name__
+
+
+def result_of_lint():
+    return lint.__annotations__["return"].__name__
+=== expect
+m.is_goal: not_explored
+m.inputs: not_explored
+m.result_of_report: output_changed
+m.result_of_lint: not_explored

@@ -716,10 +716,21 @@ than the dispatcher's.
 Functions have attributes: `f.calls = 0` set by the module, by a decorator
 or by the function itself, `f.__name__`, `__qualname__`, `__module__`,
 `__doc__`, `__defaults__`, `__dict__`, `__wrapped__` and, of `f.__code__`,
-`co_varnames`, `co_argcount`, `co_flags` and `co_name`. Reading one that
+`co_varnames`, `co_argcount`, `co_flags` and `co_name`; `co_firstlineno`
+and `co_filename` are values from outside, and the code of a function is
+equal to itself. Reading one that
 nothing sets is an `AttributeError`; that is only said when the analyzed
 code sets no attribute of that name on a function the run cannot follow.
-`f.__annotations__` of an annotated function is UNKNOWN.
+
+`f.__annotations__` is a dict in the order Python has it, with the texts of
+annotations written as texts and of all annotations under
+`from __future__ import annotations`. `typing.get_type_hints(f)` and
+`get_type_hints(Class)` give the values these texts name, `NoneType` for
+`None`, the classes of a hierarchy together, and `Annotated` without its
+metadata unless `include_extras=True`. A name imported only under
+`if TYPE_CHECKING:` raises `NameError`, as in Python. `localns`, and
+annotations that other code writes while modules are imported, are not
+followed.
 
 Modules of the analyzed code are values (`token_module = block_token`,
 `token_module.add_token(t)`, `mod.__name__`, `mod.__file__`); assigning a module
@@ -1298,6 +1309,12 @@ what awaiting `c` gives (time is not modeled, so nothing times out), and
 `await asyncio.gather(c1, c2)` the list of their results, awaited one
 after another (noted: the coroutines do not interleave, so one that
 waits on another's progress is not modeled).
+`await` of an object runs the `__await__` of its class: as a coroutine when
+it is a generator, or the coroutine it hands on (`return
+self._run().__await__()`). What a `yield` in it hands to the code that runs
+the coroutine is compared as the arguments of an outside call are
+(`m.Get.__await__().send(...)`), and what it gives is a value from outside; a
+bare `yield` gives `None`.
 `async for` reads an async generator (an `async def` with `yield`), an
 object with `__aiter__` and `__anext__`, or a value from outside, also in
 comprehensions; `async for` over a list raises `TypeError`.

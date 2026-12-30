@@ -59,6 +59,12 @@ are in [PILOT.md](PILOT.md).
   outside, `datetime.time(...)`, `executor.submit(f, a_list)`.
 - `raise error_type(...)` with a class that is an input.
 
+- A changed annotation that a decorator keeps in a registry of the module
+  (`RULES[f.__name__] = get_type_hints(f)["return"]`): the functions that
+  read the registry are not brought into Explore.
+- `inspect.getsource(module)` of the analyzed code, which pants parses to
+  find its rules: such a function is UNKNOWN, as the texts differ.
+
 ## From the work on partial reports
 
 What keeps the reports of the hard pilot commits partial, and what a
@@ -278,7 +284,11 @@ Left:
 - Memory and time of the static phase: modelscope over 11 GB, 1Cat-vLLM
   and mlx-vlm over 13 GB with Explore, ludwig over 600 s. In 1.0.0 ids,
   labels and slots are shared texts: dagster (34 MB of Python) peaks at
-  3.1 GB instead of 5.2, ouroboros (72 MB) at 9 GB instead of over 12.
+  3.1 GB instead of 5.2, ouroboros (72 MB) at 10 GB instead of over 12.
+  From about 72 MB of Python on a run needs more than 600 s, or more than
+  12 GB: of the 443 known regressions of the corpus 5 end by time
+  (airflow, sentry, xtm-one, ouroboros) and 2 by memory (xtm-one,
+  azure-sdk-for-python with 591 MB).
   Of what is left, half are the nodes and links of the value flow of all
   functions, a quarter the syntax trees.
 

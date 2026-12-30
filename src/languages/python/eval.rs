@@ -27,6 +27,7 @@ use std::sync::RwLock;
 use ruff_python_ast::{self as ast, AnyNodeRef, Expr, Number, Operator, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange};
 
+mod any_item;
 mod asyncprim;
 mod attrs_classes;
 mod branches;
@@ -304,6 +305,42 @@ pub fn value_after_imports(
         None => Some(None),
         Some(v) => v.map(Some),
     }
+}
+
+/// The functions that decorators put around the function `symbol`, the
+/// outermost first, each with its variable that holds the next one; none
+/// when they are not known.
+pub fn wrappers_of(env: &dyn SimEnv, symbol: &str, limits: Limits) -> Vec<(String, String)> {
+    /// The way from `f` to the undecorated function.
+    fn within(f: &value::FuncVal, symbol: &str, depth: usize) -> Option<Vec<(String, String)>> {
+        if f.symbol == symbol {
+            return Some(Vec::new());
+        }
+        if depth > 8 {
+            return None;
+        }
+        f.captured.iter().find_map(|(name, v)| {
+            let Some(Value::Func(held)) = v else {
+                return None;
+            };
+            let mut way = within(held, symbol, depth + 1)?;
+            way.insert(0, (f.symbol.clone(), name.clone()));
+            Some(way)
+        })
+    }
+    let stubs = HashMap::default();
+    watch::reset();
+    value::begin_run();
+    let mut interp = Interp::new(env, &stubs, limits);
+    let found = match interp.has_decorators(symbol) {
+        true => match interp.decorated(symbol, 0) {
+            Ok(Ok(Value::Func(f))) => within(&f, symbol, 0),
+            _ => None,
+        },
+        false => None,
+    };
+    value::begin_run();
+    found.unwrap_or_default()
 }
 
 impl Interp<'_> {
@@ -1234,6 +1271,11 @@ pub struct Interp<'s> {
     /// The names in the `__dict__` of classes a metaclass gave other names
     /// than their bodies have.
     class_names: HashMap<String, Vec<String>>,
+    /// The `__slots__` metaclasses gave to classes whose bodies have none.
+    class_slots: HashMap<String, Vec<String>>,
+    /// The slots of the classes whose objects have no `__dict__`; `None` for
+    /// those that have one.
+    all_slots: HashMap<String, Option<std::rc::Rc<Vec<String>>>>,
     /// The attributes stored on each class, first ones first, and whether
     /// its metaclass did that while it made the class.
     names_stored: HashMap<String, Vec<(String, bool)>>,
@@ -2835,6 +2877,7 @@ impl<'s> Interp<'s> {
     /// `qualified` when it was written with a dot. None when it names
     /// nothing the run knows.
     fn symbol_value(&mut self, full: &str, qualified: bool, depth: usize) -> R<Option<Val>> {
+        self.fill_constant(full)?;
         // Assigned during this run (`global`, `module.attr = ...`).
         if self.module_state.contains_key(full) {
             let v = self.module_value(full, depth)?;
@@ -4484,6 +4527,8 @@ impl<'s> Interp<'s> {
             making: Vec::new(),
             set_order_paused: Vec::new(),
             class_names: Default::default(),
+            class_slots: Default::default(),
+            all_slots: Default::default(),
             names_stored: Default::default(),
             class_gone: Default::default(),
             aliased: HashMap::default(),
@@ -4940,6 +4985,13 @@ impl<'s> Interp<'s> {
         text
     }
 
+    /// Whether `class` or one of its bases has `__slots__`.
+    fn has_slots(&self, class: &str) -> bool {
+        self.snap.enums().class_binds(class, "__slots__")
+            || (self.snap.enums().line_of(class))
+                .is_some_and(|line| line.iter().any(|c| self.class_slots.contains_key(*c)))
+    }
+
     /// Whether `name` is one of the `__slots__` of the class of `o`.
     fn is_slot(&self, o: &value::Object, name: &str) -> bool {
         let enums = self.snap.enums();
@@ -4953,6 +5005,7 @@ impl<'s> Interp<'s> {
         enums.line_of(&o.class).is_some_and(|line| {
             line.iter().any(|c| {
                 enums.class_attr(c, "__slots__").is_some_and(listed)
+                    || (self.class_slots.get(*c)).is_some_and(|s| s.iter().any(|s| s == name))
                     || enums
                         .record_def(c)
                         .is_some_and(|d| d.slots && d.fields.iter().any(|f| f.name == name))
@@ -6409,6 +6462,11 @@ impl<'s> Interp<'s> {
         if self.snap.enums().record_def(c).is_some() && self.outside_base(c).is_none() {
             match attr {
                 "__dict__" => return self.class_dict(c, depth),
+                "__slots__" if let Some(slots) = self.class_slots.get(c) => {
+                    return Ok(Some(Value::tuple(
+                        slots.iter().map(|s| Value::str(s)).collect(),
+                    )));
+                }
                 "__init_subclass__" | "__subclasshook__" => {
                     let me = Value::Class(c.into());
                     return Ok(Some(builtin_func_of(&format!("object.{attr}"), Some(me))));
@@ -7075,6 +7133,10 @@ impl<'s> Interp<'s> {
     /// of the literals it is compared with), for each seed another way at a
     /// third of the questions.
     fn made_up_answer(&self, seed: u64, key: &str) -> bool {
+        // A variable of the environment that is set has a text.
+        if environ::text_of(key).is_some() {
+            return true;
+        }
         // A loop that asks the same about each new call (`while
         // page.has_next`) ends: past the calls that share an answer, the
         // other one is given.
@@ -7088,12 +7150,20 @@ impl<'s> Interp<'s> {
         {
             return !v.truthy();
         }
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        for b in key.bytes() {
-            hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        let by_chance = |of: &str| {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for b in of.bytes() {
+                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+            }
+            hash >> 32
+        };
+        // Settings read through one helper are all compared with the same
+        // words (`in ("yes", "true")`): most of them are none of those.
+        if let Some(name) = environ::compared_in(key) {
+            return by_chance(name).is_multiple_of(3) && by_chance(key).is_multiple_of(2);
         }
         let usual = !key.ends_with(" is None") && !key.contains(" == ");
-        usual != (hash >> 32).is_multiple_of(3)
+        usual != by_chance(key).is_multiple_of(3)
     }
 
     /// The answer to the same question about an earlier call at the same
@@ -7131,7 +7201,7 @@ impl<'s> Interp<'s> {
     fn answered_about(&mut self, about: &[String], key: String) {
         self.assumed();
         if self.way.is_some() {
-            self.on_way.used(&key);
+            self.on_way.used(&key, self.depth_now);
         }
         if !self.answered.iter().any(|(k, _)| *k == key) {
             self.answered.push((key, about.to_vec()));
@@ -7142,7 +7212,7 @@ impl<'s> Interp<'s> {
     fn stub_used(&mut self, callsite: &str, callee: &str, args: &[Val], kwargs: &[(String, Val)]) {
         self.assumed();
         if self.way.is_some() {
-            self.on_way.used(callee);
+            self.on_way.used(callee, self.depth_now);
         }
         let n = 1 + self
             .stub_calls
@@ -7922,21 +7992,26 @@ impl<'s> Interp<'s> {
         if !(value::needs_code(key) || d.borrow().iter().any(|(k, _)| value::needs_code(k))) {
             return None;
         }
+        let missing = |key: &Value| Abort::Raise {
+            exc: "KeyError".into(),
+            msg: key.to_string(),
+        };
+        let makes = matches!(
+            d.kind,
+            value::DictKind::Default(_) | value::DictKind::Counter
+        );
+        if !makes && let Some(found) = self.entry_of_many(d, key) {
+            return Some(match found {
+                Ok(Some(v)) => Ok(v),
+                Ok(None) => Err(missing(key)),
+                Err(flow) => self.flow(flow),
+            });
+        }
         Some(match self.dict_find(d, key) {
             Ok(Some(i)) => Ok(Some(d.borrow()[i].1.clone())),
             // A missing key is made by `collection_index`.
-            Ok(None)
-                if matches!(
-                    d.kind,
-                    value::DictKind::Default(_) | value::DictKind::Counter
-                ) =>
-            {
-                return None;
-            }
-            Ok(None) => Err(Abort::Raise {
-                exc: "KeyError".into(),
-                msg: key.to_string(),
-            }),
+            Ok(None) if makes => return None,
+            Ok(None) => Err(missing(key)),
             Err(flow) => self.flow(flow),
         })
     }
@@ -8012,7 +8087,11 @@ impl<'s> Interp<'s> {
     /// `d[k] = v`: a key from outside the analyzed code, or a key put next
     /// to one, is found as [`Interp::dict_find`] finds it (by questions).
     fn dict_store(&mut self, d: &std::rc::Rc<value::DictObj>, k: Value, v: Value) -> R<()> {
-        let found = match self.dict_find(d, &k) {
+        let found = match self.put_beside_many(d, &k) {
+            true => Ok(None),
+            false => self.dict_find(d, &k),
+        };
+        let found = match found {
             Ok(found) => found,
             Err(e) => {
                 self.must(e)?;
@@ -10101,12 +10180,15 @@ impl<'s> Interp<'s> {
 
     /// The attributes of an object of the analyzed code as `obj.__dict__`
     /// has them, in a dict of its own; `None` when not all are known.
-    fn own_dict(&self, owner: &Value) -> Option<Value> {
+    fn own_dict(&mut self, owner: &Value) -> Option<Value> {
         let Value::Object(o) = owner else {
             return None;
         };
         if o.attrs_are_items() {
             return Some(owner.clone());
+        }
+        if self.no_dict(o) {
+            return None;
         }
         let known = o.kind != value::ObjectKind::NamedTuple
             && !value::is_placeholder(&o.class)
@@ -10123,10 +10205,11 @@ impl<'s> Interp<'s> {
             return None;
         }
         let attrs = o.attrs.borrow();
+        let slots = self.has_slots(&o.class);
         Some(Value::dict(
             attrs
                 .iter()
-                .filter(|(k, _)| !value::is_hidden(k))
+                .filter(|(k, _)| !value::is_hidden(k) && !(slots && self.is_slot(o, k)))
                 .map(|(k, v)| (Value::str(k), v.clone()))
                 .collect(),
         ))
@@ -10496,6 +10579,20 @@ impl<'s> Interp<'s> {
     /// `obj.__dict__` or `vars(obj)` as a value: a copy of the attributes,
     /// where the function only reads it.
     fn dict_view(&mut self, f: &Frame<'s>, at: &Expr, owner: &Value, depth: usize) -> R<Val> {
+        if let Value::Object(o) = owner
+            && self.no_dict(o)
+        {
+            return Err(match at {
+                Expr::Attribute(_) => Abort::Raise {
+                    exc: "AttributeError".into(),
+                    msg: self.no_attribute(o, "__dict__"),
+                },
+                _ => Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg: "vars() argument must have __dict__ attribute".into(),
+                },
+            });
+        }
         let slots = match self.read_slots.get(&f.symbol) {
             Some(s) => s.clone(),
             None => {
@@ -10540,6 +10637,12 @@ impl<'s> Interp<'s> {
             "attribute .__dict__ of a {} is outside the simulation subset",
             owner.type_name()
         )))
+    }
+
+    /// Whether `o` has no `__dict__`: its class and all its bases have
+    /// `__slots__`.
+    fn no_dict(&mut self, o: &value::Object) -> bool {
+        o.kind == value::ObjectKind::Plain && self.slots_only(&o.class).is_some()
     }
 
     /// `owner.__dict__` of a value from outside the analyzed code, kept with
@@ -14496,6 +14599,9 @@ impl<'s> Interp<'s> {
                 }
                 None => {
                     let resolved = self.resolve_in(f, &[n.id.as_str()]);
+                    if let Some(full) = &resolved {
+                        self.fill_constant(full)?;
+                    }
                     if let Some(full) = &resolved
                         && self.module_state.contains_key(full)
                     {
@@ -15121,6 +15227,16 @@ impl<'s> Interp<'s> {
                                     }
                                 }
                                 ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if let Value::List(items) = r
+                                        && let Some(found) =
+                                            self.among_many(&items.borrow().clone(), l) =>
+                                {
+                                    match found {
+                                        Ok(at) => Flow::Value(Value::Bool(at.is_some())),
+                                        Err(e) => e,
+                                    }
+                                }
+                                ast::CmpOp::In | ast::CmpOp::NotIn
                                     if matches!(r, Value::List(_) | Value::Tuple(_))
                                         && (value::needs_code(l)
                                             || r.seq_items().is_some_and(|xs| {
@@ -15133,6 +15249,22 @@ impl<'s> Interp<'s> {
                                         None => Flow::Unknown(self.reason.clone().unwrap_or_else(
                                             || "custom comparison result is unknown".into(),
                                         )),
+                                    }
+                                }
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if let Value::Dict(d) = r
+                                        && let Some(found) = self.key_of_many(d, l) =>
+                                {
+                                    found
+                                }
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if !matches!(r, Value::Dict(_))
+                                        && let Some(keys) = keys_of(r)
+                                        && let Some(found) = self.among_many(&keys, l) =>
+                                {
+                                    match found {
+                                        Ok(at) => Flow::Value(Value::Bool(at.is_some())),
+                                        Err(e) => e,
                                     }
                                 }
                                 ast::CmpOp::In | ast::CmpOp::NotIn
@@ -18622,13 +18754,7 @@ impl<'s> Interp<'s> {
             }
             ("__init_subclass__", _, []) if kwargs.is_empty() => Some(Some(Value::None)),
             // `super().__call__(...)` in a metaclass.
-            ("__call__", Some(Value::Class(c)), _)
-                if self
-                    .snap
-                    .enums()
-                    .record_def(c)
-                    .is_some_and(|d| d.metaclass.is_some()) =>
-            {
+            ("__call__", Some(Value::Class(c)), _) if self.snap.enums().by_metaclass(c) => {
                 Some(self.construct_plain(c, args.to_vec(), kwargs.to_vec(), depth)?)
             }
             _ => None,
@@ -18655,6 +18781,14 @@ impl<'s> Interp<'s> {
             (class, method, args.split_first())
         {
             return self.object_method(class, method, me, rest, kwargs, depth);
+        }
+        // `type.__call__(cls, x)`: past the `__call__` of its metaclass.
+        if let ("type" | "abc.ABCMeta", "__call__", [Some(Value::Class(c)), rest @ ..]) =
+            (class, method, args)
+            && self.snap.enums().record_def(c).is_some()
+        {
+            let made = self.construct_plain(c, rest.to_vec(), kwargs.to_vec(), depth)?;
+            return Ok(Some(made));
         }
         // `type(cls).register(cls, other)` of an abstract class.
         if let ("abc.ABCMeta", "register", [Some(Value::Class(to)), Some(of @ Value::Class(c))]) =
@@ -19127,6 +19261,15 @@ impl<'s> Interp<'s> {
                 && let Some(Value::Object(o)) = &me
             {
                 return self.generated_init(base, o, args, kwargs, depth);
+            }
+            // `__create__ = classmethod(type.__call__)`.
+            if base_def.method_aliases.contains_key(method)
+                && !base_def.methods.contains_key(method)
+                && let Some((symbol, kind)) = self.snap.enums().find_method(base, method)
+            {
+                let me = (kind != "staticmethod").then(|| me.clone());
+                let args = me.into_iter().chain(args).collect();
+                return self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1);
             }
             if let Some(kind) = base_def.methods.get(method).cloned() {
                 if kind == super::enums::REBOUND {
@@ -20620,7 +20763,7 @@ impl<'s> Interp<'s> {
                 if let Some(v) = self.model_attribute(&o.class, name) {
                     return Ok(Some(v));
                 }
-                if self.lacks_dunder(o, name) {
+                if self.lacks_dunder(o, name) || name == "__dict__" && self.no_dict(o) {
                     return Err(Abort::Raise {
                         exc: "AttributeError".into(),
                         msg: self.no_attribute(o, name),
@@ -20632,7 +20775,6 @@ impl<'s> Interp<'s> {
                     return got.map(Some);
                 }
                 if name == "__dict__"
-                    && !self.snap.enums().class_binds(&o.class, "__slots__")
                     && self.own_dict(obj).is_some()
                     && let Some(d) = self.linked_dict(o)
                 {
@@ -20972,6 +21114,26 @@ impl<'s> Interp<'s> {
                 o.set(name, v);
                 Ok(true)
             }
+            value::ObjectKind::Plain
+                if let Some(slots) = self.slots_only(&o.class)
+                    && !slots.iter().any(|s| s == name) =>
+            {
+                Err(Abort::Raise {
+                    exc: "AttributeError".into(),
+                    msg: match self.class_lacks(&o.class, name) {
+                        true => format!(
+                            "{} and no __dict__ for setting new attributes",
+                            value::no_attribute(o, name)
+                        ),
+                        false => {
+                            format!(
+                                "'{}' object attribute '{name}' is read-only",
+                                o.class_name()
+                            )
+                        }
+                    },
+                })
+            }
             _ => {
                 o.set(name, v);
                 Ok(true)
@@ -21179,11 +21341,7 @@ impl<'s> Interp<'s> {
     ) -> R<Val> {
         let enums = self.snap.enums();
         // A metaclass says what calling the class does (a singleton).
-        if let Some((symbol, _)) = enums
-            .record_def(class)
-            .and_then(|d| d.metaclass.as_deref())
-            .and_then(|m| enums.find_method(m, "__call__"))
-        {
+        if let Some(symbol) = enums.called_by(class) {
             let mut all = vec![Some(Value::Class(class.into()))];
             all.extend(args);
             return self.invoke(&symbol, Binding::Call { args: all, kwargs }, depth + 1);
@@ -23788,6 +23946,13 @@ impl<'s> Interp<'s> {
                     self.dict_from_keys(d.kind.clone(), args)
                 }
                 ("get", [k]) | ("get", [k, _]) => {
+                    if let Some(found) = self.entry_of_many(d, k) {
+                        return Some(match found {
+                            Ok(Some(v)) => Ok(v),
+                            Ok(None) => Ok(Some(args.get(1).cloned().unwrap_or(Value::None))),
+                            Err(e) => self.flow(e),
+                        });
+                    }
                     let found = match self.dict_find(d, k) {
                         Ok(found) => found,
                         Err(e) => return Some(self.flow(e)),
@@ -34241,6 +34406,12 @@ const MAX_MADE_ANSWERS: usize = 200;
 /// follow the answers about earlier ones any more.
 pub fn is_late(key: &str) -> bool {
     question_family(key).1.iter().any(|&n| n > MAX_FOLLOWED)
+}
+
+/// What the questions about the calls at one place share: their text without
+/// the numbers of the calls.
+pub fn family_of(key: &str) -> String {
+    question_family(key).0
 }
 
 /// The text of a question with each `#n` call count blanked, and the counts.

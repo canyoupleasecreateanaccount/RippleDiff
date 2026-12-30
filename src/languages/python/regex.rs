@@ -9,6 +9,8 @@
 //! possessive quantifiers, `\N{...}`), quantified sub-patterns that can
 //! match the empty string, and runs over a step budget.
 
+use super::bytes;
+use super::value::Value;
 use std::fmt;
 
 pub const IGNORECASE: u32 = 2;
@@ -40,6 +42,15 @@ enum Cls {
     Space,
 }
 
+/// How letters of both cases are taken as one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fold {
+    No,
+    /// `re.ASCII` and patterns of bytes: letters outside ASCII are not.
+    Ascii,
+    Any,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum Item {
     Range(char, char),
@@ -57,7 +68,7 @@ struct Set {
 #[derive(Debug, Clone, PartialEq)]
 enum Node {
     Empty,
-    Char(char, bool),
+    Char(char, Fold),
     Any(bool),
     Set(Set),
     /// `^`: multiline or not.
@@ -76,7 +87,7 @@ enum Node {
         max: Option<u32>,
         greedy: bool,
     },
-    Backref(usize, bool),
+    Backref(usize, Fold),
     Look {
         ahead: bool,
         negate: bool,
@@ -93,8 +104,20 @@ struct Flags {
     ascii: bool,
 }
 
+impl Flags {
+    fn fold(self) -> Fold {
+        match (self.icase, self.ascii) {
+            (false, _) => Fold::No,
+            (true, true) => Fold::Ascii,
+            (true, false) => Fold::Any,
+        }
+    }
+}
+
 struct Parser<'a> {
     src: &'a [char],
+    /// The pattern is of bytes.
+    bytes: bool,
     pos: usize,
     groups: usize,
     names: Vec<(String, usize)>,
@@ -316,12 +339,12 @@ impl Parser<'_> {
                     return no("nothing to repeat is a pattern error");
                 }
                 self.pos += 1;
-                Node::Char('{', fl.icase)
+                Node::Char('{', fl.fold())
             }
             '[' => Node::Set(self.set(fl)?),
             '\\' => self.escape(fl)?,
             '(' => self.group(fl)?,
-            c => Node::Char(c, fl.icase),
+            c => Node::Char(c, fl.fold()),
         })
     }
 
@@ -368,7 +391,7 @@ impl Parser<'_> {
             if !self.closed.contains(&idx) {
                 return no("a reference to an open group is outside the simulation subset");
             }
-            return Ok(Node::Backref(idx, fl.icase));
+            return Ok(Node::Backref(idx, fl.fold()));
         }
         if self.eat('#') {
             while let Some(c) = self.peek() {
@@ -417,7 +440,7 @@ impl Parser<'_> {
                 's' => set_flag(&mut on.dotall, off),
                 'x' => set_flag(&mut on.verbose, off),
                 'a' => on.ascii = !off,
-                'u' => {}
+                'u' if !self.bytes => {}
                 '-' if !off => off = true,
                 _ => break,
             }
@@ -476,10 +499,10 @@ impl Parser<'_> {
                 if !self.closed.contains(&n) {
                     return no("a reference to a missing or open group is a pattern error");
                 }
-                Node::Backref(n, fl.icase)
+                Node::Backref(n, fl.fold())
             }
             c => match self.code_escape(c)? {
-                Ok(c) => Node::Char(c, fl.icase),
+                Ok(c) => Node::Char(c, fl.fold()),
                 // No text of the simulation holds a surrogate.
                 Err(_) => Node::Set(Set {
                     items: Vec::new(),
@@ -495,7 +518,7 @@ impl Parser<'_> {
     fn code_escape(&mut self, c: char) -> Result<Result<char, u32>, Unsupported> {
         let (from, digits) = (self.pos, if c == 'u' { 4 } else { 8 });
         let text = self.src.get(from..from + digits);
-        let code = (matches!(c, 'u' | 'U'))
+        let code = (matches!(c, 'u' | 'U') && !self.bytes)
             .then(|| u32::from_str_radix(&text?.iter().collect::<String>(), 16).ok())
             .flatten();
         if let Some(code @ 0xD800..=0xDFFF) = code {
@@ -525,8 +548,8 @@ impl Parser<'_> {
                 char::from_u32(v).unwrap_or('\0')
             }
             'x' => self.hex(2)?,
-            'u' => self.hex(4)?,
-            'U' => self.hex(8)?,
+            'u' if !self.bytes => self.hex(4)?,
+            'U' if !self.bytes => self.hex(8)?,
             c if c.is_ascii_alphanumeric() => {
                 return no(format!("the escape \\{c} is outside the simulation subset"));
             }
@@ -689,7 +712,7 @@ fn fixed_width(n: &Node) -> Option<usize> {
 
 #[derive(Debug, Clone)]
 enum Inst {
-    Char(char, bool),
+    Char(char, Fold),
     Any(bool),
     Set(Box<Set>),
     Bol(bool),
@@ -701,7 +724,7 @@ enum Inst {
     /// Try the first target, then the second.
     Split(usize, usize),
     Jmp(usize),
-    Backref(usize, bool),
+    Backref(usize, Fold),
     Look {
         ahead: bool,
         negate: bool,
@@ -851,7 +874,9 @@ impl Compiler {
 /// A compiled pattern.
 #[derive(Debug, Clone)]
 pub struct Regex {
+    /// Of a pattern of bytes: one character for each.
     pub pattern: String,
+    pub bytes: bool,
     /// The flags as `Pattern.flags` shows them (with `re.UNICODE`).
     pub flags: u32,
     pub groups: usize,
@@ -859,10 +884,25 @@ pub struct Regex {
     prog: Vec<Inst>,
 }
 
+impl Regex {
+    /// A piece of the text matched: `str` or `bytes`, like the pattern.
+    pub fn value(&self, text: &[char]) -> Value {
+        if self.bytes {
+            return bytes::of_latin(text.iter().copied());
+        }
+        Value::str(&text.iter().collect::<String>())
+    }
+
+    /// The pattern as it was given.
+    pub fn source(&self) -> Value {
+        self.value(&self.pattern.chars().collect::<Vec<char>>())
+    }
+}
+
 impl PartialEq for Regex {
     /// `re.Pattern` equality: same pattern text and flags.
     fn eq(&self, other: &Self) -> bool {
-        self.pattern == other.pattern && self.flags == other.flags
+        self.pattern == other.pattern && self.flags == other.flags && self.bytes == other.bytes
     }
 }
 
@@ -870,10 +910,15 @@ impl PartialEq for Regex {
 pub type Spans = Vec<Option<usize>>;
 
 pub fn compile(pattern: &str, flags: u32) -> Result<Regex, Unsupported> {
-    compile_tree(pattern, flags).map(|(regex, _)| regex)
+    compile_tree(pattern, flags, false).map(|(regex, _)| regex)
 }
 
-fn compile_tree(pattern: &str, flags: u32) -> Result<(Regex, Node), Unsupported> {
+/// A pattern of bytes: `text` holds one character for each.
+pub fn compile_bytes(text: &str, flags: u32) -> Result<Regex, Unsupported> {
+    compile_tree(text, flags, true).map(|(regex, _)| regex)
+}
+
+fn compile_tree(pattern: &str, flags: u32, bytes: bool) -> Result<(Regex, Node), Unsupported> {
     if flags & LOCALE != 0 {
         return no("re.LOCALE is outside the simulation subset");
     }
@@ -886,10 +931,11 @@ fn compile_tree(pattern: &str, flags: u32) -> Result<(Regex, Node), Unsupported>
         multiline: flags & MULTILINE != 0,
         dotall: flags & DOTALL != 0,
         verbose: flags & VERBOSE != 0,
-        ascii: flags & ASCII != 0,
+        ascii: bytes || flags & ASCII != 0,
     };
     let mut p = Parser {
         src: &src,
+        bytes,
         pos: 0,
         groups: 0,
         names: Vec::new(),
@@ -923,7 +969,7 @@ fn compile_tree(pattern: &str, flags: u32) -> Result<(Regex, Node), Unsupported>
                     fl.ascii = true;
                     extra |= ASCII;
                 }
-                'u' => {}
+                'u' if !bytes => {}
                 'L' => return no("re.LOCALE is outside the simulation subset"),
                 _ => break,
             }
@@ -947,7 +993,12 @@ fn compile_tree(pattern: &str, flags: u32) -> Result<(Regex, Node), Unsupported>
     let all = flags | extra;
     let regex = Regex {
         pattern: pattern.to_owned(),
-        flags: if all & ASCII == 0 { all | UNICODE } else { all },
+        bytes,
+        flags: if all & ASCII == 0 && !bytes {
+            all | UNICODE
+        } else {
+            all
+        },
         groups: p.groups,
         names: p.names,
         prog: c.prog,
@@ -958,7 +1009,7 @@ fn compile_tree(pattern: &str, flags: u32) -> Result<(Regex, Node), Unsupported>
 /// Texts `pattern` matches as a whole: with what it leaves optional, without
 /// it, and with other alternatives. Empty where none is found.
 pub fn samples(pattern: &str, flags: u32) -> Vec<String> {
-    let Ok((regex, node)) = compile_tree(pattern, flags) else {
+    let Ok((regex, node)) = compile_tree(pattern, flags, false) else {
         return Vec::new();
     };
     let mut out: Vec<String> = Vec::new();
@@ -1081,6 +1132,8 @@ impl From<Unsupported> for Fail {
 const SPACES: &[char] = &[
     ' ', '\t', '\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e', '\x1f',
 ];
+/// Those of them `re.ASCII` leaves.
+const ASCII_SPACES: usize = 6;
 
 /// `\d`, `\w`, `\s` on one char (`None`: Unicode rules not modeled).
 fn class_has(cls: Cls, c: char, ascii: bool) -> Option<bool> {
@@ -1090,6 +1143,7 @@ fn class_has(cls: Cls, c: char, ascii: bool) -> Option<bool> {
     Some(match cls {
         Cls::Digit => c.is_ascii_digit(),
         Cls::Word => c.is_ascii_alphanumeric() || c == '_',
+        Cls::Space if ascii => SPACES[..ASCII_SPACES].contains(&c),
         Cls::Space => SPACES.contains(&c),
     })
 }
@@ -1103,14 +1157,14 @@ fn is_word(c: char, ascii: bool) -> Result<bool, Unsupported> {
 
 fn set_has(s: &Set, c: char) -> Result<bool, Unsupported> {
     let unicode = || no("Unicode classes and case folding are outside the simulation subset");
-    if s.icase && !c.is_ascii() {
+    if s.icase && !s.ascii && !c.is_ascii() {
         return unicode();
     }
     let mut hit = false;
     for item in &s.items {
         let found = match *item {
             Item::Range(lo, hi) => {
-                if s.icase && (!lo.is_ascii() || !hi.is_ascii()) {
+                if s.icase && !s.ascii && (!lo.is_ascii() || !hi.is_ascii()) {
                     return unicode();
                 }
                 let within = |x: char| lo <= x && x <= hi;
@@ -1131,9 +1185,12 @@ fn set_has(s: &Set, c: char) -> Result<bool, Unsupported> {
     Ok(hit != s.negated)
 }
 
-fn char_eq(p: char, c: char, icase: bool) -> Result<bool, Unsupported> {
-    if !icase || p == c {
+fn char_eq(p: char, c: char, fold: Fold) -> Result<bool, Unsupported> {
+    if fold == Fold::No || p == c {
         return Ok(p == c);
+    }
+    if fold == Fold::Ascii {
+        return Ok(p.eq_ignore_ascii_case(&c));
     }
     if !p.is_ascii() || !c.is_ascii() {
         if p.is_alphabetic() || c.is_alphabetic() {
@@ -1228,7 +1285,7 @@ impl Vm<'_> {
                         pc = *t;
                         continue;
                     }
-                    Inst::Backref(g, icase) => match (cur[2 * g], cur[2 * g + 1]) {
+                    Inst::Backref(g, fold) => match (cur[2 * g], cur[2 * g + 1]) {
                         (Some(s), Some(e)) => {
                             let n = e - s;
                             if at + n > text.len() {
@@ -1236,7 +1293,7 @@ impl Vm<'_> {
                             } else {
                                 let mut same = true;
                                 for k in 0..n {
-                                    if !char_eq(text[s + k], text[at + k], *icase)? {
+                                    if !char_eq(text[s + k], text[at + k], *fold)? {
                                         same = false;
                                         break;
                                     }

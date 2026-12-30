@@ -4005,6 +4005,7 @@ fn explore_unguarded(
         handed: None,
     };
     SPENT.with(|s| s.set(0));
+    reach::note_variables("", &BTreeMap::new(), &BTreeMap::new());
     // A method of a base class that only a subclass gives changed code to.
     let heir = changed.and_then(|c| {
         let Some(MethodKind::Instance(class)) = method_kind(after, entry) else {
@@ -4300,30 +4301,77 @@ fn explore_rounds(
     // Variables of the environment: it is empty, and the code may not do
     // without them.
     let mut stubs = options.fixed_stubs.clone();
-    for _ in 0..reach::VARIABLES {
-        let missing = reach::not_set(&best.cases, &stubs);
-        if best.skipped.is_some()
+    // A few cases tell which one the code asks for next: settings are read
+    // one after the other, and the first that is not there ends the run.
+    let mut probe: Option<Exploration> = None;
+    // The one read last is the one it fails for, as a rule: those before it
+    // have a default. If not, they are set too.
+    let mut last = true;
+    let at_first = {
+        let missing = reach::not_set(&best.cases, &stubs, false);
+        let missing = missing.into_iter().map(|q| (q, Value::Bool(true)));
+        (stubs.clone().into_iter())
+            .chain(missing)
+            .collect::<BTreeMap<_, _>>()
+    };
+    for round in 0..reach::VARIABLES {
+        let failed = probe.as_ref().unwrap_or(&best);
+        let mut missing = reach::not_set(&failed.cases, &stubs, last);
+        if failed.skipped.is_some()
             || missing.is_empty()
-            || !fails_everywhere(&best)
+            || !fails_everywhere(failed)
             || past_deadline()
             || share_used_up()
         {
             break;
         }
-        stubs.extend(missing.iter().map(|q| (q.clone(), Value::Bool(true))));
+        // Those an earlier look at this function came to.
+        if round == 0 {
+            missing.extend(reach::variables_found(entry));
+        }
+        stubs.extend(missing.into_iter().map(|q| (q, Value::Bool(true))));
         SPENT.with(|s| s.set(0));
-        let with_them = ExploreOptions {
+        let a_few = ExploreOptions {
             fixed_stubs: &stubs,
+            max_cases: options.max_cases.min(reach::PROBES),
             ..*options
         };
-        let next = rounds_with_places(before, after, entry, &with_them)?;
-        if next.skipped.is_some() {
-            break;
+        let ends = |e: &Exploration| -> BTreeSet<Option<String>> {
+            e.cases.iter().map(|c| c.after.reason.clone()).collect()
+        };
+        let next = rounds_with_places(before, after, entry, &a_few)?;
+        last = !ends(&next).is_subset(&ends(failed));
+        probe = Some(next);
+    }
+    if probe.is_some_and(|p| p.skipped.is_none()) {
+        reach::note_variables(entry, &stubs, options.fixed_stubs);
+        // All that were read, then those the first cases read alone: a
+        // variable that has a default may do harm when it is set.
+        let mut turns = vec![stubs.clone()];
+        if turns[0] != at_first {
+            turns.push(at_first);
         }
-        let more = !reach::not_set(&next.cases, &stubs).is_empty();
-        if places::ran_through(&next) > places::ran_through(&best) || more {
-            let earlier = std::mem::replace(&mut best, next);
-            carry_changed(&mut best, earlier.cases);
+        for stubs in turns {
+            if past_deadline() || share_used_up() {
+                break;
+            }
+            SPENT.with(|s| s.set(0));
+            let with_them = ExploreOptions {
+                fixed_stubs: &stubs,
+                ..*options
+            };
+            let next = rounds_with_places(before, after, entry, &with_them)?;
+            let through = places::ran_through(&next);
+            if next.skipped.is_none()
+                && (through > places::ran_through(&best)
+                    || reach::not_set(&next.cases, &stubs, false).is_empty())
+            {
+                let earlier = std::mem::replace(&mut best, next);
+                carry_changed(&mut best, earlier.cases);
+            }
+            if through > 0.0 {
+                break;
+            }
         }
     }
     let set: Vec<&str> = (stubs.keys())
@@ -7602,8 +7650,14 @@ fn explore_round(
             stubs.remove(s);
             // The first answer is the one most cases keep: a value that
             // is there, true and has items leads further into the code.
-            let first = !s.ends_with(" is None");
+            // A variable set because the code does not do without it has a
+            // text, and not one of those that switch something as a rule.
+            let set = |name| fixed_stubs.contains_key(&environ::question(name));
+            let first = !s.ends_with(" is None") && !environ::compared_in(s).is_some_and(set);
             let mut values = vec![Value::Bool(first), Value::Bool(!first)];
+            if environ::text_of(s).is_some_and(set) {
+                values.truncate(1);
+            }
             // A family of `x == 'a'` questions (see the evaluator's
             // `decide_in`) also takes a value: `x` is that value, so each
             // question compares with it. The values one version alone
@@ -9262,6 +9316,14 @@ fn kind_in_text(reason: &str) -> Option<&str> {
     }
     if let Some((_, ty)) = rest.split_once("expected str instance, ") {
         return ty.strip_suffix(" found");
+    }
+    if let Some((_, ty)) = rest.split_once(" a bytes-like object, ") {
+        return ty.strip_suffix(" found");
+    }
+    match rest {
+        "cannot use a string pattern on a bytes-like object" => return Some("bytes"),
+        "cannot use a bytes pattern on a string-like object" => return Some("str"),
+        _ => {}
     }
     rest.strip_prefix("expected str, bytes or os.PathLike object, not ")
         .or_else(|| rest.strip_prefix("'in <string>' requires string as left operand, not "))

@@ -1,0 +1,37 @@
+Regular expressions over bytes.
+=== base app.py
+import re
+
+NAME = re.compile(rb"\s+(\w+)")
+
+
+def words(n):
+    return [m.group(1) for m in NAME.finditer(b" a bc " * n)], n
+
+
+def number(n):
+    return re.sub(b"[0-9]", b"#", b"a1b2" * n), n
+
+
+def made(text):
+    return re.compile(text.encode()).pattern, 5
+=== head app.py
+import re
+
+NAME = re.compile(rb"\s+(\w+)")
+
+
+def words(n):
+    return [m.group(1) for m in NAME.finditer(b" a bc " * n)], n + 1
+
+
+def number(n):
+    return re.sub(b"[0-9]", b"#", b"a1b2" * n), n + 1
+
+
+def made(text):
+    return re.compile(text.encode()).pattern, 6
+=== expect
+app.words: same_error output_changed
+app.number: same_error output_changed
+app.made: output_changed

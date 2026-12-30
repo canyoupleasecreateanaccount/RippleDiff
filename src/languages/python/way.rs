@@ -5,7 +5,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ruff_python_ast::visitor::{Visitor, walk_stmt};
+use ruff_python_ast::visitor::{Visitor, walk_body, walk_expr, walk_stmt};
 use ruff_python_ast::{Expr, Stmt, StmtFunctionDef};
 
 use super::changed_code::address;
@@ -17,8 +17,8 @@ pub struct Way {
     /// The place of each step, by the address of its statement or clause.
     steps: HashMap<usize, usize>,
     addresses: Vec<usize>,
-    /// The other statements of the function: a run that comes to one has
-    /// left the way.
+    /// The other statements in blocks a run does not go on after (`if not
+    /// row: return`): one that comes there has left the way.
     aside: HashSet<usize>,
 }
 
@@ -37,11 +37,18 @@ impl Way {
             .collect();
         struct Others<'w>(&'w HashMap<usize, usize>, HashSet<usize>);
         impl<'a> Visitor<'a> for Others<'_> {
-            fn visit_stmt(&mut self, stmt: &'a Stmt) {
-                if !self.0.contains_key(&address(stmt)) {
-                    self.1.insert(address(stmt));
+            fn visit_body(&mut self, body: &'a [Stmt]) {
+                let ends = |s| {
+                    matches!(
+                        s,
+                        &Stmt::Return(_) | &Stmt::Raise(_) | &Stmt::Break(_) | &Stmt::Continue(_)
+                    )
+                };
+                if body.iter().any(ends) {
+                    let others = body.iter().map(address);
+                    self.1.extend(others.filter(|a| !self.0.contains_key(a)));
                 }
-                walk_stmt(self, stmt);
+                walk_body(self, body);
             }
             fn visit_expr(&mut self, _: &'a Expr) {}
         }
@@ -52,6 +59,57 @@ impl Way {
             steps,
             addresses,
             aside,
+        })
+    }
+
+    /// The way through `def` to the first statement that calls its variable
+    /// `name` (`return f(*args)` in what a decorator puts around `f`).
+    pub fn to_call(def: &StmtFunctionDef, name: &str) -> Option<Way> {
+        struct Calls<'c> {
+            name: &'c str,
+            around: Vec<usize>,
+            found: HashSet<usize>,
+        }
+        impl<'a> Visitor<'a> for Calls<'_> {
+            fn visit_stmt(&mut self, stmt: &'a Stmt) {
+                if matches!(stmt, Stmt::FunctionDef(_) | Stmt::ClassDef(_)) {
+                    return;
+                }
+                self.around.push(address(stmt));
+                walk_stmt(self, stmt);
+                self.around.pop();
+            }
+            fn visit_expr(&mut self, expr: &'a Expr) {
+                if let Expr::Call(c) = expr
+                    && matches!(&*c.func, Expr::Name(n) if n.id.as_str() == self.name)
+                {
+                    self.found.extend(self.around.last());
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let mut calls = Calls {
+            name,
+            around: Vec::new(),
+            found: HashSet::default(),
+        };
+        calls.visit_body(&def.body);
+        Way::to(def, &|a| calls.found.contains(&a))
+    }
+
+    /// This way after the way `first`, which ends where this one begins.
+    /// `None` when they share a step.
+    pub fn after(&self, first: &Way) -> Option<Way> {
+        if self.addresses.iter().any(|a| first.passes(*a)) {
+            return None;
+        }
+        let addresses = [&first.addresses[..], &self.addresses[..]].concat();
+        Some(Way {
+            steps: (addresses.iter().enumerate())
+                .map(|(i, a)| (*a, i))
+                .collect(),
+            addresses,
+            aside: first.aside.union(&self.aside).copied().collect(),
         })
     }
 
@@ -143,6 +201,9 @@ pub struct Progress {
     /// and the calls it took a given value for, in order.
     pub used: Vec<String>,
     left: bool,
+    /// The step at which each question was first answered, and how many
+    /// calls were open.
+    pub asked: HashMap<String, (usize, usize)>,
 }
 
 impl Progress {
@@ -150,19 +211,20 @@ impl Progress {
     pub fn came_to<T>(&mut self, way: &Way, node: &T, answered: usize) {
         match way.place(node) {
             Some(place) if place >= self.steps => {
-                *self = Progress {
-                    steps: place + 1,
-                    answered,
-                    used: Vec::new(),
-                    left: false,
-                };
+                self.steps = place + 1;
+                self.answered = answered;
+                self.used.clear();
+                self.left = false;
             }
             None if way.aside.contains(&address(node)) => self.left = true,
             _ => {}
         }
     }
 
-    pub fn used(&mut self, name: &str) {
+    pub fn used(&mut self, name: &str, depth: usize) {
+        if !self.asked.contains_key(name) {
+            self.asked.insert(name.to_owned(), (self.steps, depth));
+        }
         if self.left {
             return;
         }
@@ -204,6 +266,20 @@ mod tests {
     /// The first lines of the steps to the statement that starts with
     /// `target`.
     fn way(source: &str, target: &str) -> Option<Vec<usize>> {
+        lines(source, |def, places| {
+            Way::to(def, &|a: usize| {
+                let at = places.get(&a);
+                at.is_some_and(|at| source[*at..].starts_with(target))
+            })
+        })
+    }
+
+    /// The first lines of the steps of the way `find` gives in the function
+    /// `source` starts with.
+    fn lines(
+        source: &str,
+        find: impl Fn(&StmtFunctionDef, &HashMap<usize, usize>) -> Option<Way>,
+    ) -> Option<Vec<usize>> {
         let parsed = ruff_python_parser::parse_module(source).unwrap();
         let Stmt::FunctionDef(def) = &parsed.syntax().body[0] else {
             panic!("a function");
@@ -238,13 +314,52 @@ mod tests {
             }
         }
         note(&def.body, &mut places);
-        let is_target = |a: usize| {
-            places
-                .get(&a)
-                .is_some_and(|at| source[*at..].starts_with(target))
-        };
-        let way = Way::to(def, &is_target)?;
+        let way = find(def, &places)?;
         Some(way.addresses.iter().map(|a| line(places[a])).collect())
+    }
+
+    #[test]
+    fn a_way_to_the_call_of_a_variable() {
+        let source = "\
+def inner(*args):
+    user = find()
+    if user is None:
+        return None
+    log(f)
+    if args:
+        return f(*args)
+    return f()
+";
+        let to = |name: &'static str| move |def: &StmtFunctionDef, _: &_| Way::to_call(def, name);
+        assert_eq!(lines(source, to("f")), Some(vec![2, 3, 5, 6, 7]));
+        assert_eq!(lines(source, to("find")), Some(vec![2]));
+        assert_eq!(lines(source, to("g")), None);
+    }
+
+    #[test]
+    fn a_way_after_another() {
+        let source = "\
+def f(a):
+    if a:
+        x = 1
+    else:
+        x = 2
+    return x
+";
+        let ends = |def: &StmtFunctionDef, places: &HashMap<usize, usize>, text: &str| {
+            Way::to(def, &|a| source[places[&a]..].starts_with(text)).unwrap()
+        };
+        let found = lines(source, |def, places| {
+            // The same function twice: no way through both.
+            let first = ends(def, places, "x = 1");
+            assert!(ends(def, places, "return").after(&first).is_none());
+            let own = Way::to(&def.clone(), &|_| true).unwrap();
+            let both = first.after(&own).unwrap();
+            assert_eq!(both.len(), first.len() + own.len());
+            assert!(first.addresses.iter().all(|a| both.passes(*a)));
+            Some(first)
+        });
+        assert_eq!(found, Some(vec![2, 3]));
     }
 
     #[test]

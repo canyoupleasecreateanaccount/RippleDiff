@@ -162,6 +162,9 @@ pub const MEMBER: &str = "_functions.member_descriptor";
 /// `object.__dict__["__init_subclass__"]`.
 pub const CLASS_SLOT: &str = "_functions.classmethod_descriptor";
 
+/// `made` of this class is what `classmethod(type.__call__)` is.
+pub const TYPE_CALL: &str = "_functions.type_call";
+
 /// What a metaclass gets under `__classcell__`.
 pub const CELL: &str = "_functions.cell";
 
@@ -318,7 +321,7 @@ fn holds(symbol: &str) -> bool {
 pub fn record(symbol: &str) -> Option<&'static RecordDef> {
     let class = CLASSES.contains(&symbol)
         || builtin_of(symbol).is_some()
-        || matches!(symbol, PARTIAL | MODEL | MODEL_INFO)
+        || matches!(symbol, PARTIAL | MODEL | MODEL_INFO | TYPE_CALL)
         || abstract_class(symbol).is_some();
     class.then(|| LIBRARY.enums.module_record(symbol)).flatten()
 }
@@ -402,7 +405,7 @@ mod tests {
         }
         assert_eq!(
             LIBRARY.enums.records.len(),
-            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 15
+            ABSTRACT_CLASSES.len() + CLASSES.len() + CONTAINERS.len() + 16
         );
         for (class, name) in CONTAINERS {
             let r = record(class).unwrap_or_else(|| panic!("{class}"));

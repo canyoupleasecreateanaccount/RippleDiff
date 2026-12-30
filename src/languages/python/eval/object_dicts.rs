@@ -15,6 +15,8 @@ const MAX_LINKS: usize = 256;
 pub(super) struct DictLink {
     object: Rc<Object>,
     dict: Rc<DictObj>,
+    /// The `__slots__` of its class: what these hold is not in the dict.
+    slots: Vec<String>,
     /// The number of the last change to the object, and to the dict.
     seen: (u64, u64),
 }
@@ -47,14 +49,16 @@ impl DictLink {
             (true, false) => match self.object.unknown_list().first() {
                 Some((_, why)) => self.dict.poison(why),
                 None => {
-                    let items = attribute_items(&self.object);
+                    let items = attribute_items(&self.object, &self.slots);
                     *self.dict.borrow_mut() = items;
                 }
             },
             _ => {
                 let items = self.dict.quiet().clone();
-                match items.iter().all(|(k, _)| as_str(k).is_some()) {
-                    true => set_attributes(&self.object, items),
+                let known =
+                    |k: &Value| as_str(k).is_some_and(|k| !self.slots.iter().any(|s| s == k));
+                match items.iter().all(|(k, _)| known(k)) {
+                    true => set_attributes(&self.object, items, &self.slots),
                     false => unknown(WHY),
                 }
             }
@@ -64,17 +68,20 @@ impl DictLink {
     }
 }
 
-/// The attributes of an object as the items of its `__dict__`.
-pub(super) fn attribute_items(o: &Object) -> Vec<(Value, Value)> {
+/// The attributes of an object as the items of its `__dict__`: without
+/// those in `slots`.
+pub(super) fn attribute_items(o: &Object, slots: &[String]) -> Vec<(Value, Value)> {
     let attrs = o.attrs.quiet();
-    let shown = attrs.iter().filter(|(k, _)| !value::is_hidden(k));
+    let shown = attrs
+        .iter()
+        .filter(|(k, _)| !value::is_hidden(k) && !slots.contains(k));
     shown.map(|(k, v)| (Value::str(k), v.clone())).collect()
 }
 
-/// Makes `items` the attributes of `o`, all of them.
-fn set_attributes(o: &Object, items: Vec<(Value, Value)>) {
+/// Makes `items` the attributes of `o`, all of them but those in `slots`.
+fn set_attributes(o: &Object, items: Vec<(Value, Value)>, slots: &[String]) {
     let mut attrs = o.attrs.borrow_mut();
-    attrs.retain(|(k, _)| value::is_hidden(k));
+    attrs.retain(|(k, _)| value::is_hidden(k) || slots.contains(k));
     let named = items.into_iter();
     attrs.extend(named.filter_map(|(k, v)| Some((as_str(&k)?.to_owned(), v))));
 }
@@ -90,10 +97,11 @@ impl Interp<'_> {
         }
         // Reads all of them.
         drop(o.attrs.borrow());
-        let Value::Dict(dict) = Value::dict(attribute_items(o)) else {
+        let slots = self.slots_of(o);
+        let Value::Dict(dict) = Value::dict(attribute_items(o, &slots)) else {
             return None;
         };
-        self.link(o, &dict).then_some(Value::Dict(dict))
+        self.link(o, &dict, slots).then_some(Value::Dict(dict))
     }
 
     /// `o.__dict__ = dict`: `false` when the run cannot follow that.
@@ -108,8 +116,15 @@ impl Interp<'_> {
         for (name, _) in o.unknown_list() {
             o.remove(&name);
         }
-        set_attributes(o, items);
-        self.link(o, dict)
+        let slots = self.slots_of(o);
+        if items
+            .iter()
+            .any(|(k, _)| as_str(k).is_some_and(|k| slots.iter().any(|s| s == k)))
+        {
+            return false;
+        }
+        set_attributes(o, items, &slots);
+        self.link(o, dict, slots)
     }
 
     /// `o.__dict__ = mapping`, a mapping from outside the analyzed code.
@@ -119,17 +134,33 @@ impl Interp<'_> {
         for (name, _) in o.unknown_list() {
             o.remove(&name);
         }
-        set_attributes(o, Vec::new());
+        let slots = self.slots_of(o);
+        set_attributes(o, Vec::new(), &slots);
         o.store_mapping(mapping);
     }
 
-    fn link(&mut self, o: &Rc<Object>, dict: &Rc<DictObj>) -> bool {
+    /// The names of the attributes of `o` that slots of its class hold.
+    fn slots_of(&self, o: &Object) -> Vec<String> {
+        if !self.has_slots(&o.class) {
+            return Vec::new();
+        }
+        let line = self.snap.enums().line_of(&o.class).unwrap_or_default();
+        let of = |c: &&str| self.own_slots(c).flatten();
+        let mut all = line.iter().filter_map(of).collect::<Vec<_>>().concat();
+        let attrs = o.attrs.quiet();
+        let held = attrs.iter().filter(|(k, _)| self.is_slot(o, k));
+        all.extend(held.map(|(k, _)| k.clone()));
+        all
+    }
+
+    fn link(&mut self, o: &Rc<Object>, dict: &Rc<DictObj>, slots: Vec<String>) -> bool {
         if self.dict_links.len() >= MAX_LINKS {
             return false;
         }
         let mut link = DictLink {
             object: o.clone(),
             dict: dict.clone(),
+            slots,
             seen: (0, 0),
         };
         link.seen = link.now();

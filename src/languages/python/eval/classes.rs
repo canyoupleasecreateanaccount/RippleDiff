@@ -919,6 +919,19 @@ impl<'s> Interp<'s> {
                 if was.is_some_and(|was| *was == v) {
                     continue;
                 }
+                if k == "__slots__"
+                    && was.is_none()
+                    && let Some(slots) = match &v {
+                        Value::Str(one) => Some(vec![one.to_string()]),
+                        Value::Tuple(many) => texts(many.iter()),
+                        _ => None,
+                    }
+                {
+                    let mangled = |n: &String| super::super::privates::mangled(&class, n);
+                    let slots = slots.iter().map(mangled).collect();
+                    self.class_slots.insert(class.clone(), slots);
+                    continue;
+                }
                 return Some(self.unknown(format!("a metaclass that sets {k} of a class")));
             }
             self.store_class_attr(&class, &k, Some(v));
@@ -1240,6 +1253,9 @@ impl<'s> Interp<'s> {
         if index.record_def(class).is_none() {
             return Some(None);
         }
+        if let Some(made) = self.class_slots.get(class) {
+            return Some(Some(made.clone()));
+        }
         if !self
             .body_names(class)?
             .names
@@ -1273,6 +1289,31 @@ impl<'s> Interp<'s> {
             .collect();
         names.sort();
         Some(Some(names))
+    }
+
+    /// The slots of the objects of `class` when these have no `__dict__`.
+    pub(super) fn slots_only(&mut self, class: &str) -> Option<Rc<Vec<String>>> {
+        if let Some(known) = self.all_slots.get(class) {
+            return known.clone();
+        }
+        let index = self.snap.enums();
+        let of = |c: &String| match super::super::enums::LINE_ENDS.contains(&c.as_str()) {
+            true => Some(Vec::new()),
+            false => {
+                index.record_def(c)?;
+                let slots = self.own_slots(c)??;
+                (!slots.iter().any(|s| s == "__dict__")).then_some(slots)
+            }
+        };
+        let line = self.class_line(class);
+        let line = line.filter(|_| self.outside_base(class).is_none());
+        let all: Option<Vec<Vec<String>>> = line.and_then(|l| l.iter().map(of).collect());
+        let all = all.map(|slots| Rc::new(slots.concat()));
+        // A metaclass that still makes the class may give it slots.
+        if self.making.is_empty() {
+            self.all_slots.insert(class.to_owned(), all.clone());
+        }
+        all
     }
 
     /// What `C.__dict__` has as `name`; `None` when that is not known.

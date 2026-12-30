@@ -100,7 +100,10 @@ and handlers and `memoryview` are unknown.
 `re`: `compile`, `match`, `search`, `fullmatch`, `findall`, `finditer`,
 `sub`/`subn`, `split`, `escape`, the flags and inline flags, and the
 methods and attributes of `re.Pattern` and `re.Match`, run by a
-backtracking matcher with CPython's semantics. Unicode rules of `\w`,
+backtracking matcher with CPython's semantics, over texts and over bytes
+(`re.compile(rb"\d+")`), with the errors for a pattern and a text of
+different kinds. What `sub` puts in place may come from a function, a
+`partial`, a method or an object with `__call__`. Unicode rules of `\w`,
 `\d`, `\s`, `\b` and case-insensitive matching on non-ASCII text,
 conditional and atomic groups, possessive quantifiers, repeated
 sub-patterns that can match the empty string and runs over the step budget
@@ -204,7 +207,12 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   is a value from outside. Explore does so when every case fails without
   the variables the code asks for (`sys.exit(1)` where `BUCKET` is not
   set), and for a changed line that no case reaches without them; a note
-  names them.
+  names them. When the code asks for one after another (thirteen of them in
+  `Settings()`), all are set, first the one whose absence ended the run;
+  those with a default (`os.getenv("STAGE", "test")`) stay unset while that
+  is enough. A variable that is set has a text that is not empty, and
+  mostly none of the words it is compared with: settings read through one
+  helper (`if text in ("yes", "true"): return True`) are texts first.
   `string` constants (`ascii_letters`, `digits`, `punctuation`, ...).
 - `inspect.isclass`, `isfunction`, `ismethod`, `isroutine`,
   `iscoroutinefunction`, `isgeneratorfunction`, `isasyncgenfunction`,
@@ -507,8 +515,15 @@ calls itself (`__bool__`, `__len__`, ...) are looked up on the class
 only. With a base class outside the analyzed code such a name is
 UNKNOWN, since the base may have it.
 
+Objects of a class in which every class has `__slots__` have no `__dict__`:
+storing another attribute raises the `AttributeError` of Python, and so do
+`obj.__dict__` and `vars(obj)`. Where one of the classes has none,
+`obj.__dict__` holds what is not in a slot.
+
 A metaclass of the analyzed code runs too: its `__call__` in place of the
-usual making of an object (singletons that keep `cls._instances`), its
+usual making of an object (singletons that keep `cls._instances`, or
+`return cls.__create__(*args)` with `__create__ =
+classmethod(type.__call__)` in a class), its
 methods and attributes read from the class (`Kid.reset()`), `super()` in
 them, and its special methods when the class itself is used as a value
 (`for x in Port`, `len(Port)`, `"ssh" in Port`, `Port[1]`, `str(Port)`,
@@ -519,7 +534,8 @@ each class once per run, and with what it stores elsewhere (a registry of
 handlers, `cls._fields`). Before the first case Explore tries this for each such class; one whose
 metaclass cannot be run to its end (it is made with `type(...)` of outside
 classes, it takes class keywords as `**kwargs`) is taken as one with a base
-class from outside, and so is a class whose metaclass is from outside: its
+class from outside, but for the `__call__` of the metaclass, which still says
+what calling the class does; and so is a class whose metaclass is from outside: its
 methods and constructor run as they are written, an attribute that the
 analyzed code does not give it is a value from outside, so are the items
 and the length of the class itself, and a registry its metaclass would fill
@@ -1475,6 +1491,11 @@ standard library that give a text give for them (`json.dumps`,
 `re` functions and pattern methods that match them (`re.match`,
 `search`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`
 with a str replacement).
+A dict, list or set filled from a loop over an outside value
+(`dict(zip(columns, row))`, `{d.name: v for d, v in zip(cur.description,
+row)}`) stands for all the items there are: each key the code reads is asked
+about on its own (`"?'plan' in <the dict>": true`) and has a value of its
+own (`row[*]['plan']`), whatever the name of the one item the loop saw.
 A function or method the run computes that fails only because an argument
 from outside has no known kind (`math.ceil(v)`, `"a".startswith(v)`,
 `range(v)`) gives an external value named by the call. A mapping from
@@ -2162,7 +2183,9 @@ that says what was given and how many cases it added:
   how far a run comes on its way to the line: the statements before it and
   around it. What the run asked since the last of them turned it away, so the
   next run gives another answer there, and goes on from the run that came
-  furthest. When no answer helps, it tries other values of the inputs, then
+  furthest. For a function behind decorators of the analyzed code
+  (`@needs_login`), the way starts in what they put around it. When no answer
+  helps, it tries other values of the inputs, then
   what other code sets (see below), then values that stand for any in place
   of objects of the analyzed code. At most 60 runs look for one case, and the
   search has a budget of work of its own. Cases in which both versions fail

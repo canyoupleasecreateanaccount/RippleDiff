@@ -823,6 +823,9 @@ pub struct RecordDef {
     /// The metaclass of the analyzed code this class has, own or inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metaclass: Option<String>,
+    /// The metaclass, own or inherited, that no run follows when it makes
+    /// the class: its `__call__` still says what calling the class does.
+    pub called_by: Option<String>,
     /// A class derived from a dataclass, without `@dataclass` itself, whose
     /// `__init__`, its own or that of the nearest base, is one the code
     /// writes; a class of `@define` that writes its own.
@@ -4850,6 +4853,7 @@ impl EnumIndex {
             {
                 r.opaque = None;
                 direct.entry(s.clone()).or_default().push(made_by(&m));
+                r.called_by = Some(m);
                 r.direct = None;
             }
             if r.opaque.is_some() {
@@ -4942,6 +4946,8 @@ impl EnumIndex {
             let by_remade = (chain.iter())
                 .find(|b| own_metaclass.contains_key(*b))
                 .is_some_and(|b| index.records[b].remade);
+            let called_by =
+                (chain.iter()).find_map(|b| index.records.get(b).and_then(|r| r.called_by.clone()));
             let rec = index.records.get_mut(s).expect("record");
             let own = match rec.given.is_empty() {
                 true => std::mem::take(&mut rec.fields),
@@ -4958,6 +4964,9 @@ impl EnumIndex {
             if rec.metaclass.is_none() {
                 rec.metaclass = chain.iter().find_map(|b| own_metaclass.get(b).cloned());
                 rec.remade = rec.metaclass.is_some() && by_remade;
+            }
+            if rec.metaclass.is_none() && rec.called_by.is_none() {
+                rec.called_by = called_by;
             }
             let end = |c: &String| LINE_ENDS.contains(&c.as_str());
             if let Some(line) = c3_mro(s, &written, 0)
@@ -5508,6 +5517,7 @@ impl EnumIndex {
             remade: false,
             abstract_made: None,
             metaclass: None,
+            called_by: None,
             init_written: false,
             abstract_methods: Default::default(),
             outside_properties: Default::default(),
@@ -5675,6 +5685,7 @@ impl EnumIndex {
             remade: false,
             abstract_made: None,
             metaclass: None,
+            called_by: None,
             init_written: false,
             abstract_methods: Default::default(),
             outside_properties: Default::default(),
@@ -6366,6 +6377,12 @@ impl EnumIndex {
                             let target = format!("{own}.{method}");
                             def.method_aliases.insert(n.id.to_string(), target);
                         }
+                        // `__create__ = classmethod(type.__call__)`: builds an
+                        // object past the `__call__` of the metaclass.
+                        if makes_as_type(&a.value) {
+                            let target = format!("{}.made", super::library::TYPE_CALL);
+                            def.method_aliases.insert(n.id.to_string(), target);
+                        }
                         self.class_value(module, &mut def, &n.id, &a.value, &mut expr_candidates);
                         continue;
                     }
@@ -6940,10 +6957,25 @@ impl EnumIndex {
         }
     }
 
+    /// The function that says what calling `class` does: the `__call__` of
+    /// its metaclass.
+    pub fn called_by(&self, class: &str) -> Option<String> {
+        let r = self.record_def(class)?;
+        let m = r.metaclass.as_ref().or(r.called_by.as_ref())?;
+        self.find_method(m, "__call__").map(|(symbol, _)| symbol)
+    }
+
+    /// Whether `class` has a metaclass of the analyzed code that a run
+    /// follows, at least where the class is called.
+    pub fn by_metaclass(&self, class: &str) -> bool {
+        (self.record_def(class)).is_some_and(|r| r.metaclass.is_some() || r.called_by.is_some())
+    }
+
     /// What the metaclass makes of the class `class` is not known.
     pub fn turn_away(&mut self, class: &str) {
         if let Some(r) = self.records.get_mut(class) {
             r.remade = false;
+            r.called_by.clone_from(&r.metaclass);
             r.direct = None;
             r.line.clear();
             r.bases.extend(r.metaclass.take().map(|m| made_by(&m)));
@@ -7817,6 +7849,15 @@ fn sets_value(body: &[Stmt]) -> bool {
     let mut sets = Sets(false);
     body.iter().for_each(|s| sets.visit_stmt(s));
     sets.0
+}
+
+/// `classmethod(type.__call__)`.
+fn makes_as_type(e: &Expr) -> bool {
+    let Expr::Call(call) = e else { return false };
+    let named = |e: &Expr, parts: &[&str]| dotted(e).is_some_and(|p| p == parts);
+    named(&call.func, &["classmethod"])
+        && call.arguments.keywords.is_empty()
+        && matches!(&*call.arguments.args, [f] if named(f, &["type", "__call__"]))
 }
 
 /// Whether the Enum class `class` makes no member of a name of its body:

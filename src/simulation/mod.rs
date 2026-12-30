@@ -2356,7 +2356,7 @@ fn paired_nodes(
 }
 
 /// How long computing one module-level value for a comparison may take.
-const IMPORT_LIMITS: eval::Limits = eval::Limits {
+pub(crate) const IMPORT_LIMITS: eval::Limits = eval::Limits {
     max_steps: 20_000,
     max_depth: 60,
 };

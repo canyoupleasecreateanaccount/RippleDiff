@@ -1,4 +1,4 @@
-"""known.py LATER OUT [--list KIND]: what the reports of the known regressions
+"""known.py LATER OUT [--list KIND | --each]: what the reports of the known regressions
 of the corpus say about the code that a later commit had to repair.
 
 LATER is what later.py wrote, OUT what run.sh of the pilot base wrote. Per
@@ -14,6 +14,8 @@ regression, the first of these that holds for a function both commits change:
   new        all such functions are new: there is nothing to compare with
   other      the later commit changes no function that the pull request does
   no report  the run did not finish
+
+--list names the regressions of one kind, --each prints a row for each one.
 """
 import collections
 import json
@@ -79,6 +81,7 @@ def kind(report, later):
 def main():
     later, out = sys.argv[1:3]
     listed = sys.argv[4] if sys.argv[3:4] == ["--list"] else None
+    each = sys.argv[3:4] == ["--each"]
     table, failed = collections.defaultdict(collections.Counter), 0
     for name in sorted(os.listdir(later)):
         if not name.endswith(".json"):
@@ -93,8 +96,12 @@ def main():
             continue
         k = kind(report, told)
         table[told["how"]][k] += 1
+        if each:
+            print(told["repo"], told["sha"], told["how"], told["by"], k, sep="\t")
         if k == listed:
             print(told["how"], name[:-5], told["by"][:8], json.dumps(told["functions"])[:300], sep="\t")
+    if each:
+        return
     print("| | " + " | ".join(table) + " | all |")
     total = sum(table.values(), collections.Counter())
     for k in ["runs", *KINDS]:

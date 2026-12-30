@@ -32,6 +32,25 @@ pub fn asked_in(key: &str) -> Option<&str> {
     name[1..].strip_suffix(quote)
 }
 
+/// The variable `key` asks about, when it is whether its text, or what is
+/// left of it without the spaces around, is empty.
+pub fn text_of(key: &str) -> Option<&str> {
+    let name = key.strip_prefix("?bool(os.getenv(")?;
+    let quote = name.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let (name, rest) = name[1..].split_once(quote)?;
+    matches!(rest, "))" | ").strip())").then_some(name)
+}
+
+/// The variable `key` asks about, when it is whether that is a given text,
+/// or one of some.
+pub fn compared_in(key: &str) -> Option<&str> {
+    let name = key.strip_prefix("?os.getenv(")?;
+    let quote = name.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let (name, rest) = name[1..].split_once(quote)?;
+    let given = rest.strip_prefix(") == ")?;
+    given.starts_with(['\'', '"', '*']).then_some(name)
+}
+
 #[derive(Default)]
 pub(super) struct Environ {
     /// The variables the stubs set.

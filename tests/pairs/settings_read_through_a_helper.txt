@@ -1,0 +1,92 @@
+Settings read through one helper that compares each with the same words: a
+constructor needs two of them, and one with a default does harm as `True`.
+=== base conf.py
+import logging
+import os
+
+YES = ["yes", "true", "True"]
+NO = ["no", "false", "False"]
+
+
+def setting(name, default=None, number=False):
+    text = os.getenv(name)
+    if text is None:
+        return default
+    if text in YES:
+        return True
+    if text in NO:
+        return False
+    return int(text) if number else text
+
+
+class Client:
+    def __init__(self, url, token):
+        if not url:
+            raise ValueError("a URL must be set")
+        if not token or token == "ChangeMe":
+            raise ValueError("a token must be set")
+        self.url = url.rstrip("/")
+        self.token = token
+
+
+class Helper:
+    def __init__(self):
+        self.url = setting("HUB_URL")
+        self.token = setting("HUB_TOKEN")
+        self.verify = setting("HUB_VERIFY", False)
+        self.name = setting("BOT_NAME")
+        self.scope = setting("BOT_SCOPE")
+        self.auto = setting("BOT_AUTO", False)
+        self.level = setting("BOT_LEVEL", "INFO")
+        self.port = setting("BOT_PORT", 9095, number=True)
+        level = getattr(logging, self.level.upper(), None)
+        if not isinstance(level, int):
+            raise ValueError(f"no such level: {self.level}")
+        self.client = Client(self.url, self.token)
+        self.title = f"{self.name}:{self.scope}"
+=== head conf.py
+import logging
+import os
+
+YES = ["yes", "true", "True"]
+NO = ["no", "false", "False"]
+
+
+def setting(name, default=None, number=False):
+    text = os.getenv(name)
+    if text is None:
+        return default
+    if text in YES:
+        return True
+    if text in NO:
+        return False
+    return int(text) if number else text
+
+
+class Client:
+    def __init__(self, url, token):
+        if not url:
+            raise ValueError("a URL must be set")
+        if not token or token == "ChangeMe":
+            raise ValueError("a token must be set")
+        self.url = url.rstrip("/")
+        self.token = token
+
+
+class Helper:
+    def __init__(self):
+        self.url = setting("HUB_URL")
+        self.token = setting("HUB_TOKEN")
+        self.verify = setting("HUB_VERIFY", False)
+        self.name = setting("BOT_NAME")
+        self.scope = setting("BOT_SCOPE")
+        self.auto = setting("BOT_AUTO", False)
+        self.level = setting("BOT_LEVEL", "INFO")
+        self.port = setting("BOT_PORT", 9095, number=True)
+        level = getattr(logging, self.level.upper(), None)
+        if not isinstance(level, int):
+            raise ValueError(f"no such level: {self.level}")
+        self.client = Client(self.url, self.token)
+        self.title = f"{self.scope}/{self.name}"
+=== expect
+conf.Helper.__init__: same_error outside_changed output_changed

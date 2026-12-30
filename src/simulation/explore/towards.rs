@@ -8,6 +8,7 @@
 //! turned it away, and the next run gives another one there.
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -16,7 +17,7 @@ use anyhow::Result;
 
 use super::{SPENT, SimEnv, answers_itself, incomparable, json, typed};
 use crate::fast::HashSet;
-use crate::languages::python::eval::is_late;
+use crate::languages::python::eval::{family_of, is_late};
 use crate::languages::python::value::Value;
 use crate::languages::python::way::Way;
 use crate::model::{RunStatus, SideRun, TypedValue};
@@ -25,6 +26,8 @@ use crate::simulation::{ScenarioRun, ScenarioSpec, run_summary};
 /// Runs that look for the way for one case, and how many of them may bring
 /// nothing new.
 const RUNS: usize = 60;
+/// Work left for the next step, once a run came further than all before.
+const FOR_A_STEP: u64 = 30_000;
 const IDLE: usize = 12;
 /// Cases of a round, once one came to the statement.
 const CASES: usize = 8;
@@ -56,6 +59,10 @@ pub(super) struct Towards {
     met: RefCell<BTreeSet<String>>,
 }
 
+/// How far the run came, how far away the answer is, which of the questions
+/// it is and how many answers were changed so far.
+type Order = (usize, Reverse<usize>, usize, Reverse<usize>);
+
 /// Answers to try, and how promising they are.
 struct Next {
     /// The answers of the run it goes on from, and those that are others.
@@ -63,7 +70,9 @@ struct Next {
     turned: Vec<(String, bool)>,
     /// The questions that turned a run away with the other answer.
     settled: BTreeSet<String>,
-    order: (usize, bool, bool, usize, std::cmp::Reverse<usize>),
+    order: Order,
+    /// How many answers earlier runs knew were changed for it.
+    cost: usize,
 }
 
 impl Next {
@@ -226,21 +235,20 @@ impl Towards {
             turned: Vec::new(),
             settled: BTreeSet::new(),
             order: Default::default(),
+            cost: 0,
         }];
         let mut seen: HashSet<u64> = HashSet::default();
-        let mut met: BTreeSet<String> = BTreeSet::new();
         let (mut furthest, mut idle) = (0, 0);
         // What led there, when both versions fail alike there: a value made
         // up for something else, as a rule. Something better is looked for.
         let mut failing: Option<BTreeMap<String, Value>> = None;
         for _ in 0..RUNS {
             // The most promising one, the earliest of equals.
-            let Some(i) = (0..open.len()).max_by_key(|&i| (open[i].order, std::cmp::Reverse(i)))
-            else {
+            let Some(i) = (0..open.len()).max_by_key(|&i| (open[i].order, Reverse(i))) else {
                 break;
             };
             let next = open.swap_remove(i);
-            let (reached, _, _, _, std::cmp::Reverse(changed)) = next.order;
+            let (reached, .., Reverse(changed)) = next.order;
             let given = next.answers();
             let mut asked = current.clone();
             for (key, answer) in &given {
@@ -281,6 +289,7 @@ impl Towards {
                 && ended(&r.after)
                 && !incomparable(&r);
             if there || progress.steps > self.furthest.get() {
+                super::extend_share(FOR_A_STEP);
                 self.furthest.set(progress.steps);
                 *self.found.borrow_mut() = so_far;
             }
@@ -304,6 +313,8 @@ impl Towards {
             // An endless loop asks something new in each pass.
             let used = || progress.used.iter().filter(|k| !is_late(k));
             ever.extend(used().cloned());
+            let asked = side.questions.iter().map(|(k, _)| k);
+            ever.extend(asked.filter(|k| !is_late(k)).cloned());
             if progress.steps > furthest || ever.len() > known {
                 furthest = furthest.max(progress.steps);
                 idle = 0;
@@ -337,9 +348,22 @@ impl Towards {
             }
             // An answer that lets the run pass one step may need other ones
             // before it: the run that gives it counts as having come as far.
+            let reached_before = reached;
             let reached = reached.max(progress.steps);
+            // The questions about the calls at one place (`row.get()#7`) with
+            // the same answer.
+            let mut families: BTreeMap<(String, bool), Vec<&String>> = BTreeMap::new();
+            for (key, _) in side.questions.iter().filter(|(k, _)| k.contains('#')) {
+                if let Some(answer) = answer_to(key) {
+                    families
+                        .entry((family_of(key), answer))
+                        .or_default()
+                        .push(key);
+                }
+            }
+            families.retain(|_, keys| keys.len() > 1);
             for (at, (key, since)) in turns.enumerate() {
-                if next.settled.contains(key) {
+                if next.settled.contains(key) || next.turned.iter().any(|(k, _)| k == key) {
                     continue;
                 }
                 let Some(answer) = answer_to(key) else {
@@ -352,34 +376,49 @@ impl Towards {
                     let others = others.filter(|other| **other != key);
                     turned.extend(others.map(|other| ((*other).clone(), false)));
                 }
-                let mut which = number;
-                for (key, answer) in &turned {
-                    if let Some(was) = all.get(key) {
-                        which = which.wrapping_sub(number_of(key, *was));
+                let family = families.get(&(family_of(key), answer));
+                let together: Option<Vec<(String, bool)>> =
+                    family.map(|keys| keys.iter().map(|k| ((*k).clone(), !answer)).collect());
+                let alone = usize::from(together.is_some());
+                for (one, turned) in together
+                    .into_iter()
+                    .map(|t| (0, t))
+                    .chain([(alone, turned)])
+                {
+                    let mut which = number;
+                    for (key, answer) in &turned {
+                        if let Some(was) = all.get(key) {
+                            which = which.wrapping_sub(number_of(key, *was));
+                        }
+                        which = which.wrapping_add(number_of(key, *answer));
                     }
-                    which = which.wrapping_add(number_of(key, *answer));
+                    if !seen.insert(which) {
+                        continue;
+                    }
+                    let mut settled = next.settled.clone();
+                    if since {
+                        settled.insert(key.clone());
+                    }
+                    // Nearer questions first, in the steps since and in the
+                    // calls that are open there; then those earlier runs knew.
+                    let known = one + usize::from(given.contains_key(key));
+                    let cost = known
+                        + if progress.steps > reached_before {
+                            0
+                        } else {
+                            next.cost
+                        };
+                    let far = (progress.asked.get(key))
+                        .map_or(0, |(step, depth)| progress.steps - step + depth);
+                    open.push(Next {
+                        of_run: all.clone(),
+                        turned,
+                        settled,
+                        cost,
+                        order: (reached, Reverse(3 * cost + far), at, Reverse(changed + 1)),
+                    });
                 }
-                if !seen.insert(which) {
-                    continue;
-                }
-                let mut settled = next.settled.clone();
-                if since {
-                    settled.insert(key.clone());
-                }
-                open.push(Next {
-                    of_run: all.clone(),
-                    turned,
-                    settled,
-                    order: (
-                        reached,
-                        since,
-                        !met.contains(key),
-                        at,
-                        std::cmp::Reverse(changed + 1),
-                    ),
-                });
             }
-            met.extend(used().cloned());
         }
         self.failed
             .set(self.failed.get() + usize::from(failing.is_some()));

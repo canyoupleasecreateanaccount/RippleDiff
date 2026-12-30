@@ -279,3 +279,9 @@ class dispatched_method:
             raise TypeError(f"{name} requires at least 1 positional argument")
         found = self._method.dispatcher._for(args[0])
         return found.__get__(self._obj, self._owner)(*args, **kwargs)
+
+
+class type_call:
+    @classmethod
+    def made(cls, *args, **kwargs):
+        return type.__call__(cls, *args, **kwargs)

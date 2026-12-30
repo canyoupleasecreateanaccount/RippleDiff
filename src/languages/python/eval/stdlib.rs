@@ -5,6 +5,7 @@
 //! made, and an input that raises after its items raises when the result
 //! reaches that point.
 
+use crate::languages::python::bytes;
 use std::rc::Rc;
 
 use super::*;
@@ -345,15 +346,21 @@ impl Interp<'_> {
         // `re.escape`: CPython 3.7+ escapes these characters only.
         if name == "re.escape" {
             return match args.as_slice() {
-                [Value::Str(s)] => {
-                    let mut out = String::with_capacity(s.len());
-                    for c in s.chars() {
-                        if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {
-                            out.push('\\');
+                [v @ (Value::Str(_) | Value::Bytes(_))] => {
+                    let escaped = |text: &str| {
+                        let mut out = String::with_capacity(text.len());
+                        for c in text.chars() {
+                            if "()[]{}?*+-|^$\\.&~# \t\n\r\x0b\x0c".contains(c) {
+                                out.push('\\');
+                            }
+                            out.push(c);
                         }
-                        out.push(c);
-                    }
-                    Ok(Some(Value::str(&out)))
+                        out
+                    };
+                    Ok(Some(match v {
+                        Value::Bytes(b) => bytes::of_latin(escaped(&bytes::latin(b)).chars()),
+                        v => Value::str(&escaped(value::as_str(v).unwrap_or_default())),
+                    }))
                 }
                 // The same text for the same value.
                 [v] if self.is_outside(v) => Ok(self.external_text("re.escape", vec![v.clone()])),

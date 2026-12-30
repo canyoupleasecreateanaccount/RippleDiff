@@ -1,0 +1,67 @@
+Functions that need many variables of the environment: all of them are set
+together, one with a default only when the code goes on without it.
+=== base settings.py
+import os
+
+
+def required(name):
+    value = os.getenv(name)
+    if not value:
+        raise RuntimeError(f"{name} is not set")
+    return value
+
+
+def stage():
+    value = os.getenv("APP_STAGE", "test")
+    if value not in ("test", "live"):
+        raise ValueError("APP_STAGE must be test or live")
+    return value
+
+
+class Settings:
+    def __init__(self):
+        self.db_url = required("DB_URL")
+        self.cache_url = required("CACHE_URL")
+        self.api_token = required("API_TOKEN")
+        self.bucket = required("BUCKET")
+        self.region = required("REGION")
+        self.queue_url = required("QUEUE_URL")
+        self.mail_host = required("MAIL_HOST")
+        self.mail_user = required("MAIL_USER")
+        self.sentry_url = required("SENTRY_URL")
+        self.client_id = required("CLIENT_ID")
+        self.client_secret = required("CLIENT_SECRET")
+        self.hook_secret = required("HOOK_SECRET")
+        self.sign_key = required("SIGN_KEY")
+        self.stage = stage()
+=== base app.py
+from settings import Settings
+
+
+def limit(plan):
+    settings = Settings()
+    if plan == "free":
+        return settings.stage, 1
+    return settings.stage, 5
+
+
+def bucket():
+    settings = Settings()
+    return settings.bucket + "/5"
+=== head app.py
+from settings import Settings
+
+
+def limit(plan):
+    settings = Settings()
+    if plan == "free":
+        return settings.stage, 1
+    return settings.stage, 6
+
+
+def bucket():
+    settings = Settings()
+    return settings.bucket + "/6"
+=== expect
+app.limit: same output_changed
+app.bucket: output_changed

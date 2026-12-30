@@ -2,8 +2,9 @@
 //! module functions, `re.Pattern` and `re.Match` methods and attributes.
 
 use super::*;
+use crate::languages::python::bytes;
 use crate::languages::python::regex::{self, Fail, Mode, Regex, Spans};
-use crate::languages::python::value::MatchVal;
+use crate::languages::python::value::{MatchVal, as_str, byte_view};
 use std::rc::Rc;
 
 /// `re` functions the evaluator computes.
@@ -101,17 +102,39 @@ fn int_arg(v: &Option<Value>, default: i64) -> R<Option<i64>> {
     }
 }
 
-/// The text a pattern is matched against.
-fn subject(v: &Value) -> R<(Rc<str>, Rc<[char]>)> {
+/// `v` as the characters of a text, and whether it is of bytes.
+fn characters(v: &Value) -> Option<(Vec<char>, bool)> {
+    if let Some(s) = as_str(v) {
+        return Some((s.chars().collect(), false));
+    }
+    let of_bytes = |b: &[u8]| (b.iter().map(|b| char::from(*b)).collect(), true);
     match v {
-        Value::Str(s) => Ok((s.clone(), s.chars().collect())),
-        other => Err(raise(
+        Value::Bytes(b) => Some(of_bytes(b)),
+        v => byte_view(v).map(|b| of_bytes(&b)),
+    }
+}
+
+/// The text the pattern `re` is matched against.
+fn subject(re: &Regex, v: &Value) -> R<Rc<[char]>> {
+    let Some((text, of_bytes)) = characters(v) else {
+        return Err(raise(
             "TypeError",
             format!(
                 "expected string or bytes-like object, got '{}'",
-                other.type_name()
+                v.type_name()
             ),
+        ));
+    };
+    match (re.bytes, of_bytes) {
+        (true, false) => Err(raise(
+            "TypeError",
+            "cannot use a bytes pattern on a string-like object",
         )),
+        (false, true) => Err(raise(
+            "TypeError",
+            "cannot use a string pattern on a bytes-like object",
+        )),
+        _ => Ok(text.into()),
     }
 }
 
@@ -148,14 +171,39 @@ impl Interp<'_> {
                 }
                 Ok(Some(r.clone()))
             }
-            Value::Str(s) => {
+            Value::List(_) | Value::Dict(_) | Value::Set(_, false) => Err(raise(
+                "TypeError",
+                format!("unhashable type: '{}'", pattern.type_name()),
+            )),
+            pattern => {
+                let Some((text, of_bytes)) = characters(pattern) else {
+                    return Err(raise(
+                        "TypeError",
+                        format!(
+                            "first argument must be string or compiled pattern, not {}",
+                            pattern.type_name()
+                        ),
+                    ));
+                };
                 let Ok(flags) = u32::try_from(flags) else {
                     self.unknown(
                         "these regular expression flags are outside the simulation subset",
                     );
                     return Ok(None);
                 };
-                match regex::compile(s, flags) {
+                if of_bytes && flags & regex::UNICODE != 0 {
+                    return Err(raise(
+                        "ValueError",
+                        "cannot use UNICODE flag with a bytes pattern",
+                    ));
+                }
+                let text: String = text.into_iter().collect();
+                let made = if of_bytes {
+                    regex::compile_bytes(&text, flags)
+                } else {
+                    regex::compile(&text, flags)
+                };
+                match made {
                     Ok(r) => Ok(Some(Rc::new(r))),
                     Err(why) => {
                         self.unknown(format!("re: {why}"));
@@ -163,13 +211,6 @@ impl Interp<'_> {
                     }
                 }
             }
-            other => Err(raise(
-                "TypeError",
-                format!(
-                    "first argument must be string or compiled pattern, not {}",
-                    other.type_name()
-                ),
-            )),
         }
     }
 
@@ -230,7 +271,7 @@ impl Interp<'_> {
             && args.get(at).is_some_and(outside)
             && args
                 .iter()
-                .all(|a| outside(a) || matches!(a, Value::Str(_) | Value::Int(_)))
+                .all(|a| outside(a) || matches!(a, Value::Str(_) | Value::Bytes(_) | Value::Int(_)))
         {
             let mut pieces = vec![Value::Pattern(re.clone())];
             pieces.extend(args);
@@ -239,7 +280,8 @@ impl Interp<'_> {
         match method {
             "match" | "search" | "fullmatch" | "findall" | "finditer" => {
                 let a = bind(method, &["string", "pos", "endpos"], 1, args, kwargs)?;
-                let (string, text) = subject(a[0].as_ref().unwrap_or(&Value::None))?;
+                let string = a[0].clone().unwrap_or(Value::None);
+                let text = subject(re, &string)?;
                 let (Some(pos), Some(endpos)) = (int_arg(&a[1], 0)?, int_arg(&a[2], i64::MAX)?)
                 else {
                     return Ok(None);
@@ -295,7 +337,8 @@ impl Interp<'_> {
             "sub" | "subn" => {
                 let a = bind(method, &["repl", "string", "count"], 2, args, kwargs)?;
                 let repl = a[0].clone().unwrap_or(Value::None);
-                let (string, text) = subject(a[1].as_ref().unwrap_or(&Value::None))?;
+                let string = a[1].clone().unwrap_or(Value::None);
+                let text = subject(re, &string)?;
                 let Some(count) = int_arg(&a[2], 0)? else {
                     return Ok(None);
                 };
@@ -305,27 +348,58 @@ impl Interp<'_> {
                     Ok(all) => all,
                     Err(why) => return Ok(self.unknown(format!("re: {why}"))),
                 };
-                let template = match &repl {
-                    Value::Str(t) => match parse_template(re, t) {
-                        Ok(t) => Some(t),
+                // A value from outside: what takes the place of the matches is
+                // up to it.
+                if self.is_outside(&repl) {
+                    if all.is_empty() && method == "sub" {
+                        return Ok(Some(re.value(&text)));
+                    }
+                    let pieces = vec![Value::Pattern(re.clone()), repl, string];
+                    return Ok(self.external_text(&format!("re.{method}"), pieces));
+                }
+                let called = match &repl {
+                    Value::Object(_) => {
+                        let args = vec![Some(repl.clone())];
+                        self.call_builtin("callable", args, Vec::new(), depth)?
+                    }
+                    v => Some(Value::Bool(matches!(v, Value::Func(_) | Value::Class(_)))),
+                };
+                let template = match characters(&repl) {
+                    _ if called == Some(Value::Bool(true)) => None,
+                    _ if called.is_none() => return Ok(None),
+                    Some((t, of_bytes)) => match parse_template(re, &t) {
+                        Ok(t) => Some((t, of_bytes)),
                         Err(why) => return Ok(self.unknown(format!("re: {why}"))),
                     },
-                    Value::Func(_) | Value::Class(_) => None,
-                    other => {
+                    None => {
                         return Err(raise(
                             "TypeError",
-                            format!("expected str instance, {} found", other.type_name()),
+                            format!(
+                                "decoding to str: need a bytes-like object, {} found",
+                                repl.type_name()
+                            ),
                         ));
                     }
                 };
-                let mut out = String::new();
+                // The pieces of the result: the text between the matches and
+                // what takes the place of each.
+                let mut out: Vec<Value> = Vec::new();
                 let mut last = 0;
                 let n = all.len();
                 for spans in all {
                     let (s, e) = (spans[0].unwrap_or(0), spans[1].unwrap_or(0));
-                    out.extend(&text[last..s]);
+                    if last < s {
+                        out.push(re.value(&text[last..s]));
+                    }
                     match &template {
-                        Some(t) => out.push_str(&expand(t, &text, &spans)),
+                        Some((t, of_bytes)) => {
+                            let new = expand(t, &text, &spans);
+                            out.push(if *of_bytes {
+                                bytes::of_latin(new)
+                            } else {
+                                Value::str(&new.into_iter().collect::<String>())
+                            });
+                        }
                         None => {
                             self.step()?;
                             let m = Value::Match(Rc::new(MatchVal {
@@ -337,40 +411,35 @@ impl Interp<'_> {
                                 endpos: text.len(),
                             }));
                             match self.call_value(&repl, vec![Some(m)], Vec::new(), depth + 1)? {
-                                Some(Value::Str(r)) => out.push_str(&r),
-                                Some(other) => {
-                                    return Err(raise(
-                                        "TypeError",
-                                        format!(
-                                            "expected str instance, {} found",
-                                            other.type_name()
-                                        ),
-                                    ));
-                                }
+                                // `None` leaves nothing.
+                                Some(Value::None) => {}
+                                Some(new) => out.push(new),
                                 None => return Ok(None),
                             }
                         }
                     }
                     last = e;
                 }
-                out.extend(&text[last..]);
-                let s = Value::str(&out);
+                if last < text.len() {
+                    out.push(re.value(&text[last..]));
+                }
+                let Some(joined) = self.pieces_joined(re, out)? else {
+                    return Ok(None);
+                };
                 Ok(Some(if method == "subn" {
-                    Value::tuple(vec![s, Value::Int(n as i64)])
+                    Value::tuple(vec![joined, Value::Int(n as i64)])
                 } else {
-                    s
+                    joined
                 }))
             }
             "split" => {
                 let a = bind(method, &["string", "maxsplit"], 1, args, kwargs)?;
-                let (_, text) = subject(a[0].as_ref().unwrap_or(&Value::None))?;
+                let text = subject(re, a[0].as_ref().unwrap_or(&Value::None))?;
                 let Some(maxsplit) = int_arg(&a[1], 0)? else {
                     return Ok(None);
                 };
                 if maxsplit < 0 {
-                    return Ok(Some(Value::list(vec![Value::str(
-                        &text.iter().collect::<String>(),
-                    )])));
+                    return Ok(Some(Value::list(vec![re.value(&text)])));
                 }
                 let r = self.re_run(|b| re.find_all(&text, maxsplit as usize, b))?;
                 let all = match r {
@@ -381,18 +450,38 @@ impl Interp<'_> {
                 let mut last = 0;
                 for spans in all {
                     let (s, e) = (spans[0].unwrap_or(0), spans[1].unwrap_or(0));
-                    out.push(Value::str(&text[last..s].iter().collect::<String>()));
+                    out.push(re.value(&text[last..s]));
                     for g in 1..=re.groups {
-                        out.push(group_value(&text, &spans, g).unwrap_or(Value::None));
+                        out.push(group_value(re, &text, &spans, g).unwrap_or(Value::None));
                     }
                     last = e;
                 }
-                out.push(Value::str(&text[last..].iter().collect::<String>()));
+                out.push(re.value(&text[last..]));
                 Ok(Some(Value::list(out)))
             }
             other => Ok(self.unknown(format!(
                 "re.Pattern.{other}() is outside the simulation subset"
             ))),
+        }
+    }
+
+    /// The pieces of a text with substitutions as one.
+    fn pieces_joined(&mut self, re: &Regex, pieces: Vec<Value>) -> R<Val> {
+        let empty = re.value(&[]);
+        if !re.bytes {
+            let pieces = Value::list(pieces);
+            if let Some(r) = self.joined_outside("", &pieces) {
+                return Ok(r);
+            }
+            let pieces = pieces.seq_items().unwrap_or_default();
+            return self.flow(value::join("", &pieces));
+        }
+        if pieces.iter().any(|v| self.is_outside(v)) {
+            return Ok(self.external_text("join", vec![empty, Value::tuple(pieces)]));
+        }
+        match bytes::method(&[], "join", &[Value::list(pieces)], &[]) {
+            Some(flow) => self.flow(flow),
+            None => Ok(None),
         }
     }
 
@@ -413,7 +502,7 @@ impl Interp<'_> {
             };
             i.ok_or_else(|| raise("IndexError", "no such group"))
         };
-        let get = |g: usize| group_value(&m.text, &m.spans, g);
+        let get = |g: usize| m.group(g);
         match method {
             "group" => {
                 if !kwargs.is_empty() {
@@ -476,11 +565,12 @@ impl Interp<'_> {
             }
             "expand" => {
                 let a = bind(method, &["template"], 1, args, kwargs)?;
-                let Some(Value::Str(t)) = &a[0] else {
-                    return Ok(self.unknown("Match.expand() of a non-str template"));
+                let template = a[0].as_ref().and_then(characters);
+                let Some((t, _)) = template.filter(|(_, b)| *b == m.re.bytes) else {
+                    return Ok(self.unknown("Match.expand() of a template of another kind"));
                 };
-                match parse_template(&m.re, t) {
-                    Ok(t) => Ok(Some(Value::str(&expand(&t, &m.text, &m.spans)))),
+                match parse_template(&m.re, &t) {
+                    Ok(t) => Ok(Some(m.re.value(&expand(&t, &m.text, &m.spans)))),
                     Err(why) => Ok(self.unknown(format!("re: {why}"))),
                 }
             }
@@ -499,7 +589,7 @@ impl Interp<'_> {
 pub(super) fn re_attribute(v: &Value, attr: &str) -> Option<Value> {
     match v {
         Value::Pattern(r) => Some(match attr {
-            "pattern" => Value::str(&r.pattern),
+            "pattern" => r.source(),
             "flags" => Value::Int(i64::from(r.flags)),
             "groups" => Value::Int(r.groups as i64),
             "groupindex" => Value::dict(
@@ -511,7 +601,7 @@ pub(super) fn re_attribute(v: &Value, attr: &str) -> Option<Value> {
             _ => return None,
         }),
         Value::Match(m) => Some(match attr {
-            "string" => Value::Str(m.string.clone()),
+            "string" => m.string.clone(),
             "re" => Value::Pattern(m.re.clone()),
             "pos" => Value::Int(m.pos as i64),
             "endpos" => Value::Int(m.endpos as i64),
@@ -521,9 +611,9 @@ pub(super) fn re_attribute(v: &Value, attr: &str) -> Option<Value> {
     }
 }
 
-fn group_value(text: &[char], spans: &Spans, g: usize) -> Option<Value> {
+fn group_value(re: &Regex, text: &[char], spans: &Spans, g: usize) -> Option<Value> {
     match (spans.get(2 * g)?, spans.get(2 * g + 1)?) {
-        (Some(s), Some(e)) => Some(Value::str(&text[*s..*e].iter().collect::<String>())),
+        (Some(s), Some(e)) => Some(re.value(&text[*s..*e])),
         _ => None,
     }
 }
@@ -549,7 +639,7 @@ fn find_from(re: &Regex, text: &[char], pos: usize, budget: &mut u64) -> Result<
 /// One item of `findall`: the match, its only group, or a tuple of groups
 /// (`''` for groups that did not take part).
 fn findall_item(re: &Regex, text: &[char], spans: &Spans) -> Value {
-    let text_of = |g| group_value(text, spans, g).unwrap_or_else(|| Value::str(""));
+    let text_of = |g| group_value(re, text, spans, g).unwrap_or_else(|| re.value(&[]));
     match re.groups {
         0 => text_of(0),
         1 => text_of(1),
@@ -563,8 +653,7 @@ enum Piece {
 }
 
 /// A replacement template: text and group references.
-fn parse_template(re: &Regex, t: &str) -> Result<Vec<Piece>, String> {
-    let chars: Vec<char> = t.chars().collect();
+fn parse_template(re: &Regex, chars: &[char]) -> Result<Vec<Piece>, String> {
     let mut out = Vec::new();
     let mut text = String::new();
     let mut i = 0;
@@ -677,11 +766,11 @@ fn parse_template(re: &Regex, t: &str) -> Result<Vec<Piece>, String> {
 }
 
 /// A template filled in (groups that did not take part are empty).
-fn expand(t: &[Piece], text: &[char], spans: &Spans) -> String {
-    let mut out = String::new();
+fn expand(t: &[Piece], text: &[char], spans: &Spans) -> Vec<char> {
+    let mut out = Vec::new();
     for p in t {
         match p {
-            Piece::Text(s) => out.push_str(s),
+            Piece::Text(s) => out.extend(s.chars()),
             Piece::Group(g) => {
                 if let (Some(Some(s)), Some(Some(e))) = (spans.get(2 * g), spans.get(2 * g + 1)) {
                     out.extend(&text[*s..*e]);

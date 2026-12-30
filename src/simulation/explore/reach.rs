@@ -24,11 +24,12 @@ use crate::languages::python::enums::dotted;
 use crate::languages::python::eval::endless::is_interrupt;
 use crate::languages::python::eval::raising::{is_likely, raised_by};
 use crate::languages::python::eval::{
-    HAS_ITEMS, SECOND_ITEM, SET_BEFORE, environ, exception_matches, second_item,
+    HAS_ITEMS, SECOND_ITEM, SET_BEFORE, environ, exception_matches, second_item, wrappers_of,
 };
 use crate::languages::python::value::Value;
 use crate::languages::python::way::{Following, Way};
 use crate::model::{ExploreCase, TypedValue};
+use crate::simulation::IMPORT_LIMITS;
 
 /// Cases added at most, and of them for one statement.
 const ADDED: usize = 24;
@@ -72,19 +73,65 @@ pub(super) fn is_given(question: &str) -> bool {
     makes_raise(question) || is_interrupt(question) || question.ends_with(SECOND_ITEM)
 }
 
-/// Rounds that set more variables of the environment, and variables set one
-/// by one.
-pub(super) const VARIABLES: usize = 3;
+/// Rounds of a few cases that set more variables of the environment, and
+/// variables set one by one.
+pub(super) const VARIABLES: usize = 24;
+pub(super) const PROBES: usize = 4;
 const ALONE: usize = 4;
 
+thread_local! {
+    /// The function this thread looks at, and the variables of the
+    /// environment it was found not to do without.
+    static FOUND: std::cell::RefCell<(String, Vec<String>)> = const {
+        std::cell::RefCell::new((String::new(), Vec::new()))
+    };
+}
+
+/// The questions whether the variables are set that an earlier look at
+/// `entry` came to.
+pub(super) fn variables_found(entry: &str) -> Vec<String> {
+    FOUND.with(|f| {
+        let f = f.borrow();
+        if f.0 == entry {
+            f.1.clone()
+        } else {
+            Vec::new()
+        }
+    })
+}
+
+/// Keeps what of `stubs` was not `given`.
+pub(super) fn note_variables(
+    entry: &str,
+    stubs: &BTreeMap<String, Value>,
+    given: &BTreeMap<String, Value>,
+) {
+    let found = stubs.keys().filter(|q| !given.contains_key(*q));
+    let found = (entry.to_owned(), found.cloned().collect());
+    FOUND.with(|f| f.replace(found));
+}
+
 /// The questions whether the variables of the environment are set that the
-/// cases read and did not find, but for those in `given`.
-pub(super) fn not_set(cases: &[ExploreCase], given: &BTreeMap<String, Value>) -> Vec<String> {
+/// cases read and did not find, but for those in `given`: all, or the `last`
+/// one of each case.
+pub(super) fn not_set(
+    cases: &[ExploreCase],
+    given: &BTreeMap<String, Value>,
+    last: bool,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for name in cases.iter().flat_map(|c| &c.not_set) {
-        let q = environ::question(name);
-        if !given.contains_key(&q) && !out.contains(&q) {
-            out.push(q);
+    for case in cases {
+        let missing = case.not_set.iter().map(|name| environ::question(name));
+        let missing: Vec<String> = missing.filter(|q| !given.contains_key(q)).collect();
+        let from = if last {
+            missing.len().saturating_sub(1)
+        } else {
+            0
+        };
+        for q in &missing[from..] {
+            if !out.contains(q) {
+                out.push(q.clone());
+            }
         }
     }
     out
@@ -363,6 +410,16 @@ fn with_a_way(
     // What a constructor and the modules leave, what other code has set for
     // the function itself, and for what it calls.
     let state = |own| places::state(&entry, &[after, before], own);
+    // What decorators put around the function runs first.
+    let around = [before, after].map(|env| wrappers_of(env, &entry, IMPORT_LIMITS));
+    let from_outside = |v: usize, env: &dyn SimEnv, way: Way| {
+        around[v].iter().rev().fold(way, |way, (wrapper, name)| {
+            let first = env
+                .function(wrapper)
+                .and_then(|(def, ..)| Way::to_call(def, name));
+            first.and_then(|f| way.after(&f)).unwrap_or(way)
+        })
+    };
     let mut last = BTreeSet::from([String::new()]);
     // Then once more with inputs of the classes of the analyzed code that
     // stand for any value too.
@@ -389,6 +446,7 @@ fn with_a_way(
                     left[v].iter().find_map(|&n| {
                         let way = (!tried.contains(&(v, n)))
                             .then(|| Way::to(def, &|node| statements.is_at(v, n, node)))??;
+                        let way = from_outside(v, env, way);
                         (!stuck.iter().any(|&s| way.passes(s))).then_some((v, n, way))
                     })
                 });
@@ -444,6 +502,8 @@ fn with_a_way(
                     }
                     // The constructor of `self` failed, or not.
                     if towards.furthest() > 0 {
+                        // As far as this, the next ones need not look again.
+                        known = towards.found();
                         stuck.extend(towards.stuck_at());
                         break;
                     }
@@ -788,7 +848,7 @@ fn with_variables(
     mut left: [BTreeSet<u32>; 2],
 ) -> Result<[BTreeSet<u32>; 2]> {
     let given = options.fixed_stubs;
-    let first = not_set(&best.cases, given);
+    let first = not_set(&best.cases, given, false);
     let mut turns: Vec<Vec<String>> = Vec::new();
     if first.len() > 1 {
         turns.extend(first.iter().take(ALONE).map(|q| vec![q.clone()]));
@@ -817,7 +877,7 @@ fn with_variables(
         };
         let next = explore_rounds(before, after, &best.entry, &with_them)?;
         if rounds < VARIABLES {
-            let more = not_set(&next.cases, &stubs);
+            let more = not_set(&next.cases, &stubs, false);
             if !more.is_empty() {
                 next_turn = Some(questions.iter().cloned().chain(more).collect());
             }

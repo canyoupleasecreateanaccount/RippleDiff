@@ -40,7 +40,7 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 - An attribute that no class of the repository has, read by a mixin or by a base of a class that also derives from outside code (`self.attachments` in `class PicturesMixin`), is a value from outside. These methods failed with `AttributeError` in every case.
 
-- Code that reads variables of the environment runs with them too. When every case fails because a variable is not set (`sys.exit(1)`, `raise ValueError("no BUCKET")`), or a changed line is only reached with one, Explore sets it, and a note names it. A scenario does the same with the stub `"?os.environ['BUCKET'] is set": true`.
+- Code that reads variables of the environment runs with them too. When every case fails because a variable is not set (`sys.exit(1)`, `raise ValueError("no BUCKET")`), or a changed line is only reached with one, Explore sets it, and a note names it; so do functions that need a dozen of them. A scenario does the same with the stub `"?os.environ['BUCKET'] is set": true`.
 
 - A method of a class whose framework calls `setup(...)` or the like before it gets the attributes that method sets, also when the class has a base outside the repository. A dataclass whose `__post_init__` refuses every value made up for it is used with these values, and what only such an object shows is of medium confidence.
 
@@ -58,7 +58,14 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 - An object the code is given, or gives to a constructor, gets what other code sets on it, as the objects a constructor makes do.
 
+- Rows of a database made into dictionaries by the names of their columns (`dict(zip(columns, row))`, `{d.name: v for d, v in zip(cursor.description, row)}`) have every key the code reads. Only the first key was there, and reading a second one ended the case with a `KeyError`: 260 functions in 59 of 207 repositories.
+
+- A function behind decorators of the repository (`@needs_login`, `@permission("edit")`) is run past what they check: the way to a changed line starts in the function the decorator puts around it. On a pull request to a web application none of the six changed lines ran; now all of them do.
+
 - More of Python is run, each compared with CPython 3.13:
+  - Regular expressions over bytes (`re.compile(rb"\d+").findall(data)`): they failed with a `TypeError` Python does not raise. `re.sub` with a `partial`, a method, an object with `__call__` or a value from outside in place of a function.
+  - Classes whose metaclass builds objects through a method of the class (`return cls.__create__(*args)` with `__create__ = classmethod(type.__call__)`, as in ibis): they failed with a `TypeError` Python does not raise. `type.__call__(cls, ...)`, and a metaclass that sets `__slots__`.
+  - Objects without a `__dict__` (every class has `__slots__`): the `AttributeError` for storing another attribute, for `obj.__dict__` and for `vars(obj)`; what is in a slot is not in `obj.__dict__`.
   - `super().method()` of a mixin, and of a class whose base is outside the repository: Explore asks what comes next and names it. Keywords that a PyQt constructor hands on to the next class are handed on.
   - `shlex.split`, `shlex.join` and `shlex.quote`; `pow` with three arguments; `timedelta` with fractions, and its errors; `isinstance` and `issubclass` with something that is no type.
   - `globals()["NAME"]`, `globals().get("NAME")`, `"NAME" in globals()` and `globals()["NAME"] = value`.

@@ -168,7 +168,8 @@ pub enum Value {
 #[derive(Debug)]
 pub struct MatchVal {
     pub re: Rc<super::regex::Regex>,
-    pub string: Rc<str>,
+    /// The object matched against.
+    pub string: Value,
     pub text: Rc<[char]>,
     pub spans: super::regex::Spans,
     pub pos: usize,
@@ -177,9 +178,9 @@ pub struct MatchVal {
 
 impl MatchVal {
     /// The text of group `g`, `None` when it did not take part.
-    pub fn group(&self, g: usize) -> Option<String> {
+    pub fn group(&self, g: usize) -> Option<Value> {
         match (self.spans.get(2 * g)?, self.spans.get(2 * g + 1)?) {
-            (Some(s), Some(e)) => Some(self.text[*s..*e].iter().collect()),
+            (Some(s), Some(e)) => Some(self.re.value(&self.text[*s..*e])),
             _ => None,
         }
     }
@@ -1940,7 +1941,7 @@ fn measured<E: Entered>(v: &Value, entered: &mut E, budget: usize) -> Result<usi
             Value::Str(s) => 1 + s.len() / 4,
             Value::Bytes(b) => 1 + b.len() / 4,
             Value::BigInt(b) => 1 + (b.bits() / 16) as usize,
-            Value::Match(m) => 1 + m.string.len() / 4,
+            Value::Match(m) => 1 + m.text.len() / 4,
             _ => 1,
         };
         if *left < own {
@@ -2809,7 +2810,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
         // CPython adds the file path, which differs between checkouts.
         Value::Module(m) => format!("<module '{m}'>"),
         Value::Pattern(r) => {
-            let pat = repr_at(&Value::str(&r.pattern), depth + 1);
+            let pat = repr_at(&r.source(), depth + 1);
             let names = [
                 (super::regex::IGNORECASE, "re.IGNORECASE"),
                 (super::regex::MULTILINE, "re.MULTILINE"),
@@ -2832,7 +2833,7 @@ fn repr_at(v: &Value, depth: usize) -> String {
             "<re.Match object; span=({}, {}), match={}>",
             m.spans[0].unwrap_or(0),
             m.spans[1].unwrap_or(0),
-            repr_at(&Value::str(&m.group(0).unwrap_or_default()), depth + 1)
+            repr_at(&m.group(0).unwrap_or(Value::None), depth + 1)
         ),
         Value::Range(a, b, 1) => format!("range({a}, {b})"),
         Value::Range(a, b, s) => format!("range({a}, {b}, {s})"),

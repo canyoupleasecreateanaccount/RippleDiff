@@ -1,0 +1,125 @@
+A changed line behind a decorator that checks the session, and behind a
+dictionary other code fills.
+=== base auth.py
+from functools import wraps
+
+from flask import jsonify, request
+
+from store import find_token, find_user, rules
+
+
+def sessions_of(key):
+    if not key:
+        return None
+    row = find_token(key)
+    if row is None:
+        return None
+    if row.get("expired"):
+        return None
+    return row
+
+
+def allowed(user, perm):
+    if user.get("role") == "admin":
+        return True
+    return perm in rules(user)
+
+
+def needs(perms=None):
+    def decorator(f):
+        @wraps(f)
+        def inner(*args, **kwargs):
+            session = None
+            header = request.headers.get("Authorization", "")
+            if header.startswith("Bearer x_"):
+                session = sessions_of(header[9:])
+            if not session:
+                session = sessions_of(request.cookies.get("sid"))
+            if not session:
+                return jsonify({"error": "no session"}), 401
+            user = find_user(session["user"])
+            if user is None:
+                return jsonify({"error": "no user"}), 401
+            if not user.get("enabled"):
+                return jsonify({"error": "disabled"}), 401
+            for p in perms or ():
+                if not allowed(user, p):
+                    return jsonify({"error": "denied"}), 403
+            request.session = session
+            return f(*args, **kwargs)
+
+        return inner
+
+    return decorator
+=== base shared.py
+managers = {}
+sessions = {}
+=== base clusters.py
+from flask import request
+
+from client import Client
+from shared import managers
+
+
+def connect():
+    data = request.json
+    managers[data["id"]] = Client(data["host"])
+=== base helpers.py
+from flask import jsonify
+
+from shared import managers
+
+
+def manager_of(cluster):
+    if cluster not in managers:
+        return None, (jsonify({"error": "no cluster"}), 404)
+    manager = managers[cluster]
+    if not manager.is_connected:
+        return None, (jsonify({"error": "not connected"}), 503)
+    return manager, None
+=== base app.py
+from flask import jsonify, request
+
+from auth import needs
+from helpers import manager_of
+
+
+@needs(perms=["vm.start", "vm.view"])
+def upload(cluster, name):
+    manager, error = manager_of(cluster)
+    if error:
+        return error
+    if "file" not in request.files:
+        return jsonify({"error": "no file"}), 400
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "no name"}), 400
+    with open("/tmp/x", "rb") as fh:
+        response = manager.post(name, files={"f": fh})
+    if response.status_code == 200:
+        return jsonify({"ok": True})
+    return jsonify({"error": response.text}), response.status_code
+=== head app.py
+from flask import jsonify, request
+
+from auth import needs
+from helpers import manager_of
+
+
+@needs(perms=["vm.start", "vm.view"])
+def upload(cluster, name):
+    manager, error = manager_of(cluster)
+    if error:
+        return error
+    if "file" not in request.files:
+        return jsonify({"error": "no file"}), 400
+    file = request.files["file"]
+    if not file.filename:
+        return jsonify({"error": "no name"}), 400
+    with open("/tmp/x", "rb") as fh:
+        response = manager.post(name, data=fh, timeout=60)
+    if response.status_code == 200:
+        return jsonify({"ok": True})
+    return jsonify({"error": response.text}), response.status_code
+=== expect
+app.upload: same outside_changed

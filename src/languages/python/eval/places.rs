@@ -126,6 +126,15 @@ impl Interp<'_> {
         Ok(())
     }
 
+    /// The same for a name bound to a literal, which is read without a look
+    /// at what the run has bound (`managers = {}`).
+    pub(super) fn fill_constant(&mut self, full: &str) -> R<()> {
+        match self.places.names.is_empty() || self.importing > 0 {
+            true => Ok(()),
+            false => self.fill_name(full),
+        }
+    }
+
     /// The value given for a place. One its class does not make in this
     /// version is a value from outside.
     fn built_place(&mut self, place: &str, given: &Value) -> R<Val> {

@@ -1,0 +1,120 @@
+Classes whose metaclass calls a class method to build them.
+=== base app.py
+class AbstractMeta(type):
+    def __new__(metacls, clsname, bases, dct, **kwargs):
+        dct.setdefault("__slots__", ())
+        return super().__new__(metacls, clsname, bases, dct, **kwargs)
+
+    def __call__(cls, *args, **kwargs):
+        return cls.__create__(*args, **kwargs)
+
+
+class Abstract(metaclass=AbstractMeta):
+    __slots__ = ("__weakref__",)
+    __create__ = classmethod(type.__call__)
+
+
+class Immutable(Abstract):
+    def __setattr__(self, name, _):
+        raise AttributeError(name)
+
+
+class Annotable(Abstract):
+    @classmethod
+    def __create__(cls, *args, **kwargs):
+        kwargs = cls.bound(args, kwargs)
+        return super().__create__(**kwargs)
+
+    @classmethod
+    def bound(cls, args, kwargs):
+        names = [n for n in cls.__annotations__]
+        out = dict(zip(names, args))
+        out.update(kwargs)
+        return out
+
+
+class Concrete(Immutable, Annotable):
+    __slots__ = ("__args__",)
+
+    def __init__(self, **kwargs):
+        args = []
+        for name, value in kwargs.items():
+            args.append(value)
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "__args__", tuple(args))
+
+
+class Point(Concrete):
+    __slots__ = ("x", "y")
+    x: int
+    y: int
+
+
+def point(a, b):
+    p = Point(a, y=b)
+    return p.x, p.y, p.__args__, 5
+
+
+def plain(a):
+    return isinstance(Immutable(), Abstract), a, 5
+=== head app.py
+class AbstractMeta(type):
+    def __new__(metacls, clsname, bases, dct, **kwargs):
+        dct.setdefault("__slots__", ())
+        return super().__new__(metacls, clsname, bases, dct, **kwargs)
+
+    def __call__(cls, *args, **kwargs):
+        return cls.__create__(*args, **kwargs)
+
+
+class Abstract(metaclass=AbstractMeta):
+    __slots__ = ("__weakref__",)
+    __create__ = classmethod(type.__call__)
+
+
+class Immutable(Abstract):
+    def __setattr__(self, name, _):
+        raise AttributeError(name)
+
+
+class Annotable(Abstract):
+    @classmethod
+    def __create__(cls, *args, **kwargs):
+        kwargs = cls.bound(args, kwargs)
+        return super().__create__(**kwargs)
+
+    @classmethod
+    def bound(cls, args, kwargs):
+        names = [n for n in cls.__annotations__]
+        out = dict(zip(names, args))
+        out.update(kwargs)
+        return out
+
+
+class Concrete(Immutable, Annotable):
+    __slots__ = ("__args__",)
+
+    def __init__(self, **kwargs):
+        args = []
+        for name, value in kwargs.items():
+            args.append(value)
+            object.__setattr__(self, name, value)
+        object.__setattr__(self, "__args__", tuple(args))
+
+
+class Point(Concrete):
+    __slots__ = ("x", "y")
+    x: int
+    y: int
+
+
+def point(a, b):
+    p = Point(a, y=b)
+    return p.x, p.y, p.__args__, 6
+
+
+def plain(a):
+    return isinstance(Immutable(), Abstract), a, 6
+=== expect
+app.point: output_changed
+app.plain: output_changed

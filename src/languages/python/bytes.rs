@@ -18,6 +18,16 @@ pub fn value(b: &[u8]) -> Value {
     Value::Bytes(Rc::from(b))
 }
 
+/// One character for each byte.
+pub fn latin(b: &[u8]) -> String {
+    b.iter().map(|b| char::from(*b)).collect()
+}
+
+/// The bytes of such a text.
+pub fn of_latin(text: impl IntoIterator<Item = char>) -> Value {
+    Value::Bytes(text.into_iter().map(|c| c as u8).collect())
+}
+
 fn ok(b: &[u8]) -> Flow {
     if b.len() > MAX_STR_LEN {
         return too_long();
@@ -913,7 +923,6 @@ pub fn percent(fmt: &[u8], args: &Value, outside: &dyn Fn(&Value) -> bool) -> Fl
         exc: exc.into(),
         msg,
     };
-    let latin = |b: &[u8]| b.iter().map(|b| char::from(*b)).collect::<String>();
     let given: Vec<Value> = match args {
         Value::Tuple(items) => items.to_vec(),
         one => vec![one.clone()],

@@ -1,0 +1,91 @@
+Rows of a database made into dictionaries: the keys are the names of the
+columns, all of them.
+=== base db.py
+def one(conn, uid):
+    with conn.cursor() as cur:
+        cur.execute("select * from users where id = %s", (uid,))
+        row = cur.fetchone()
+        if row is None:
+            return None
+        names = [d[0] for d in cur.description]
+        return dict(zip(names, row))
+
+
+def other(conn, uid):
+    cur = conn.cursor()
+    cur.execute("select * from users where id = %s", (uid,))
+    row = cur.fetchone()
+    if row is None:
+        return None
+    return {d.name: v for d, v in zip(cur.description, row)}
+
+
+def third(conn, uid):
+    cur = conn.cursor()
+    row = cur.fetchone()
+    return {d[0]: row[i] for i, d in enumerate(cur.description)}
+
+
+def all_rows(conn):
+    cur = conn.cursor()
+    names = [d[0] for d in cur.description]
+    return [dict(zip(names, row)) for row in cur.fetchall()]
+=== base app.py
+from db import all_rows, one, other, third
+
+
+def show(conn, uid):
+    user = one(conn, uid)
+    if user is None or user["plan"] == "free":
+        return None
+    return user["name"], user["repository"], 5
+
+
+def show_other(conn, uid):
+    user = other(conn, uid)
+    if user is None or user["plan"] == "free":
+        return None
+    return user["name"], user["repository"], 5
+
+
+def show_third(conn, uid):
+    user = third(conn, uid)
+    if user["plan"] == "free":
+        return None
+    return user["name"], user.get("repository"), 5
+
+
+def show_all(conn):
+    return [(u["name"], u["plan"], 5) for u in all_rows(conn) if u["age"] > 3]
+=== head app.py
+from db import all_rows, one, other, third
+
+
+def show(conn, uid):
+    user = one(conn, uid)
+    if user is None or user["plan"] == "free":
+        return None
+    return user["name"], user["repository"], 6
+
+
+def show_other(conn, uid):
+    user = other(conn, uid)
+    if user is None or user["plan"] == "free":
+        return None
+    return user["name"], user["repository"], 6
+
+
+def show_third(conn, uid):
+    user = third(conn, uid)
+    if user["plan"] == "free":
+        return None
+    return user["name"], user.get("repository"), 6
+
+
+def show_all(conn):
+    return [(u["name"], u["plan"], 6) for u in all_rows(conn) if u["age"] > 3]
+=== expect
+app.show: same same_error output_changed
+app.show_other: same same_error output_changed
+app.show_third: same same_error output_changed
+app.show_all: same same_error output_changed

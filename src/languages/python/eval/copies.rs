@@ -523,7 +523,7 @@ impl Interp<'_> {
                 None => return Ok(None),
             },
             false => {
-                let mut items = object_dicts::attribute_items(o);
+                let mut items = object_dicts::attribute_items(o, &[]);
                 items.retain(|(k, _)| match as_str(k) {
                     Some("args") => exception.is_none(),
                     Some(k) => !fields || !o.fields.iter().any(|f| f == k),

@@ -1,0 +1,79 @@
+Substitutions with functions and with values from outside.
+=== base app.py
+import os
+import re
+from functools import partial
+
+
+def filled(text):
+    return re.sub(r"\$(\w+)", lambda m: os.environ.get(m.group(1), ""), "a $HOME b" + text), 5
+
+
+def named(conn, text):
+    return re.sub("a", conn.name, "abc" + text), 5
+
+
+def dropped(text):
+    return re.sub(r"\d", lambda m: None, "a1b2" + text), 5
+
+
+def other(name, m):
+    return name + m.group(0)
+
+
+def bound(text):
+    return re.sub(r"\d", partial(other, "x"), "a1b2" + text), 5
+
+
+class Up:
+    def __call__(self, m):
+        return m.group(0).upper()
+
+    def low(self, m):
+        return m.group(0).lower() + "."
+
+
+def objects(text):
+    return re.sub(r"[ab]", Up(), "a1b2" + text), re.sub(r"[AB]", Up().low, "A1B2" + text), re.sub(r"[AB]", str, "A1" + text), 5
+=== head app.py
+import os
+import re
+from functools import partial
+
+
+def filled(text):
+    return re.sub(r"\$(\w+)", lambda m: os.environ.get(m.group(1), ""), "a $HOME b" + text), 6
+
+
+def named(conn, text):
+    return re.sub("a", conn.name, "abc" + text), 6
+
+
+def dropped(text):
+    return re.sub(r"\d", lambda m: None, "a1b2" + text), 6
+
+
+def other(name, m):
+    return name + m.group(0)
+
+
+def bound(text):
+    return re.sub(r"\d", partial(other, "x"), "a1b2" + text), 6
+
+
+class Up:
+    def __call__(self, m):
+        return m.group(0).upper()
+
+    def low(self, m):
+        return m.group(0).lower() + "."
+
+
+def objects(text):
+    return re.sub(r"[ab]", Up(), "a1b2" + text), re.sub(r"[AB]", Up().low, "A1B2" + text), re.sub(r"[AB]", str, "A1" + text), 6
+=== expect
+app.filled: output_changed
+app.named: output_changed
+app.dropped: output_changed
+app.bound: output_changed
+app.objects: output_changed

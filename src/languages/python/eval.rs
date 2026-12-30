@@ -52,6 +52,7 @@ mod managed;
 mod matching;
 mod members;
 mod messages;
+mod metaclass;
 mod models;
 mod names;
 mod numbers;
@@ -2788,6 +2789,7 @@ impl<'s> Interp<'s> {
                 .enums()
                 .modules
                 .contains(&format!("{module}.{name}"))
+            || (self.snap.enums()).fills_itself(&format!("{module}.{name}"))
         {
             return false;
         }
@@ -3131,6 +3133,58 @@ impl<'s> Interp<'s> {
         };
         let got = self.descriptor_get(held, on, &of, name, depth)?;
         Ok(got.unwrap_or(v))
+    }
+
+    /// What an object of a dataclass without its field `name` (its own
+    /// constructor left it out) reads: the default, which stays in the
+    /// class. `Some(None)` when none does (`default_factory`), `None` when
+    /// it is no such field, or its default is not known.
+    fn field_default_of(
+        &mut self,
+        class: &str,
+        name: &str,
+        depth: usize,
+    ) -> R<Option<Option<Val>>> {
+        use super::enums::FieldDefault;
+        let snap = self.snap;
+        let Some(def) = snap.enums().record_def(class).filter(|d| d.own_init()) else {
+            return Ok(None);
+        };
+        let Some(field) = def.fields.iter().find(|f| f.name == name) else {
+            return Ok(None);
+        };
+        Ok(match &field.default {
+            // attrs takes the fields out of the class.
+            _ if def.attrs => Some(None),
+            FieldDefault::Literal(l) if !l.mutable() => Some(Some(Some(Value::from_json_lit(l)))),
+            FieldDefault::Literal(_) | FieldDefault::Factory(_) | FieldDefault::Lambda { .. } => {
+                Some(None)
+            }
+            FieldDefault::Expr { module, start, end } => Some(Some(self.computed_default(
+                class,
+                name,
+                module,
+                *start,
+                *end,
+                depth + 1,
+            )?)),
+            FieldDefault::Required | FieldDefault::Opaque => None,
+        })
+    }
+
+    /// Whether the constructor of the object left out its field `name`,
+    /// whose default the class still holds.
+    fn left_to_class(&self, o: &value::Object, name: &str) -> bool {
+        use super::enums::FieldDefault::{Expr, Literal, Opaque};
+        let def = self.snap.enums().record_def(&o.class);
+        (def.filter(|d| d.own_init() && !d.attrs))
+            .and_then(|d| d.fields.iter().find(|f| f.name == name))
+            .is_some_and(|f| match &f.default {
+                Literal(l) => !l.mutable(),
+                default => matches!(default, Expr { .. } | Opaque),
+            })
+            && o.get(name).is_none()
+            && o.unknown_reason(name).is_none()
     }
 
     /// The names of the body of class `owner` that `expr`, an expression
@@ -4100,12 +4154,12 @@ impl<'s> Interp<'s> {
             Value::Object(o) if let Some(lines) = self.lines_outside(o) => self.iterate(&lines),
             // An object of the analyzed code: what its `__iter__` returns,
             // run to the end through `__next__` when that is an object.
-            Value::Object(o) if self.has_method(v, "__iter__") => {
+            _ if self.has_method(v, "__iter__") => {
                 // `list(rows)`: the generator `__iter__` is runs to its end
                 // here, as one given to `list` does.
                 let whole = self.draining.last() == Some(&true) && {
-                    let method = self.snap.enums().find_method(&o.class, "__iter__");
-                    let def = method.and_then(|(m, _)| self.snap.function(&m));
+                    let method = self.method_run_for(v, "__iter__");
+                    let def = method.and_then(|m| self.snap.function(&m));
                     def.is_some_and(|(d, _, _)| is_generator(&d.body))
                 };
                 if whole {
@@ -4139,9 +4193,9 @@ impl<'s> Interp<'s> {
                 }
             }
             // Without `__iter__`: `v[0]`, `v[1]`... up to an IndexError.
-            Value::Object(o)
-                if self.has_method(v, "__getitem__")
-                    && !self.snap.enums().class_binds(&o.class, "__iter__") =>
+            _ if self.has_method(v, "__getitem__")
+                && !matches!(v, Value::Object(o)
+                    if self.snap.enums().class_binds(&o.class, "__iter__")) =>
             {
                 let mut items = Vec::new();
                 loop {
@@ -4183,6 +4237,12 @@ impl<'s> Interp<'s> {
                     _ => value::iterate(v),
                 }
             }
+            Value::Class(_) if let Some(class) = self.class_from_outside(v) => self.iterate(&class),
+            Value::Class(c) if let Some(meta) = self.metaclass_name(c) => {
+                let msg = format!("'{meta}' object is not iterable");
+                self.lacking.insert(msg.clone());
+                Err(value::raise("TypeError", &msg))
+            }
             _ => value::iterate(v),
         }
     }
@@ -4190,7 +4250,7 @@ impl<'s> Interp<'s> {
     /// Whether `v` is an object of the analyzed code that is iterated
     /// through its own methods.
     fn has_items(&self, v: &Value) -> bool {
-        matches!(v, Value::Object(_))
+        matches!(v, Value::Object(_) | Value::Class(_))
             && !self.is_outside(v)
             && (self.has_method(v, "__iter__") || self.has_method(v, "__getitem__"))
     }
@@ -4214,7 +4274,7 @@ impl<'s> Interp<'s> {
             return self.call_dunder(v, "__reversed__", Vec::new());
         }
         let Value::Object(o) = v else {
-            return Ok(None);
+            return Ok(self.unknown("reversed() of a class is not known"));
         };
         let index = self.snap.enums();
         let binds = |name: &str| index.class_binds(&o.class, name);
@@ -5942,6 +6002,10 @@ impl<'s> Interp<'s> {
 
     /// `list[int]`, `Box[T]`: a value of its own, which calls the class.
     fn generic_alias(&mut self, class: &str, item: Value, depth: usize) -> R<Val> {
+        // The metaclass comes before `__class_getitem__`.
+        if self.metaclass_method(class, "__getitem__").is_some() {
+            return self.call_dunder(&Value::Class(class.into()), "__getitem__", vec![Some(item)]);
+        }
         if let Some((symbol, _)) = self.snap.enums().find_method(class, "__class_getitem__") {
             let args = vec![Some(Value::Class(class.into())), Some(item)];
             let kwargs = Vec::new();
@@ -9839,14 +9903,7 @@ impl<'s> Interp<'s> {
             }
             // `type(Song)` with `class Song(models.Model)`: the base may
             // have a metaclass.
-            let foreign = |b: &String| {
-                b.contains('.')
-                    && !foreign_stdlib_class(b)
-                    && !["typing.", "abc.", "enum."]
-                        .iter()
-                        .any(|m| b.starts_with(m))
-            };
-            if self.outside_bases(c).iter().any(foreign) {
+            if self.outside_metaclass(c) {
                 return self.external(&format!("type({c})"));
             }
         }
@@ -10593,10 +10650,9 @@ impl<'s> Interp<'s> {
     /// Whether `class.attr = value` only stores the attribute: a class of
     /// the analyzed code that is no `Enum` and has no metaclass of its own.
     fn takes_attrs(&self, class: &str) -> bool {
-        self.snap
-            .enums()
-            .record_def(class)
-            .is_some_and(|d| !d.opaque.as_deref().is_some_and(|o| o.contains("metaclass")))
+        self.snap.enums().record_def(class).is_some_and(|d| {
+            !d.made_by_other() && !d.opaque.as_deref().is_some_and(|o| o.contains("metaclass"))
+        })
     }
 
     /// Whether `class` is a class of the standard library written in Python,
@@ -10955,6 +11011,45 @@ impl<'s> Interp<'s> {
             let r = self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1)?;
             return Ok(r.is_some());
         }
+        if !value::is_placeholder(&o.class)
+            && let Some(deleter) = self.snap.enums().property_deleter(&o.class, name)
+        {
+            let Some(symbol) = deleter else {
+                return Err(Abort::Raise {
+                    exc: "AttributeError".into(),
+                    msg: format!(
+                        "property '{name}' of '{}' object has no deleter",
+                        o.class_name()
+                    ),
+                });
+            };
+            let args = vec![Some(Value::Object(o.clone()))];
+            let kwargs = Vec::new();
+            let r = self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1)?;
+            return Ok(r.is_some());
+        }
+        // A descriptor with `__delete__`, one the class holds
+        // (`size = property(get, set, delete)`) or decorators make.
+        if o.kind != value::ObjectKind::NamedTuple && !value::is_placeholder(&o.class) {
+            let index = self.snap.enums();
+            let decorated = (index.find_method(&o.class, name))
+                .filter(|(_, kind)| *kind == "decorated")
+                .map(|(s, _)| s);
+            let saved = self.reason.clone();
+            let held = match decorated {
+                Some(symbol) => self.decorated(&symbol, depth)?.ok(),
+                None => self.class_call_attr(&o.class, name, depth)?,
+            };
+            self.reason = saved;
+            if let Some(held @ Value::Object(d)) = &held
+                && let Some((symbol, _)) = index.find_method(&d.class, "__delete__")
+            {
+                let args = vec![Some(held.clone()), Some(Value::Object(o.clone()))];
+                let kwargs = Vec::new();
+                let r = self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1)?;
+                return Ok(r.is_some());
+            }
+        }
         self.remove_attr(o, name)
     }
 
@@ -11119,6 +11214,7 @@ impl<'s> Interp<'s> {
                 },
                 kind: value::ObjectKind::Plain,
                 frozen: false,
+                hashed: false,
                 eq: false,
                 order: false,
                 fields: Vec::new(),
@@ -11129,6 +11225,7 @@ impl<'s> Interp<'s> {
                     ("(cm)".into(), Value::Int(index as i64)),
                 ]),
                 unresolved: false,
+                left: Default::default(),
                 unknown: Default::default(),
                 custom: true,
             }))));
@@ -14963,6 +15060,23 @@ impl<'s> Interp<'s> {
                                         }
                                     }
                                 }
+                                ast::CmpOp::In | ast::CmpOp::NotIn if self.has_class_items(r) => {
+                                    let items = self.iterate(r);
+                                    match items {
+                                        Ok(items) => match self.any_equal(l, &items)? {
+                                            Some(b) => Flow::Value(Value::Bool(b)),
+                                            None => Flow::Unknown(
+                                                self.reason.clone().unwrap_or_default(),
+                                            ),
+                                        },
+                                        Err(e) => e,
+                                    }
+                                }
+                                ast::CmpOp::In | ast::CmpOp::NotIn
+                                    if let Some(class) = self.class_from_outside(r) =>
+                                {
+                                    self.external_compare(asked, l, &class)
+                                }
                                 ast::CmpOp::In | ast::CmpOp::NotIn
                                     if let Value::Class(c) = r
                                         && self.enum_class(r) =>
@@ -15304,7 +15418,11 @@ impl<'s> Interp<'s> {
                     if attr == "__class__" {
                         return Ok(Some(o.class_value()));
                     }
-                    if self.snap.enums().class_binds(&o.class, attr) {
+                    let default = self.field_default_of(&o.class, attr, depth)?;
+                    if let Some(Some(v)) = default {
+                        return Ok(v);
+                    }
+                    if default.is_none() && self.snap.enums().class_binds(&o.class, attr) {
                         return Ok(self.unknown(format!(
                             "class attribute .{attr} of {} is not a known constant",
                             o.class_name()
@@ -16614,12 +16732,20 @@ impl<'s> Interp<'s> {
             }
             return Ok(Some(Value::Bool(false)));
         }
+        let depth = self.depth_now;
         let class = match obj {
             Value::Object(o) => o.class.clone(),
             Value::Enum(m) => m.class.clone(),
+            Value::Class(c) => {
+                let Some(symbol) = self.metaclass_method(c, name) else {
+                    return Ok(None);
+                };
+                let args = std::iter::once(Some(obj.clone())).chain(args).collect();
+                let kwargs = Vec::new();
+                return self.invoke(&symbol, Binding::Call { args, kwargs }, depth + 1);
+            }
             _ => return Ok(None),
         };
-        let depth = self.depth_now;
         if let Some(held) = self.class_held(&class, name, Some(obj), depth)? {
             return match held {
                 Some(held) => self.call_value(&held, args, Vec::new(), depth),
@@ -17458,7 +17584,10 @@ impl<'s> Interp<'s> {
                         computed || self.has_method(&v, "__repr__"),
                     )
                 }
-                Value::Class(c) => (value::address(c), self.enum_class(&v)),
+                Value::Class(c) => (
+                    value::address(c),
+                    self.enum_class(&v) || self.has_method(&v, "__repr__"),
+                ),
                 Value::List(l) => {
                     inside.extend(l.borrow().iter().filter(|x| may_show(x)).cloned());
                     (value::address(l), false)
@@ -17749,8 +17878,18 @@ impl<'s> Interp<'s> {
         // The generated `__repr__` reads each field.
         if let Value::Object(o) = v
             && o.kind == value::ObjectKind::Dataclass
-            && let Some(f) = o.unset_field(true)
+            && o.unset_field(true).is_some()
         {
+            // One the constructor of the class left to its default.
+            let unset = |f: &&String| o.get(f).is_none() && o.unknown_reason(f).is_none();
+            let mut of = o.shown_fields().filter(unset);
+            let Some(f) = of.find(|f| !self.left_to_class(o, f)) else {
+                self.unknown(format!(
+                    "the text of {}, whose fields are left to the defaults, is not known",
+                    o.class_name()
+                ));
+                return Ok(None);
+            };
             if (self.snap.enums().record_def(&o.class)).is_none_or(|r| r.attrs) {
                 self.unknown(format!("field '{f}' was not set"));
                 return Ok(None);
@@ -18512,6 +18651,10 @@ impl<'s> Interp<'s> {
             let me = Some(Value::Object(o.clone()));
             return self.object_method(class, method, &me, rest, kwargs, depth);
         }
+        if self.has_generated_init(class) {
+            let done = self.generated_init(class, o, rest.to_vec(), kwargs.to_vec(), depth)?;
+            return Ok(Some(done));
+        }
         let class = match self.object_slot(class, method) {
             Some(_) => "object",
             None => class,
@@ -18956,6 +19099,13 @@ impl<'s> Interp<'s> {
                     )),
                 });
             };
+            if method == "__init__"
+                && !base_def.methods.contains_key(method)
+                && self.has_generated_init(base)
+                && let Some(Value::Object(o)) = &me
+            {
+                return self.generated_init(base, o, args, kwargs, depth);
+            }
             if let Some(kind) = base_def.methods.get(method).cloned() {
                 if kind == super::enums::REBOUND {
                     let v = self.class_name_read(base, method, me.as_ref(), depth)?;
@@ -20423,7 +20573,11 @@ impl<'s> Interp<'s> {
                 if name == "__class__" && !value::is_placeholder(&o.class) {
                     return Ok(Some(Some(o.class_value())));
                 }
-                if self.snap.enums().class_binds(&o.class, name) {
+                let default = self.field_default_of(&o.class, name, depth)?;
+                if let Some(Some(v)) = default {
+                    return Ok(Some(v));
+                }
+                if default.is_none() && self.snap.enums().class_binds(&o.class, name) {
                     return Ok(Some(self.unknown(format!(
                         "class attribute .{name} of {} is not a known constant",
                         o.class_name()
@@ -20833,6 +20987,7 @@ impl<'s> Interp<'s> {
                 RecordKind::Plain => value::ObjectKind::Plain,
             },
             frozen: def.frozen,
+            hashed: def.hashed,
             eq: def.eq,
             order: def.order,
             fields: if def.kind == RecordKind::Plain {
@@ -20844,6 +20999,7 @@ impl<'s> Interp<'s> {
             uncompared: def.uncompared(),
             attrs: Tracked::new(Vec::new()),
             unresolved: false,
+            left: Default::default(),
             unknown: Default::default(),
             // What a base class outside the analyzed code defines is not
             // known either: no value-level rule applies.
@@ -20976,6 +21132,9 @@ impl<'s> Interp<'s> {
                 });
             }
         }
+        if def.own_init() && o.fields.iter().any(|f| self.left_to_class(o, f)) {
+            o.left.set(true);
+        }
         Ok(Some(Value::Object(o.clone())))
     }
 
@@ -21009,7 +21168,7 @@ impl<'s> Interp<'s> {
         kwargs: Vec<(String, Val)>,
         depth: usize,
     ) -> R<Val> {
-        use super::enums::{FieldDefault, RecordKind};
+        use super::enums::RecordKind;
         let snap = self.snap;
         let Some(def) = snap.enums().record_def(class) else {
             return Ok(self.unknown(format!("class {class} is not defined")));
@@ -21070,6 +21229,27 @@ impl<'s> Interp<'s> {
         if def.kind == RecordKind::Plain || def.own_init() {
             return self.initialize(&obj, args, kwargs, false, depth);
         }
+        let done = self.generated_init(class, &obj, args, kwargs, depth)?;
+        Ok(done.map(|_| Value::Object(obj)))
+    }
+
+    /// The constructor `dataclasses`, `attrs` or `NamedTuple` generates for
+    /// `class`, run on `obj`: an object of it, or of a class derived from
+    /// it whose own constructor calls it.
+    fn generated_init(
+        &mut self,
+        class: &str,
+        obj: &std::rc::Rc<value::Object>,
+        args: Vec<Val>,
+        kwargs: Vec<(String, Val)>,
+        depth: usize,
+    ) -> R<Val> {
+        use super::enums::{FieldDefault, RecordKind};
+        let snap = self.snap;
+        let Some(def) = snap.enums().record_def(class) else {
+            return Ok(self.unknown(format!("class {class} is not defined")));
+        };
+        let short = class.rsplit('.').next().unwrap_or(class);
         let what = if def.kind == RecordKind::NamedTuple {
             "__new__"
         } else {
@@ -21187,7 +21367,9 @@ impl<'s> Interp<'s> {
                 ));
             }
         }
-        let mut attrs = inherited;
+        // What the object has so far (set before `super().__init__()`).
+        let mut attrs = obj.attrs.borrow().clone();
+        attrs.extend(inherited);
         // The `InitVar`s, which `__post_init__` gets.
         let mut handed = vec![Some(Value::Object(obj.clone()))];
         for (fd, v) in taken.iter().zip(values) {
@@ -21198,7 +21380,7 @@ impl<'s> Interp<'s> {
                 (None, _) if let Some(from) = from_self => {
                     // It sees what is set so far, and may set more.
                     *obj.attrs.borrow_mut() = attrs;
-                    let made = self.attrs_from_self(class, fd, from, &obj, depth)?;
+                    let made = self.attrs_from_self(class, fd, from, obj, depth)?;
                     attrs = obj.attrs.borrow().clone();
                     made
                 }
@@ -21292,13 +21474,16 @@ impl<'s> Interp<'s> {
             };
             match fd.init_only {
                 true => handed.push(Some(v)),
-                false => attrs.push((fd.name.clone(), v)),
+                false => {
+                    attrs.retain(|(k, _)| *k != fd.name);
+                    attrs.push((fd.name.clone(), v));
+                }
             }
         }
         *obj.attrs.borrow_mut() = attrs;
         for fd in taken.iter().filter(|f| f.hooks.is_some()) {
             if let Some(v) = obj.get(&fd.name)
-                && self.attrs_checked(class, fd, &obj, &v, depth)?.is_none()
+                && self.attrs_checked(class, fd, obj, &v, depth)?.is_none()
             {
                 return Ok(None);
             }
@@ -21307,7 +21492,7 @@ impl<'s> Interp<'s> {
             && let Some((symbol, "")) = self
                 .snap
                 .enums()
-                .find_method(class, def.post_init())
+                .find_method(&obj.class, def.post_init())
                 .map(|(s, k)| (s, k.to_owned()))
                 .as_ref()
                 .map(|(s, k)| (s.clone(), k.as_str()))
@@ -21319,13 +21504,21 @@ impl<'s> Interp<'s> {
                 kwargs,
             };
             if self
-                .after_fields(&symbol, &obj, binding, depth + 1)?
+                .after_fields(&symbol, obj, binding, depth + 1)?
                 .is_none()
             {
                 return Ok(None);
             }
         }
-        Ok(Some(Value::Object(obj)))
+        Ok(Some(Value::None))
+    }
+
+    /// Whether objects of `class` are set up by a constructor `dataclasses`
+    /// generates, which [`Interp::generated_init`] runs.
+    fn has_generated_init(&self, class: &str) -> bool {
+        (self.snap.enums().record_def(class)).is_some_and(|d| {
+            d.kind == super::enums::RecordKind::Dataclass && !d.own_init() && d.opaque.is_none()
+        })
     }
 
     /// `six.ensure_binary`, `ensure_str`, `ensure_text`, `iteritems`, ...
@@ -23637,7 +23830,9 @@ impl<'s> Interp<'s> {
                 Value::generator("iterator", self.iterate(&lines)?, value::GenEnd::Done)
             }
             v if value::is_live(v) => Value::live(None, std::slice::from_ref(v), value::Row::Item)?,
-            Value::Object(_) if !self.is_outside(v) && self.has_method(v, "__iter__") => {
+            Value::Object(_) | Value::Class(_)
+                if !self.is_outside(v) && self.has_method(v, "__iter__") =>
+            {
                 match self.dunder_value(v, "__iter__")? {
                     it @ Value::Object(_) if self.has_method(&it, "__next__") => {
                         return Ok(ItemSource::Calls(it));
@@ -24388,6 +24583,17 @@ impl<'s> Interp<'s> {
             ("len", [v]) if self.enum_class(v) => Ok(Some(Value::Int(
                 self.iterate(v).map_or(0, |m| m.len() as i64),
             ))),
+            ("len", [v]) if let Some(class) = self.class_from_outside(v) => {
+                Ok(self.external_text("len", vec![class]))
+            }
+            ("len", [Value::Class(c)]) if let Some(meta) = self.metaclass_name(c) => {
+                let msg = format!("object of type '{meta}' has no len()");
+                self.lacking.insert(msg.clone());
+                Err(Abort::Raise {
+                    exc: "TypeError".into(),
+                    msg,
+                })
+            }
             ("len", [v]) => {
                 let length = value::length(v);
                 if matches!(length, Flow::Raise { .. })
@@ -24407,7 +24613,9 @@ impl<'s> Interp<'s> {
                 self.text_value(v, builtin == "repr")
             }
             ("str" | "repr", [v])
-                if matches!(v, Value::Object(_) | Value::Enum(_)) || self.needs_deep_repr(v, 0) =>
+                if matches!(v, Value::Object(_) | Value::Enum(_))
+                    || self.text_method(v, builtin == "repr").is_some()
+                    || self.needs_deep_repr(v, 0) =>
             {
                 self.text_value(v, builtin == "repr")
             }
@@ -24514,7 +24722,7 @@ impl<'s> Interp<'s> {
                     msg: format!("attribute name must be string, not '{}'", name.type_name()),
                 })
             }
-            ("bool", [v @ (Value::Object(_) | Value::Enum(_))]) => {
+            ("bool", [v @ (Value::Object(_) | Value::Enum(_) | Value::Class(_))]) => {
                 let truth = self.truth_value(Some(v.clone()))?;
                 Ok(truth.map(|t| Value::Bool(t.truthy())))
             }
@@ -24606,8 +24814,11 @@ impl<'s> Interp<'s> {
                     value::GenEnd::Done,
                 )))
             }
-            ("reversed", [v @ Value::Object(o)])
-                if self.snap.enums().record_def(&o.class).is_some() =>
+            ("reversed", [v @ (Value::Object(_) | Value::Class(_))])
+                if match v {
+                    Value::Object(o) => self.snap.enums().record_def(&o.class).is_some(),
+                    _ => self.has_method(v, "__reversed__"),
+                } =>
             {
                 self.reversed_object(v)
             }
@@ -24673,7 +24884,9 @@ impl<'s> Interp<'s> {
                 self.construct(class, vec![Some(function.clone())], Vec::new(), depth + 1)
             }
             ("iter", [g @ Value::Gen(_)]) => Ok(Some(g.clone())),
-            ("iter", [v @ Value::Object(_)]) if self.has_method(v, "__iter__") => {
+            ("iter", [v @ (Value::Object(_) | Value::Class(_))])
+                if self.has_method(v, "__iter__") =>
+            {
                 self.call_dunder(v, "__iter__", Vec::new())
             }
             ("iter", [Value::Func(_) | Value::Class(_) | Value::Object(_), _]) => self.invoke(
@@ -25661,7 +25874,9 @@ impl<'s> Interp<'s> {
                     }
                     match r.kind {
                         RecordKind::Dataclass if r.attrs => return None,
-                        RecordKind::Dataclass if r.eq => return Some(r.frozen),
+                        RecordKind::Dataclass if r.eq || r.hashed => {
+                            return Some(r.frozen || r.hashed);
+                        }
                         RecordKind::NamedTuple => return None,
                         _ => {}
                     }
@@ -26093,7 +26308,7 @@ impl<'s> Interp<'s> {
                         // The text a `__str__` of the code gives.
                         let v = match (&v, i.conversion) {
                             (
-                                Value::Object(_),
+                                Value::Object(_) | Value::Class(_),
                                 ast::ConversionFlag::None | ast::ConversionFlag::Str,
                             ) if spec.is_empty()
                                 && i.debug_text.is_none()
@@ -29187,6 +29402,7 @@ impl<'s> Interp<'s> {
                             class: o.class.clone(),
                             kind: o.kind,
                             frozen: o.frozen,
+                            hashed: o.hashed,
                             eq: o.eq,
                             order: o.order,
                             fields: o.fields.clone(),
@@ -29194,6 +29410,7 @@ impl<'s> Interp<'s> {
                             uncompared: o.uncompared.clone(),
                             attrs: Tracked::new(new_attrs),
                             unresolved: o.unresolved,
+                            left: o.left.clone(),
                             unknown: std::cell::RefCell::new(o.unknown_list()),
                             custom: o.custom,
                         }))))

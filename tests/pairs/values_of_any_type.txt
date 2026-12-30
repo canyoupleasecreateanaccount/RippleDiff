@@ -1,0 +1,174 @@
+Records, sets, dicts and tuples of types nothing is made for: values from outside.
+=== base m.py
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Union
+from uuid import UUID
+
+from outside.lib import Token
+
+
+@dataclass(frozen=True)
+class Origin:
+    url: Token
+    parts: dict[Path, bool]
+
+
+@dataclass
+class Entry:
+    name: str
+    origin: Origin
+    deps: frozenset[Token]
+
+
+@dataclass
+class Lock:
+    entries: tuple[Entry, ...]
+    root: Path
+
+    def names(self):
+        return [e.name for e in self.entries]
+
+    def width(self):
+        return len(self.entries)
+
+
+class Loop:
+    def __init__(self, entry: Entry, seen: set[Token], times: dict[UUID, str]):
+        self.entry = entry
+        self.seen = seen
+        self.times = times
+
+    def label(self):
+        return self.entry.name
+
+    def count(self):
+        return len(self.times)
+
+
+def first(entries: list[Entry]):
+    return entries[0].name if entries else None
+
+
+def by_path(found: dict[Path, bool]):
+    return [bool(v) for v in found.values()]
+
+
+def by_id(found: dict[UUID, str]):
+    return sorted(found.values())
+
+
+def many(tokens: set[Token]):
+    return len(tokens)
+
+
+def pair(both: tuple[Entry, list[Token]]):
+    entry, tokens = both
+    return entry.name, len(tokens)
+
+
+def maybe(entry: Optional[Entry]):
+    return entry.name if entry else "none"
+
+
+def either(e: Union[Entry, Lock]):
+    if isinstance(e, Entry):
+        return e.name
+    return "lock"
+
+
+def deep(lock: Lock):
+    return lock.entries[0].origin.parts if lock.entries else {}
+=== head m.py
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Union
+from uuid import UUID
+
+from outside.lib import Token
+
+
+@dataclass(frozen=True)
+class Origin:
+    url: Token
+    parts: dict[Path, bool]
+
+
+@dataclass
+class Entry:
+    name: str
+    origin: Origin
+    deps: frozenset[Token]
+
+
+@dataclass
+class Lock:
+    entries: tuple[Entry, ...]
+    root: Path
+
+    def names(self):
+        return [e.name + "!" for e in self.entries]
+
+    def width(self):
+        return len(self.entries) + 1
+
+
+class Loop:
+    def __init__(self, entry: Entry, seen: set[Token], times: dict[UUID, str]):
+        self.entry = entry
+        self.seen = seen
+        self.times = times
+
+    def label(self):
+        return self.entry.name + "!"
+
+    def count(self):
+        return len(self.times) + 1
+
+
+def first(entries: list[Entry]):
+    return entries[0].name + "!" if entries else None
+
+
+def by_path(found: dict[Path, bool]):
+    return [not v for v in found.values()]
+
+
+def by_id(found: dict[UUID, str]):
+    return sorted(found.values(), reverse=True) + [1]
+
+
+def many(tokens: set[Token]):
+    return len(tokens) + 1
+
+
+def pair(both: tuple[Entry, list[Token]]):
+    entry, tokens = both
+    return entry.name, len(tokens) + 1
+
+
+def maybe(entry: Optional[Entry]):
+    return entry.name + "!" if entry else "none"
+
+
+def either(e: Union[Entry, Lock]):
+    if isinstance(e, Entry):
+        return e.name + "!"
+    return "lock"
+
+
+def deep(lock: Lock):
+    return list(lock.entries[0].origin.parts) if lock.entries else {}
+=== expect
+m.Lock.names: same output_changed
+m.Lock.width: output_changed
+m.Loop.label: output_changed
+m.Loop.count: output_changed
+m.first: same output_changed
+m.by_path: same output_changed
+m.by_id: output_changed
+m.many: output_changed
+m.pair: output_changed
+m.maybe: same output_changed
+m.either: same output_changed
+m.deep: same output_changed unknown

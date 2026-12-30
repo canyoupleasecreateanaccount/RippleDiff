@@ -726,6 +726,7 @@ impl Interp<'_> {
             class: "inspect.FullArgSpec".into(),
             kind: ObjectKind::NamedTuple,
             frozen: true,
+            hashed: false,
             eq: true,
             order: true,
             fields: fields.iter().map(|(k, _)| (*k).to_owned()).collect(),
@@ -733,6 +734,7 @@ impl Interp<'_> {
             uncompared: Vec::new(),
             attrs: Tracked::new(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
             unresolved: false,
+            left: Default::default(),
             unknown: Default::default(),
             custom: false,
         })))

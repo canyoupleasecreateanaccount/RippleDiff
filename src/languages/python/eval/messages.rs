@@ -242,6 +242,8 @@ const TEXTS: &[(&str, &[&str])] = &[
             "__abstractmethods__",
             "module '*' has no attribute '*'",
             "'*' object has no attribute '*' and no __dict__ for setting new attributes",
+            "property '*' of '*' object has no setter",
+            "property '*' of '*' object has no deleter",
         ],
     ),
     (

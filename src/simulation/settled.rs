@@ -78,6 +78,7 @@ fn with_attrs(o: &value::Object, attrs: Vec<(String, Value)>) -> Value {
         class: o.class.clone(),
         kind: o.kind,
         frozen: o.frozen,
+        hashed: o.hashed,
         eq: o.eq,
         order: o.order,
         fields: o.fields.clone(),
@@ -85,6 +86,7 @@ fn with_attrs(o: &value::Object, attrs: Vec<(String, Value)>) -> Value {
         uncompared: o.uncompared.clone(),
         attrs: Tracked::new(attrs),
         unresolved: o.unresolved,
+        left: o.left.clone(),
         unknown: Default::default(),
         custom: o.custom,
     }))

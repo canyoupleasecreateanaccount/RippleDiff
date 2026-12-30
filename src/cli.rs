@@ -462,7 +462,7 @@ fn reached_at_import(
     snaps: [(&python::PythonSnapshot, &analysis::Calls); 2],
     max_nodes: usize,
 ) -> level::Reached {
-    if c.same_code || simulation::explore::is_test_or_example(&c.symbol) {
+    if c.same_code || simulation::explore::in_tests(snaps.map(|(s, _)| &s.modules), &c.symbol) {
         return level::Reached::default();
     }
     let mut found = levels.reached(c, impact);
@@ -474,7 +474,7 @@ fn reached_at_import(
                 .filter_map(|f| Some(snap.callables.get(f)?.id.as_str()))
                 .collect();
             for (f, distance) in analysis::callers_of(calls, &ids, max_nodes) {
-                if !simulation::explore::is_test_or_example(&f) {
+                if !simulation::explore::in_tests([&snap.modules], &f) {
                     let at = callers.entry(f).or_insert(distance + 1);
                     *at = (distance + 1).min(*at);
                 }
@@ -711,6 +711,17 @@ impl std::error::Error for ReportError {}
 
 fn short(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
+}
+
+/// The function whose body defines the class of the method `symbol`
+/// (`def serve(): class Handler: def do_get(self): ...`).
+fn around_class(env: &python::PythonSnapshot, symbol: &str) -> Option<String> {
+    use python::eval::SimEnv;
+    let (class, _) = symbol.rsplit_once('.')?;
+    let (outer, _) = class.rsplit_once('.')?;
+    let known = env.function(symbol).is_some() && env.function(outer).is_some();
+    (known && env.function(class).is_none() && env.module_of(outer) == env.module_of(symbol))
+        .then(|| outer.to_owned())
 }
 
 pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
@@ -1057,7 +1068,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                     .contains(&r.as_str())
                 });
                 if gap
-                    && !simulation::explore::is_test_or_example(function)
+                    && !simulation::explore::in_tests([&snap.modules], function)
                     && (live_symbols.contains(function.as_str()) || reached.contains(function))
                 {
                     flow_affecting.insert(function);
@@ -1118,7 +1129,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                     .flow
                     .nodes
                     .get(id)
-                    .is_none_or(|n| !simulation::explore::is_test_or_example(&n.function))
+                    .is_none_or(|n| !simulation::explore::in_tests([&snap.modules], &n.function))
                 {
                     *count += 1;
                 }
@@ -1136,7 +1147,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             }
             counted.insert(id.as_str());
             match snap.flow.nodes.get(id) {
-                Some(n) if simulation::explore::is_test_or_example(&n.function) => {
+                Some(n) if simulation::explore::in_tests([&snap.modules], &n.function) => {
                     written_out_of_scope += 1;
                 }
                 Some(n) => {
@@ -1151,6 +1162,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             }
         }
     }
+    let in_tests = |f: &str| simulation::explore::in_tests([&before.modules, &after.modules], f);
     // How many of the functions the change concerns the flow follows fully.
     let flow_followed = {
         let is_function =
@@ -1162,7 +1174,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .chain(live_symbols.iter().copied())
             .chain(written_in.iter().copied())
             .chain(flow_affecting.iter().copied())
-            .filter(|f| is_function(f) && !simulation::explore::is_test_or_example(f))
+            .filter(|f| is_function(f) && !in_tests(f))
             .collect();
         let stopped = reach
             .iter()
@@ -1230,7 +1242,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     let calls_missing: BTreeSet<String> = [&before, &after]
         .iter()
         .flat_map(|s| &s.flow.calls_missing)
-        .filter(|f| !simulation::explore::is_test_or_example(f))
+        .filter(|f| !in_tests(f))
         .cloned()
         .collect();
     if by_reference > 0 && !calls_missing.is_empty() {
@@ -1373,6 +1385,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             let parent = |s: &str| {
                 python::eval::enclosing_function(&after, s)
                     .or_else(|| python::eval::enclosing_function(&before, s))
+                    .or_else(|| around_class(&after, s))
+                    .or_else(|| around_class(&before, s))
             };
             let mut owner = parent(symbol)?;
             while let Some(next) = parent(&owner) {
@@ -1386,9 +1400,13 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             .collect();
         for (symbol, priority, owner) in nested {
             relevant.remove(&symbol);
+            let what = match around_class(&after, &symbol).or(around_class(&before, &symbol)) {
+                Some(_) => "a method of a class defined in a function",
+                None => "a nested function",
+            };
             explorations.push(model::Exploration::skipped(
                 &symbol,
-                format!("a nested function: explored through {owner}"),
+                format!("{what}: explored through {owner}"),
             ));
             let current = relevant.entry(owner).or_insert(priority);
             *current = (*current).min(priority);
@@ -1402,7 +1420,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             if !has_flow && !is_changed {
                 continue;
             }
-            let non_product = simulation::explore::is_test_or_example(&entry);
+            let non_product = in_tests(&entry);
             if non_product && !is_changed {
                 continue;
             }

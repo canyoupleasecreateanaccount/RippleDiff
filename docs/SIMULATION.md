@@ -469,7 +469,12 @@ standard-library function (`time.time`) or a lambda without parameters
 defined again in a subclass keeps its place, and one without a value
 (`field(init=False)`) is an `AttributeError` until it is set; a
 dataclass that defines `__init__` is built by that `__init__`, without
-`__post_init__`, as in CPython), `attrs` classes
+`__post_init__`, as in CPython, and a class derived from a dataclass or an
+`attrs` class may write its own, which calls the generated one with
+`super().__init__(...)` or `Base.__init__(self, ...)`; a field such a
+constructor leaves out is read as the default the class holds, while the
+text and the comparison of all fields of the object are then UNKNOWN;
+`unsafe_hash=True`), `attrs` classes
 (`@define`, `@frozen`, `@mutable`, `@attr.s` with `attr.ib()` or
 `auto_attribs`: defaults, `factory=`/`Factory(...)`, also with
 `takes_self=True`, `@x.default` methods, `__attrs_post_init__`,
@@ -477,8 +482,9 @@ dataclass that defines `__init__` is built by that `__init__`, without
 slots, `kw_only`, `init=False`, `repr=False`, `eq=False`, `order=False`,
 converters and validators with those of the library, `@x.validator`
 methods, `on_setattr`, `evolve`, `asdict`, `astuple` and `has`; a value from
-outside passes a validator, with a note; a hand-written `__init__`,
-`__repr__` or comparison keeps instances unknown), `NamedTuple`, plain
+outside passes a validator, with a note; `@define` and `@frozen` keep an
+`__init__` the class writes; one in a class of `@attr.s`, and a hand-written
+`__repr__` or comparison, keep instances unknown), `NamedTuple`, plain
 classes whose `__init__` runs in the evaluator, properties and setters,
 static and class methods, class constants, inheritance,
 `isinstance`, a base written as `namedtuple("Point", "x y")`,
@@ -502,14 +508,20 @@ UNKNOWN, since the base may have it.
 A metaclass of the analyzed code runs too: its `__call__` in place of the
 usual making of an object (singletons that keep `cls._instances`), its
 methods and attributes read from the class (`Kid.reset()`), `super()` in
-them. A class whose metaclass looks at the names of the class body, adds
+them, and its special methods when the class itself is used as a value
+(`for x in Port`, `len(Port)`, `"ssh" in Port`, `Port[1]`, `str(Port)`,
+`bool(Port)`). A class whose metaclass looks at the names of the class body, adds
 some or takes some away (`__new__(mcs, name, bases, namespace)`,
 `__init__`) is made by running it: with the dict CPython 3.13 gives it, for
 each class once per run, and with what it stores elsewhere (a registry of
 handlers, `cls._fields`). Before the first case Explore tries this for each such class; one whose
 metaclass cannot be run to its end (it is made with `type(...)` of outside
-classes, it takes class keywords as `**kwargs`) stays outside the subset,
-and a registry it would fill is UNKNOWN. While a class is made, a value
+classes, it takes class keywords as `**kwargs`) is taken as one with a base
+class from outside, and so is a class whose metaclass is from outside: its
+methods and constructor run as they are written, an attribute that the
+analyzed code does not give it is a value from outside, so are the items
+and the length of the class itself, and a registry its metaclass would fill
+is UNKNOWN. While a class is made, a value
 from outside that was made without anything of the analyzed code is taken
 for no object of its classes (`isinstance(ns["schema"], Field)` with
 `schema = lib.load()` is False). `__abstractmethods__` is the set CPython
@@ -975,7 +987,11 @@ declares its attributes (`email: str`, as in a pydantic model, or the
 fields of a dataclass or NamedTuple Explore cannot build whole) gets
 values of the declared kinds for them (`status: Status` gets the `Enum`
 members); a declared kind Explore cannot generate (`list[Wallet]`) gets
-no made-up value: the attribute is an outside value. Such an input runs
+no made-up value: the attribute is an outside value. So it is for the
+fields of a dataclass Explore builds, for the items of a container
+(`set[Token]`, `dict[Path, bool]`, `tuple[Entry, list[Token]]`) and for the
+arguments of a constructor: what cannot be made is a value from outside
+that has the name of its class. Such an input runs
 the methods of the class it is annotated with (`game.is_complete()` for
 `game: Game`), on the attributes it has; where several classes of the
 analyzed code have that name, only a method they all share. That goes for
@@ -1122,7 +1138,8 @@ the enclosing function up to the `def`, with literal defaults, an object
 of a parameter's annotated class of the analyzed code built with no
 arguments (when that works), or placeholders for its parameters, and
 calls the nested function with the
-cells it captured. When the enclosing function stops before the `def`
+cells it captured. Any other nested function, and a method of a class
+defined in a function, is explored through the function around it. When the enclosing function stops before the `def`
 (it needs an outside value it cannot get), the nested function is
 UNKNOWN with that reason.
 
@@ -2079,7 +2096,8 @@ not end with such an error itself (or the function is new), Python raised it
   a metaclass are left out. So is an object that was only made up for a
   parameter without an annotation that names the class.
 - An attribute that a module of the repository does not have, and a name
-  that cannot be imported from it.
+  that cannot be imported from it. A module that hands itself to code from
+  outside (`native.fill("app", __name__)`) may get any name from there.
 
 Test modules are left out. An empty list does not say that there are none:
 the line must have run in a case.
@@ -2348,7 +2366,7 @@ first line of the message.
 ## Outside the subset
 
 `asyncio` beyond `sleep`, `gather`, `wait_for`, `shield`, `run` and its locks and events, `__enter__()` and `__aenter__()` of an `@contextmanager` or `@asynccontextmanager` object called by name, pydantic validation beyond the values a field keeps, generators that change containers the code reading them looks at in between,
-metaclasses with `__prepare__` or class keywords given as `**kwargs`, classes with `__getattribute__`, classes with `int`, `float`, `str`, `bytes` or `tuple` as base,
+what a metaclass with `__prepare__`, with `__getattr__` or with class keywords given as `**kwargs` does to its classes, classes with `__getattribute__`, classes with `int`, `float`, `str`, `bytes` or `tuple` as base,
 aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown, including an

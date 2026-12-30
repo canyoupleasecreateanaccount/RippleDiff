@@ -4953,6 +4953,27 @@ fn battery_file(file: &Path) -> Vec<String> {
     battery(&module, &cases, &|e| params[e].clone())
 }
 
+/// Methods of a class defined in a function run through that function.
+#[test]
+fn methods_without_a_case_of_their_own_say_what_runs_them() {
+    let before = "def make(n):\n    class Handler:\n        def size(self):\n            return n\n\n    return Handler().size()\n\n\nclass Box:\n    @property\n    def side(self):\n        return self._side\n\n    @side.setter\n    def side(self, value):\n        self._side = value\n\n    @side.deleter\n    def side(self):\n        self._side = 0\n\n\ndef put(n):\n    b = Box()\n    b.side = n\n    del b.side\n    return b.side\n";
+    let after = before
+        .replace("return n\n\n    return", "return n + 1\n\n    return")
+        .replace("self._side = 0", "self._side = 1");
+    let out = explore_ok(before, &after);
+    let why = |entry: &str| explored(out.path(), entry)["skipped"].to_string();
+    assert!(
+        why("m.make.Handler.size")
+            .contains("a method of a class defined in a function: explored through m.make"),
+        "{}",
+        why("m.make.Handler.size")
+    );
+    for entry in ["m.make", "m.put"] {
+        let changed = &explored(out.path(), entry)["counts"]["output_changed"];
+        assert_ne!(changed, 0, "{entry}");
+    }
+}
+
 /// `tests/batteries/third_party`: modules that need packages. The answers
 /// of CPython are saved next to them, so that the packages are needed only
 /// to write them again (`RIPPLEDIFF_SAVE_ANSWERS=1`).

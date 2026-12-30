@@ -86,6 +86,7 @@ impl Interp<'_> {
                         class: o.class.clone(),
                         kind: o.kind,
                         frozen: o.frozen,
+                        hashed: o.hashed,
                         eq: o.eq,
                         order: o.order,
                         fields: o.fields.clone(),
@@ -95,6 +96,7 @@ impl Interp<'_> {
                             names.into_iter().zip(values).collect(),
                         ),
                         unresolved: o.unresolved,
+                        left: o.left.clone(),
                         custom: o.custom,
                         unknown: o.unknown.clone(),
                     }))

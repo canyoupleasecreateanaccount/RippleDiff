@@ -3117,12 +3117,7 @@ impl Cx<'_> {
             .chain(rb.bases.iter().cloned())
             .flat_map(|c| {
                 b.record_def(&c)
-                    .map(|r| {
-                        r.methods
-                            .keys()
-                            .map(|m| r.symbol_of(&c, m))
-                            .collect::<Vec<_>>()
-                    })
+                    .map(|r| r.symbols_run(&c).collect::<Vec<_>>())
                     .unwrap_or_default()
             })
             .collect();

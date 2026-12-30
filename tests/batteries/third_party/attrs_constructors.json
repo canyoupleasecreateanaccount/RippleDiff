@@ -1,0 +1,7 @@
+[
+["VALUE","tuple","(\"Named(x=1, y=2, tags=['a'])\", 'a3', 'Colder(a=2)')"],
+["VALUE","tuple","(\"Processing(name='p', kind='processing', size=2)\", 'p:processing', [], {'name': 'p', 'kind': 'processing', 'size': 2}, True)"],
+["VALUE","str","\"'Blank' object has no attribute 'kind'\""],
+["VALUE","str","\"invalid literal for int() with base 10: 'x'\""],
+["VALUE","tuple","(10, 1, 'OfOwn(a=10, b=1)')"]
+]

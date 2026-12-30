@@ -1348,7 +1348,7 @@ fn candidates(
     // Sets: empty, one item and two (whose order only iterating shows).
     for (prefix, frozen) in [("set:", false), ("frozenset:", true)] {
         if let Some(inner) = ty.and_then(|t| t.strip_prefix(prefix)) {
-            let e = candidates(Some(inner), lits, 3, envs)?;
+            let e = held_candidates(inner, lits, 3, envs)?;
             let mut shapes = vec![Vec::new()];
             if let Some(a) = e.first() {
                 shapes.push(vec![a.clone()]);
@@ -1393,7 +1393,7 @@ fn candidates(
         let [kt, vt] = tags.as_slice() else {
             return None;
         };
-        let ks = candidates(Some(kt), lits, 3, envs)?;
+        let ks = held_candidates(kt, lits, 3, envs)?;
         let vs = held_candidates(vt, lits, 3, envs)?;
         out.push(Value::dict(Vec::new()));
         if let (Some(k), Some(v)) = (ks.first(), vs.first()) {
@@ -1808,9 +1808,11 @@ fn record_fields(
             annotation_type(env, module, Some(parsed.expr()))
         });
         let mut values = match tag.as_deref() {
-            Some(tag) => held_candidates(tag, lits, 4, envs)?,
-            None => named::candidates_named(None, &f.name, lits, 4, envs)?,
-        };
+            Some(tag) => held_candidates(tag, lits, 4, envs),
+            None => named::candidates_named(None, &f.name, lits, 4, envs),
+        }
+        // Of a type nothing is made for: a value from outside.
+        .unwrap_or_else(|| vec![external_input(&f.name)]);
         if let Some(shape) = lits.attributes.get(&f.name) {
             let tag = tag.as_deref();
             values = nested::compared_first(values, shape);
@@ -1913,6 +1915,7 @@ fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: Option<bo
             _ => ObjectKind::Dataclass,
         },
         frozen: def.frozen,
+        hashed: def.hashed,
         eq: def.eq,
         order: def.order,
         fields: (def.fields.iter().filter(|f| !f.init_only))
@@ -1927,6 +1930,7 @@ fn make_record(class: &str, def: &RecordDef, values: Vec<Value>, call: Option<bo
                 .collect(),
         ),
         unresolved: false,
+        left: Default::default(),
         unknown: Default::default(),
         custom: crate::languages::python::enums::CUSTOM_DUNDERS
             .iter()
@@ -2743,7 +2747,10 @@ fn opaque_class(ty: &str) -> Option<(bool, String)> {
         let (inner, label) = tags.iter().find_map(|t| opaque_class(t))?;
         return Some((nullable || inner || tags.iter().any(|t| t == "None"), label));
     }
-    let class = class.strip_prefix("object:").unwrap_or(class);
+    let class = (class
+        .strip_prefix("object:")
+        .or_else(|| class.strip_prefix("record:")))
+    .unwrap_or(class);
     let plain = !class.is_empty()
         && !class.contains([':', '[', ']', '"', ',', ' '])
         && class.split('.').all(|p| {
@@ -3233,13 +3240,10 @@ fn ctor_param_usage(
     })?;
     let rec = env.enums().module_record(class)?;
     let mut votes: BTreeMap<String, u32> = BTreeMap::new();
-    for name in rec.methods.keys() {
-        if name == "__init__" {
+    for symbol in rec.symbols_run(class) {
+        if symbol.ends_with(".__init__") {
             continue;
         }
-        let Some((symbol, _)) = env.enums().find_method(class, name) else {
-            continue;
-        };
         let Some((d, _, _)) = env.function(&symbol) else {
             continue;
         };
@@ -5400,7 +5404,7 @@ pub(crate) fn may_run(
     entry: &str,
     changed: &super::funcs::ChangedMembers,
 ) -> bool {
-    if after.function(entry).is_none() || is_test_or_example(entry) {
+    if after.function(entry).is_none() || test_in(after, entry) {
         return false;
     }
     before.function(entry).is_none()
@@ -5410,7 +5414,52 @@ pub(crate) fn may_run(
         )
 }
 
-/// Functions in tests, examples, docs or benchmarks (by module and name).
+/// Whether `symbol` is in tests, examples, docs or benchmarks: its module
+/// is, whatever the function is called (`test_connection()` in
+/// `app/mail.py` belongs to the product), unless the module imports a test
+/// framework. By its name alone when no module of the analyzed code, by the
+/// modules of its versions, is known for it.
+pub fn in_tests<const N: usize, M: AsRef<str>>(
+    modules: [&BTreeMap<String, M>; N],
+    symbol: &str,
+) -> bool {
+    let of = |modules| module_in(modules, symbol).map(|(name, m): (&str, &M)| of_tests(name, m));
+    is_test_or_example(symbol) && (modules.into_iter().filter_map(of).max()).unwrap_or(true)
+}
+
+/// Whether the functions named like tests in the module `name` with this
+/// text are tests.
+fn of_tests(name: &str, text: impl AsRef<str>) -> bool {
+    const FRAMEWORKS: [&str; 4] = [
+        "import pytest",
+        "from pytest",
+        "import unittest",
+        "from unittest",
+    ];
+    is_test_or_example(name) || FRAMEWORKS.iter().any(|f| text.as_ref().contains(f))
+}
+
+/// Whether the function `symbol` of the version `env` is in tests (see
+/// [`in_tests`]).
+pub(crate) fn test_in(env: &dyn SimEnv, symbol: &str) -> bool {
+    is_test_or_example(symbol)
+        && env.module_of(symbol).is_none_or(|name| {
+            let module = env.parsed_module(name);
+            of_tests(name, module.map_or("", |m| m.as_ref()))
+        })
+}
+
+/// The module of `modules` that `symbol` is, or is defined in.
+fn module_in<'m, M>(modules: &'m BTreeMap<String, M>, symbol: &str) -> Option<(&'m str, &'m M)> {
+    let ends = symbol.match_indices('.').map(|(i, _)| i);
+    let mut ends: Vec<usize> = ends.chain([symbol.len()]).collect();
+    ends.reverse();
+    let mut found = (ends.into_iter()).filter_map(|end| modules.get_key_value(&symbol[..end]));
+    found.next().map(|(name, m)| (name.as_str(), m))
+}
+
+/// The names of modules of tests, examples, docs or benchmarks, and of what
+/// is in them.
 pub fn is_test_or_example(symbol: &str) -> bool {
     let parts: Vec<&str> = symbol.split('.').collect();
     parts.iter().any(|p| {
@@ -9432,7 +9481,8 @@ pub fn method_kind(env: &dyn SimEnv, symbol: &str) -> Option<MethodKind> {
         true => MethodKind::Member(owner.to_owned()),
         false => MethodKind::Instance(owner.to_owned()),
     };
-    if def.property_setters.values().any(|s| s == name) {
+    let mut accessors = (def.property_setters.values()).chain(def.property_deleters.values());
+    if accessors.any(|s| s == name) {
         return Some(instance(owner));
     }
     let own = attribute_of(symbol);
@@ -9461,6 +9511,10 @@ pub(crate) fn method_skip_reason(before: &dyn SimEnv, after: &dyn SimEnv, symbol
     });
     match opaque {
         Some(why) => format!("the method's class is outside the simulation subset ({why})"),
+        None if symbol.contains('#') => {
+            "the class defines this name more than once: explored through the code that uses it"
+                .into()
+        }
         None => "this method's class or kind is outside the simulation subset".into(),
     }
 }
@@ -10038,6 +10092,26 @@ mod tests {
         assert!(is_test_or_example("pkg.module_test.helper"));
         assert!(!is_test_or_example("pkg.testimony.parse"));
         assert!(!is_test_or_example("requests.api.get"));
+    }
+
+    #[test]
+    fn functions_of_product_modules_named_like_tests_are_no_tests() {
+        let modules = |names: &[(&str, &'static str)]| -> BTreeMap<String, &str> {
+            names.iter().map(|(n, t)| ((*n).to_owned(), *t)).collect()
+        };
+        let (base, head) = (
+            modules(&[("app.mail", "import smtplib"), ("tests.test_mail", "")]),
+            modules(&[("app", ""), ("app.jobs", ""), ("all", "import pytest")]),
+        );
+        let check = |symbol: &str| in_tests([&base, &head], symbol);
+        assert!(!check("app.mail.test_connection"));
+        assert!(!check("app.jobs.Trainer.test"));
+        assert!(check("tests.test_mail.helper"));
+        // The module holds its tests, too.
+        assert!(check("all.test_total"));
+        assert!(!check("all.total"));
+        // Of no known module: by its name alone.
+        assert!(check("other.test_mail.helper"));
     }
 
     #[test]

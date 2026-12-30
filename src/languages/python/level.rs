@@ -765,7 +765,7 @@ fn tested(snap: &PythonSnapshot, symbol: &str, body: &TestBody) -> Vec<String> {
             .callables
             .get(&full)
             .is_some_and(|c| matches!(c.kind, NodeKind::Function | NodeKind::Class))
-            && !crate::simulation::explore::is_test_or_example(&full)
+            && !crate::simulation::explore::in_tests([&snap.modules], &full)
         {
             out.insert(full);
         }

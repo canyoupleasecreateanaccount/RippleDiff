@@ -1200,7 +1200,12 @@ impl<'c> Cx<'c> {
             let methods = [b, a].map(|e| own(e.find_method(class, &name)));
             let read = match &methods {
                 [Some((m, kind)), Some(same)] if (m, kind) == (&same.0, &same.1) => {
-                    super::unchanged(self.before, self.after, m)
+                    // What writing and deleting a property run.
+                    let accessors = b.accessors(class, &name);
+                    let all = std::iter::once(m).chain(accessors.iter().flatten());
+                    (accessors == a.accessors(class, &name))
+                        .then(|| all.map(|m| super::unchanged(self.before, self.after, m)))
+                        .and_then(|parts| parts.collect::<Option<Vec<_>>>())
                 }
                 [None, None] => {
                     // An attribute of the class, or none of its members.
@@ -1220,11 +1225,11 @@ impl<'c> Cx<'c> {
                 self.cause = Some(Cause::Changed(format!("{class}.{name}")));
                 return false;
             };
-            if read.open {
+            if read.iter().any(|r| r.open) {
                 return self.class_unchanged(class);
             }
             todo.extend(
-                (read.names.iter())
+                (read.iter().flat_map(|r| &r.names))
                     .filter(|n| seen.insert((*n).clone()))
                     .cloned(),
             );
@@ -1438,10 +1443,10 @@ impl ChangedMembers {
                     .insert(class.to_owned());
             }
         };
-        for c in changed
-            .iter()
-            .filter(|c| !c.same_code && !crate::simulation::explore::is_test_or_example(&c.symbol))
-        {
+        for c in changed.iter().filter(|c| {
+            let modules = [&before.modules, &after.modules];
+            !c.same_code && !crate::simulation::explore::in_tests(modules, &c.symbol)
+        }) {
             match c.kind {
                 NodeKind::Function => {
                     if let Some((owner, name)) = c.symbol.rsplit_once('.')
@@ -1525,18 +1530,21 @@ impl ChangedMembers {
                 if self.by_name.get(&name).is_some_and(|o| o.contains(*owner)) {
                     return true;
                 }
-                let symbol = r.symbol_of(owner, &name);
-                let Some((def, _, _)) = env.function(&symbol) else {
-                    continue;
-                };
-                let Some(own) = def.parameters.iter().next().map(|p| p.name().id.as_str()) else {
-                    continue;
-                };
-                let mut read = OfSelf(own, Vec::new());
-                read.visit_body(&def.body);
-                for n in read.1 {
-                    if seen.len() < 200 && seen.insert(n.to_owned()) {
-                        todo.push(n.to_owned());
+                let accessors = en.accessors(owner, &name).into_iter().flatten();
+                for symbol in std::iter::once(r.symbol_of(owner, &name)).chain(accessors) {
+                    let Some((def, _, _)) = env.function(&symbol) else {
+                        continue;
+                    };
+                    let Some(own) = def.parameters.iter().next().map(|p| p.name().id.as_str())
+                    else {
+                        continue;
+                    };
+                    let mut read = OfSelf(own, Vec::new());
+                    read.visit_body(&def.body);
+                    for n in read.1 {
+                        if seen.len() < 200 && seen.insert(n.to_owned()) {
+                            todo.push(n.to_owned());
+                        }
                     }
                 }
             }

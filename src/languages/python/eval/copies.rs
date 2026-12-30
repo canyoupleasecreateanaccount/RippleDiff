@@ -61,6 +61,7 @@ fn blank(o: &Object) -> Rc<Object> {
         class: o.class.clone(),
         kind: o.kind,
         frozen: o.frozen,
+        hashed: o.hashed,
         eq: o.eq,
         order: o.order,
         fields: o.fields.clone(),
@@ -68,6 +69,7 @@ fn blank(o: &Object) -> Rc<Object> {
         uncompared: o.uncompared.clone(),
         attrs: Tracked::new(Vec::new()),
         unresolved: o.unresolved,
+        left: o.left.clone(),
         unknown: Default::default(),
         custom: o.custom,
     })

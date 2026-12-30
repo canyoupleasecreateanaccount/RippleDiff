@@ -1257,6 +1257,8 @@ pub struct Object {
     pub class: String,
     pub kind: ObjectKind,
     pub frozen: bool,
+    /// Hashed by its fields although it can change (`unsafe_hash=True`).
+    pub hashed: bool,
     pub eq: bool,
     pub order: bool,
     /// Fields of a dataclass or a NamedTuple.
@@ -1265,6 +1267,9 @@ pub struct Object {
     pub unshown: Vec<String>,
     pub uncompared: Vec<String>,
     pub attrs: Tracked<Vec<(String, Value)>>,
+    /// Whether its constructor left out fields that have a default, which
+    /// the class holds: what compares all fields is not known then.
+    pub left: std::cell::Cell<bool>,
     /// Set by a scenario before the class is looked up in a version.
     pub unresolved: bool,
     /// The class defines comparison, hashing, truthiness or length
@@ -2142,6 +2147,7 @@ impl Value {
                     class: o.class.clone(),
                     kind: o.kind,
                     frozen: o.frozen,
+                    hashed: o.hashed,
                     eq: o.eq,
                     order: o.order,
                     fields: o.fields.clone(),
@@ -2149,6 +2155,7 @@ impl Value {
                     uncompared: o.uncompared.clone(),
                     attrs: Tracked::new(Vec::new()),
                     unresolved: o.unresolved,
+                    left: o.left.clone(),
                     unknown: std::cell::RefCell::new(o.unknown_list()),
                     custom: o.custom,
                 });
@@ -2696,6 +2703,11 @@ fn repr_at(v: &Value, depth: usize) -> String {
     }
     if let Value::Enum(m) = v
         && let Some(text) = given_text(address(m))
+    {
+        return text;
+    }
+    if let Value::Class(c) = v
+        && let Some(text) = given_text(address(c))
     {
         return text;
     }
@@ -3450,6 +3462,7 @@ pub fn stand_in(label: &str, attrs: Vec<(String, Value)>, custom: bool) -> Value
         class: format!("{SYNTHESIZED_PREFIX}{label}"),
         kind: ObjectKind::Plain,
         frozen: false,
+        hashed: false,
         eq: false,
         order: false,
         fields: Vec::new(),
@@ -3457,6 +3470,7 @@ pub fn stand_in(label: &str, attrs: Vec<(String, Value)>, custom: bool) -> Value
         uncompared: Vec::new(),
         attrs: Tracked::new(attrs),
         unresolved: false,
+        left: Default::default(),
         unknown: Default::default(),
         custom,
     }))
@@ -3554,6 +3568,7 @@ pub fn external_object(origin: &str) -> Value {
         class: format!("{EXTERNAL_PREFIX}{origin}"),
         kind: ObjectKind::Plain,
         frozen: false,
+        hashed: false,
         eq: false,
         order: false,
         fields: Vec::new(),
@@ -3561,6 +3576,7 @@ pub fn external_object(origin: &str) -> Value {
         uncompared: Vec::new(),
         attrs: Tracked::new(Vec::new()),
         unresolved: false,
+        left: Default::default(),
         unknown: Default::default(),
         custom: false,
     }))
@@ -4655,6 +4671,7 @@ pub fn plain_object(class: &str) -> Value {
         class: class.to_owned(),
         kind: ObjectKind::Plain,
         frozen: false,
+        hashed: false,
         eq: false,
         order: false,
         fields: Vec::new(),
@@ -4662,6 +4679,7 @@ pub fn plain_object(class: &str) -> Value {
         uncompared: Vec::new(),
         attrs: Tracked::new(Vec::new()),
         unresolved: false,
+        left: Default::default(),
         unknown: Default::default(),
         custom: false,
     }))
@@ -4855,6 +4873,7 @@ fn plain_exception(name: &str, args: Vec<Value>) -> Value {
         class: format!("{EXCEPTION_PREFIX}{name}"),
         kind: ObjectKind::Plain,
         frozen: false,
+        hashed: false,
         eq: false,
         order: false,
         fields: Vec::new(),
@@ -4862,6 +4881,7 @@ fn plain_exception(name: &str, args: Vec<Value>) -> Value {
         uncompared: Vec::new(),
         attrs: Tracked::new(attrs),
         unresolved: false,
+        left: Default::default(),
         unknown: Default::default(),
         custom: false,
     }))
@@ -7454,8 +7474,12 @@ fn hashable_at(v: &Value, depth: usize) -> Result<(), Flow> {
             .unwrap_or_default()
             .iter()
             .try_for_each(check_hashable),
+        // Hashed by the fields it compares.
+        Value::Object(o) if o.kind == ObjectKind::Dataclass && (o.hashed || o.eq && o.frozen) => {
+            (o.field_values().unwrap_or_default().iter()).try_for_each(check_hashable)
+        }
         // A dataclass with eq=True and frozen=False sets __hash__ to None.
-        Value::Object(o) if o.kind == ObjectKind::Dataclass && o.eq && !o.frozen => Err(raise(
+        Value::Object(o) if o.kind == ObjectKind::Dataclass && o.eq => Err(raise(
             "TypeError",
             &format!("unhashable type: '{}'", o.class_name()),
         )),
@@ -8544,6 +8568,10 @@ fn compare_objects(op: CmpOp, a: &Value, b: &Value, depth: usize) -> Flow {
                                 let of = if a.is_none() { x } else { y };
                                 return match of.unknown_reason(f) {
                                     Some(why) => unknown(why),
+                                    None if of.left.get() => unknown(format!(
+                                        "field '{f}' of {} has no value of its own",
+                                        of.class_name()
+                                    )),
                                     None => raise("AttributeError", &no_attribute(of, f)),
                                 };
                             }

@@ -27,6 +27,8 @@ are in [PILOT.md](PILOT.md).
   `eval` of a text; `json.dumps(cls=...)`; a class made by `type(name, ...)`
   in a function.
 - `abs(obj)` of an object without `__abs__` should be a `TypeError`.
+- An object of a dataclass with `unsafe_hash=True` that changes while it is a
+  key: Python does not find it under its new hash, Explore does.
 - A package at the root that only extends its `__path__` to `src/<package>`:
   the imports of the real package stay outside.
 - PyCG takes more than 10 GB and ten minutes on 3.5 MB of Python whose
@@ -165,9 +167,10 @@ complete report still leaves out (changelog, 0.9.0):
 - A changed `__init_subclass__` or metaclass method is not linked to the
   classes it makes, so what it sets on them is not followed as a change of
   theirs. Not run: a metaclass that takes class keywords as `**kw`, one that
-  renames the class, one made from `type(X)` of a class from outside. Its
-  special methods `__iter__`, `__len__`, `__contains__`, `__getitem__`,
-  `__str__` and `__repr__` are not used for the class (`len(Registry)`).
+  renames the class, one made from `type(X)` of a class from outside: their
+  classes are taken as ones with a base from outside. Methods of a
+  metaclass that take the class (`def __contains__(cls, name)`) are not
+  explored on their own, only through the code that uses the class.
 - Classes made by running their metaclass are made again in each run; what
   they hold could be kept between runs (marshmallow, jinja: up to a third of
   Explore's time).

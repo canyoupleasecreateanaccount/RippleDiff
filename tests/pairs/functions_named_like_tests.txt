@@ -1,0 +1,70 @@
+Product code whose names look like those of tests is explored, by the module it is in; and the names of a module that hands itself to outside code (`native.fill("shop", __name__)`) may be anything.
+=== base app/mail.py
+def test_connection(host: str, port: int):
+    if port <= 0:
+        return "bad port"
+    return host + ":" + str(port)
+
+
+class Trainer:
+    def test(self, n: int):
+        return n * 2
+=== head app/mail.py
+def test_connection(host: str, port: int):
+    if port < 0:
+        return "bad port"
+    return host + ":" + str(port)
+
+
+class Trainer:
+    def test(self, n: int):
+        return n * 3
+=== base tests/test_mail.py
+from app.mail import test_connection
+
+
+def test_port():
+    assert test_connection("a", 1) == "a:1"
+=== head tests/test_mail.py
+from app.mail import test_connection
+
+
+def test_port():
+    assert test_connection("a", 2) == "a:2"
+=== base app/api.py
+import native
+
+native.fill("app", __name__)
+
+version = 1
+=== head app/api.py
+import native
+
+native.fill("app", __name__)
+
+version = 1
+=== base app/calls.py
+from app import api
+
+
+def add(a: int):
+    return api.Add(a)
+
+
+def later(a: int):
+    return api.version + a
+=== head app/calls.py
+from app import api
+
+
+def add(a: int):
+    return api.AddOne(a)
+
+
+def later(a: int):
+    return api.version - a
+=== expect
+app.calls.add: outside_changed
+app.calls.later: same output_changed
+app.mail.Trainer.test: same output_changed
+app.mail.test_connection: same output_changed branch_changed

@@ -116,6 +116,7 @@ pub(super) fn field_samples(
             class: class.to_owned(),
             kind: ObjectKind::Plain,
             frozen: false,
+            hashed: false,
             eq: false,
             order: false,
             fields: Vec::new(),
@@ -123,6 +124,7 @@ pub(super) fn field_samples(
             uncompared: Vec::new(),
             attrs: Tracked::new(dimensions.keys().cloned().zip(values).collect()),
             unresolved: true,
+            left: Default::default(),
             unknown: Default::default(),
             custom: false,
         }))

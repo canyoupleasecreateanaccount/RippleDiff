@@ -1,0 +1,240 @@
+Classes whose metaclass no run follows (one from outside, one that derives from such a one), the special methods of a metaclass, and a class whose base from outside may have one.
+=== base m.py
+import abc
+
+import forms
+import store
+
+
+class Meta(type(forms.Form), abc.ABC):
+    pass
+
+
+class FormMeta(forms.FormMeta):
+    def __new__(mcs, name, bases, names):
+        names["fields"] = store.collect(names)
+        return super().__new__(mcs, name, bases, names)
+
+
+class Spec(type):
+    def __getitem__(cls, item):
+        return cls, item
+
+    def __contains__(cls, name):
+        return name in cls.NAMES
+
+    def __iter__(cls):
+        return iter(cls.NAMES)
+
+    def __len__(cls):
+        return len(cls.NAMES)
+
+    def __repr__(cls):
+        return "<spec " + cls.__name__ + ">"
+
+
+class Login(forms.Form, metaclass=Meta):
+    def __init__(self, user):
+        self.user = user
+
+    def title(self, n: int):
+        return "login " + str(n)
+
+
+class Sign(metaclass=forms.FormMeta):
+    size = 3
+
+    def __init__(self, user):
+        self.user = user
+
+    def left(self, n: int):
+        return self.size - n
+
+
+class Entry(metaclass=FormMeta):
+    def text(self, n: int):
+        return "entry " + str(n)
+
+
+class Small(Entry):
+    def short(self, n: int):
+        return self.text(n)[:5]
+
+
+class Port(metaclass=Spec):
+    NAMES = ["ssh", "http"]
+
+    def __init__(self, n: int):
+        self.n = n
+
+    def shown(self):
+        return "port " + str(self.n)
+
+
+def names_of():
+    return list(Port)
+
+
+def has(name: str):
+    return name in Port
+
+
+def count():
+    return len(Port)
+
+
+def item():
+    return Port[1]
+
+
+def text():
+    return str(Port)
+=== head m.py
+import abc
+
+import forms
+import store
+
+
+class Meta(type(forms.Form), abc.ABC):
+    pass
+
+
+class FormMeta(forms.FormMeta):
+    def __new__(mcs, name, bases, names):
+        names["fields"] = store.collect(names)
+        return super().__new__(mcs, name, bases, names)
+
+
+class Spec(type):
+    def __getitem__(cls, item):
+        return cls, item
+
+    def __contains__(cls, name):
+        return name in cls.NAMES
+
+    def __iter__(cls):
+        return iter(cls.NAMES)
+
+    def __len__(cls):
+        return len(cls.NAMES)
+
+    def __repr__(cls):
+        return "<spec " + cls.__name__ + ">"
+
+
+class Login(forms.Form, metaclass=Meta):
+    def __init__(self, user):
+        self.user = user
+
+    def title(self, n: int):
+        return "log in " + str(n)
+
+
+class Sign(metaclass=forms.FormMeta):
+    size = 3
+
+    def __init__(self, user):
+        self.user = user
+
+    def left(self, n: int):
+        return max(self.size - n, 0)
+
+
+class Entry(metaclass=FormMeta):
+    def text(self, n: int):
+        return "Entry " + str(n)
+
+
+class Small(Entry):
+    def short(self, n: int):
+        return self.text(n)[:5]
+
+
+class Port(metaclass=Spec):
+    NAMES = ["ssh", "http"]
+
+    def __init__(self, n: int):
+        self.n = n
+
+    def shown(self):
+        return "Port " + str(self.n)
+
+
+def names_of():
+    return sorted(list(Port))
+
+
+def has(name: str):
+    return name.lower() in Port
+
+
+def count():
+    return len(Port) + 1
+
+
+def item():
+    return Port[1][1]
+
+
+def text():
+    return str(Port).upper()
+=== base s.py
+import shop
+
+
+class Song(shop.Model):
+    name = "a"
+
+
+def songs():
+    return [s.name for s in Song]
+
+
+def many():
+    return len(Song)
+
+
+def holds(x: str):
+    return x in Song
+
+
+def plain():
+    return "a"
+=== head s.py
+import shop
+
+
+class Song(shop.Model):
+    name = "a"
+
+
+def songs():
+    return [s.title for s in Song]
+
+
+def many():
+    return len(Song) + 1
+
+
+def holds(x: str):
+    return x.lower() in Song
+
+
+def plain():
+    return "b"
+=== expect
+m.Entry.text: output_changed
+m.Login.title: output_changed
+m.Port.shown: output_changed
+m.Sign.left: same output_changed
+m.Small.short: output_changed
+m.count: output_changed
+m.has: same
+m.item: output_changed
+m.names_of: output_changed
+m.text: output_changed
+s.holds: same outside_changed
+s.many: output_changed
+s.plain: output_changed
+s.songs: same outside_changed

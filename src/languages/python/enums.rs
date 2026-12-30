@@ -76,7 +76,7 @@ pub enum Lit {
 impl Lit {
     /// Whether two names of it can tell that it is one object: a list, a
     /// dict or a set.
-    fn mutable(&self) -> bool {
+    pub fn mutable(&self) -> bool {
         matches!(self, Lit::List(_) | Lit::Dict(_) | Lit::Set(_, false))
     }
 
@@ -363,8 +363,9 @@ pub struct EnumIndex {
     #[serde(default)]
     pub abc_registered: bool,
     /// The modules a protobuf compiler wrote (`service_pb2`), which make
-    /// their classes when they are imported, with the names their text
-    /// binds.
+    /// their classes when they are imported, and those that hand themselves
+    /// to outside code for that (see `filled_from_outside`), with the names
+    /// their text binds.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generated: BTreeMap<String, BTreeSet<String>>,
     /// The functions the code puts on `logging.Logger`, by the name of the
@@ -719,6 +720,9 @@ pub struct RecordDef {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub given: Vec<FieldDef>,
     pub frozen: bool,
+    /// `@dataclass(unsafe_hash=True)`: hashed by its fields in any case.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hashed: bool,
     pub order: bool,
     /// `eq=True` (the default) for dataclasses.
     pub eq: bool,
@@ -786,6 +790,9 @@ pub struct RecordDef {
     /// (`celsius#2`, after the getter).
     #[serde(default)]
     pub property_setters: BTreeMap<String, String>,
+    /// Those with a deleter, which `del obj.name` runs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub property_deleters: BTreeMap<String, String>,
     /// The symbols (`name#2`) of methods the body defines more than once:
     /// the last definition is the class's.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -811,6 +818,11 @@ pub struct RecordDef {
     /// The metaclass of the analyzed code this class has, own or inherited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metaclass: Option<String>,
+    /// A class derived from a dataclass, without `@dataclass` itself, whose
+    /// `__init__`, its own or that of the nearest base, is one the code
+    /// writes; a class of `@define` that writes its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub init_written: bool,
     /// Methods decorated with `@abstractmethod` in this class body.
     #[serde(default)]
     pub abstract_methods: std::collections::BTreeSet<String>,
@@ -864,11 +876,42 @@ pub struct RecordDef {
 /// its `def` (`run = traced(run)`): the name is not the method any more.
 pub const REBOUND: &str = "rebound";
 
+/// The special methods of a metaclass that run only when a class it made is
+/// used as a value of its own (`len(Port)`): making the class and its
+/// objects is as for any other.
+pub const CLASS_DUNDERS: &[&str] = &[
+    "__contains__",
+    "__getitem__",
+    "__iter__",
+    "__len__",
+    "__repr__",
+    "__reversed__",
+    "__str__",
+];
+
+/// Before the name of a metaclass that no run follows, one from outside the
+/// analyzed code or of it: a class it makes has `<made by Meta>` for a base
+/// from outside, which may give it anything its body does not.
+pub const MADE_BY: &str = "<made by ";
+
 /// In `RecordDef::body_names`: the body may bind any name
 /// (`locals()[name] = ...`).
 pub(super) const ANY_NAME: &str = "*";
 
 impl RecordDef {
+    /// Whether no run follows the metaclass that makes the class.
+    pub fn made_by_other(&self) -> bool {
+        self.bases.iter().any(|b| b.starts_with(MADE_BY))
+    }
+
+    /// The symbols of all that objects of `class`, which this describes, run:
+    /// its methods, and the setters and deleters of its properties.
+    pub fn symbols_run(&self, class: &str) -> impl Iterator<Item = String> {
+        let accessors = (self.property_setters.values()).chain(self.property_deleters.values());
+        (self.methods.keys().map(|m| self.symbol_of(class, m)))
+            .chain(accessors.map(move |m| format!("{class}.{m}")))
+    }
+
     /// The symbol of the method of this class, called `class`, that
     /// attributes have as `name`: the last one of the body.
     pub fn symbol_of(&self, class: &str, name: &str) -> String {
@@ -962,7 +1005,8 @@ impl RecordDef {
     /// `__post_init__` runs), while `==`, `repr` and `fields()` still
     /// follow the fields.
     pub fn own_init(&self) -> bool {
-        self.kind == RecordKind::Dataclass && !self.attrs && self.methods.contains_key("__init__")
+        self.kind == RecordKind::Dataclass
+            && (self.init_written || !self.attrs && self.methods.contains_key("__init__"))
     }
 
     /// The method a generated constructor calls once the fields are set.
@@ -1109,6 +1153,16 @@ pub fn keeps_names(f: &ast::StmtFunctionDef) -> bool {
     };
     uses.visit_body(&f.body);
     !uses.other
+}
+
+/// See [`MADE_BY`].
+fn made_by(metaclass: &str) -> String {
+    let name = metaclass.rsplit('.').next().unwrap_or(metaclass);
+    format!("{MADE_BY}{name}>")
+}
+
+fn writes_init(r: &RecordDef) -> bool {
+    r.methods.contains_key("__init__")
 }
 
 fn behavior_dunder(name: &str) -> bool {
@@ -4747,7 +4801,14 @@ impl EnumIndex {
                 rec.opaque = None;
             }
         }
-        for r in index.records.values_mut() {
+        for (s, r) in &mut index.records {
+            if r.opaque.as_deref() == Some(METACLASS)
+                && let Some(m) = r.metaclass.take()
+            {
+                r.opaque = None;
+                direct.entry(s.clone()).or_default().push(made_by(&m));
+                r.direct = None;
+            }
             if r.opaque.is_some() {
                 r.metaclass = None;
             }
@@ -4765,6 +4826,11 @@ impl EnumIndex {
                 written.insert(e.to_owned(), up.iter().map(|p| (*p).to_owned()).collect());
             }
         }
+        // The classes a generated constructor is made for.
+        let generated: std::collections::BTreeSet<String> = (index.records.iter())
+            .filter(|(_, r)| r.kind != RecordKind::Plain && !r.own_init())
+            .map(|(s, _)| s.clone())
+            .collect();
         for s in &symbols {
             // Python's method resolution order (C3) over record bases; the
             // first-base chain when it does not exist.
@@ -4800,11 +4866,29 @@ impl EnumIndex {
                     .records
                     .get(b)
                     .filter(|r| r.kind != RecordKind::Plain)
-                    .map(|r| (r.kind, r.frozen, r.eq, r.order, (r.attrs, r.on_set)))
+                    .map(|r| {
+                        (
+                            r.kind,
+                            r.frozen,
+                            r.eq,
+                            r.order,
+                            (r.attrs, r.on_set, r.hashed),
+                        )
+                    })
             });
+            // Its fields, too: not those of another base after it.
+            let line = (index.records[s].kind == RecordKind::Plain)
+                .then(|| {
+                    let made = |b: &&String| {
+                        (index.records.get(*b)).is_some_and(|r| r.kind != RecordKind::Plain)
+                    };
+                    c3_mro(chain.iter().find(made)?, &written, 0)
+                })
+                .flatten();
             for b in chain.iter().rev() {
                 if let Some(r) = index.records.get(b) {
-                    for f in r.taken() {
+                    let other = line.as_ref().is_some_and(|line| !line.contains(b));
+                    for f in r.taken().iter().filter(|_| !other) {
                         put_field(&mut fields, f.clone(), r.attrs);
                     }
                     if opaque.is_none() {
@@ -4846,11 +4930,10 @@ impl EnumIndex {
                 rec.exception_base = inherited_exception;
             }
             if rec.kind == RecordKind::Plain
-                && let Some((kind, frozen, eq, order, (attrs, on_set))) = inherited
+                && let Some((kind, frozen, eq, order, (attrs, on_set, hashed))) = inherited
             {
-                if rec.methods.contains_key("__init__") {
-                    rec.opaque =
-                        Some("a custom __init__ in a dataclass or NamedTuple subclass".into());
+                if rec.methods.contains_key("__init__") && kind != RecordKind::Dataclass {
+                    rec.opaque = Some("a custom __init__ in a NamedTuple subclass".into());
                 }
                 rec.kind = kind;
                 rec.frozen = frozen;
@@ -4859,6 +4942,7 @@ impl EnumIndex {
                 // A plain subclass of a slotted attrs class has a `__dict__`.
                 rec.attrs = attrs;
                 rec.on_set = on_set;
+                rec.hashed = hashed;
             }
             let hooks = |r: &RecordDef| {
                 OBJECT_HOOKS
@@ -4866,6 +4950,14 @@ impl EnumIndex {
                     .find(|h| r.methods.contains_key(**h))
                     .copied()
             };
+            if index.records[s].kind == RecordKind::Dataclass && !generated.contains(s) {
+                let mut line = std::iter::once(s).chain(&index.records[s].bases);
+                let nearest = line.find(|b| {
+                    generated.contains(*b) || index.records.get(*b).is_some_and(writes_init)
+                });
+                index.records.get_mut(s).expect("record").init_written =
+                    nearest.is_some_and(|b| !generated.contains(b));
+            }
             if index.records[s].kind != RecordKind::Plain && index.records[s].opaque.is_none() {
                 let rec = &index.records[s];
                 let hook = hooks(rec).or_else(|| {
@@ -4939,7 +5031,8 @@ impl EnumIndex {
         }
         index.registered = registered;
         for (name, m) in modules {
-            if name.ends_with("_pb2") && m.text.contains("DESCRIPTOR") {
+            let compiled = name.ends_with("_pb2") && m.text.contains("DESCRIPTOR");
+            if compiled || index.filled_from_outside(name, m) {
                 let mut stores = Stores::default();
                 for stmt in super::effective_body(&m.ast.body) {
                     ruff_python_ast::visitor::Visitor::visit_stmt(&mut stores, stmt);
@@ -5342,6 +5435,7 @@ impl EnumIndex {
             fields,
             given: Vec::new(),
             frozen: false,
+            hashed: false,
             order: false,
             eq: true,
             bases: Vec::new(),
@@ -5357,6 +5451,7 @@ impl EnumIndex {
             line: Vec::new(),
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
+            property_deleters: BTreeMap::new(),
             repeated: BTreeMap::new(),
             exception_base: None,
             class_decorators: Vec::new(),
@@ -5369,6 +5464,7 @@ impl EnumIndex {
             remade: false,
             abstract_made: None,
             metaclass: None,
+            init_written: false,
             abstract_methods: Default::default(),
             outside_properties: Default::default(),
             body_names: Default::default(),
@@ -5506,6 +5602,7 @@ impl EnumIndex {
             fields: Vec::new(),
             given: Vec::new(),
             frozen: false,
+            hashed: false,
             order: false,
             eq: true,
             bases: Vec::new(),
@@ -5521,6 +5618,7 @@ impl EnumIndex {
             line: Vec::new(),
             method_aliases: BTreeMap::new(),
             property_setters: BTreeMap::new(),
+            property_deleters: BTreeMap::new(),
             repeated: BTreeMap::new(),
             exception_base: None,
             class_decorators: Vec::new(),
@@ -5533,6 +5631,7 @@ impl EnumIndex {
             remade: false,
             abstract_made: None,
             metaclass: None,
+            init_written: false,
             abstract_methods: Default::default(),
             outside_properties: Default::default(),
             body_names: Default::default(),
@@ -5548,6 +5647,8 @@ impl EnumIndex {
         };
         // `auto_attribs` of an attrs class: `None` guesses from the body.
         let mut attrs_auto: Option<bool> = None;
+        // `@define` leaves an `__init__` the class writes as it is.
+        let mut keeps_init = false;
         // `@dataclass(kw_only=True)`, and the fields after `_: KW_ONLY`.
         let mut kw_only = false;
         for d in &c.decorator_list {
@@ -5623,9 +5724,8 @@ impl EnumIndex {
                         ("slots", v) => def.slots = v,
                         ("kw_only", v) => kw_only = v,
                         ("repr", v) => def.no_repr = !v,
-                        ("init" | "unsafe_hash" | "match_args", v)
-                            if v != (flag.0 != "unsafe_hash") =>
-                        {
+                        ("unsafe_hash", v) => def.hashed = v,
+                        ("init" | "match_args", false) => {
                             def.opaque = Some(format!("dataclass option {}", flag.0));
                         }
                         _ => {}
@@ -5640,6 +5740,7 @@ impl EnumIndex {
                 def.frozen = style == AttrsStyle::Frozen;
                 def.on_set = style == AttrsStyle::Define;
                 attrs_auto = (classic).then_some(false);
+                keeps_init = !classic;
                 let mut order_given = false;
                 let preset = preset.iter().map(|(name, v)| v.map(|v| (name.as_str(), v)));
                 let written = kwargs
@@ -5862,11 +5963,10 @@ impl EnumIndex {
             if abc {
                 def.abc = true;
             } else if k.arg.as_ref().is_none_or(|a| a.id.as_str() == "metaclass") {
-                def.metaclass = k
-                    .arg
-                    .as_ref()
-                    .and_then(|_| dotted(&k.value))
-                    .and_then(|p| resolve(&p));
+                def.metaclass = k.arg.as_ref().map(|_| {
+                    let known = dotted(&k.value).and_then(|p| resolve(&p));
+                    known.unwrap_or_else(|| text_of(module, &k.value).replace('.', "_"))
+                });
                 def.opaque.get_or_insert_with(|| METACLASS.into());
             } else if def.opaque.is_none() {
                 def.opaque = Some(CLASS_KEYWORDS.into());
@@ -5932,14 +6032,21 @@ impl EnumIndex {
                 Stmt::FunctionDef(f) => {
                     let name = f.name.id.to_string();
                     let n = numbers.get(&f.range.start().to_u32()).copied().unwrap_or(0);
-                    if f.decorator_list.iter().any(|d| {
-                        dotted(&d.expression)
-                            .is_some_and(|p| p.len() == 2 && p[0] == name && p[1] == "setter")
-                    }) && (def.methods.get(&name).is_some_and(|k| k == "property")
-                        || called.contains(name.as_str()))
+                    if def.methods.get(&name).is_some_and(|k| k == "property")
+                        || called.contains(name.as_str())
                     {
-                        let symbol = symbol_of(&name, n);
-                        def.property_setters.insert(name.clone(), symbol);
+                        let marked = |mark: &str| {
+                            (f.decorator_list.iter())
+                                .any(|d| dotted(&d.expression).is_some_and(|p| p == [&*name, mark]))
+                        };
+                        if marked("setter") {
+                            let symbol = symbol_of(&name, n);
+                            def.property_setters.insert(name.clone(), symbol);
+                        }
+                        if marked("deleter") {
+                            let symbol = symbol_of(&name, n);
+                            def.property_deleters.insert(name.clone(), symbol);
+                        }
                     }
                     if behavior_dunder(&name) {
                         def.opaque = Some(format!("a custom {name}"));
@@ -5959,7 +6066,10 @@ impl EnumIndex {
                                 | "__hash__"
                         ))
                     {
-                        def.opaque = Some(format!("{name} in an attrs class"));
+                        match keeps_init && name == "__init__" {
+                            true => def.init_written = true,
+                            false => def.opaque = Some(format!("{name} in an attrs class")),
+                        }
                     }
                     // `@x.validator` and `@x.default` leave the method as
                     // it is.
@@ -6152,6 +6262,12 @@ impl EnumIndex {
                         {
                             let symbol = symbol_of(set, *count);
                             def.property_setters.insert(n.id.to_string(), symbol);
+                        }
+                        if let Some(delete) = super::on_classes::deleter_given(&a.value)
+                            && let Some(count) = def_count.get(delete)
+                        {
+                            let symbol = symbol_of(delete, *count);
+                            def.property_deleters.insert(n.id.to_string(), symbol);
                         }
                     }
                     // `x = attr.ib(...)` in an attrs class: a field.
@@ -6396,6 +6512,7 @@ impl EnumIndex {
                         "__call__" | "__init__" | "__doc__" | "__slots__"
                     )
                     || n == "__new__"
+                    || CLASS_DUNDERS.contains(&n.as_str())
             };
             if !known || !r.methods.keys().all(plain) || !r.body_names.iter().all(plain) {
                 return false;
@@ -6403,6 +6520,42 @@ impl EnumIndex {
             todo.extend(direct.get(&m).into_iter().flatten().cloned());
         }
         true
+    }
+
+    /// Whether the module `name` gives itself to a call of code outside the
+    /// analyzed one and leaves what that returns
+    /// (`ffi.init_api("shop", __name__)`): the call is there for the names
+    /// it sets in the module.
+    fn filled_from_outside(&self, name: &str, m: &super::ParsedModule) -> bool {
+        let named = |e: &Expr| matches!(e, Expr::Name(n) if n.id.as_str() == "__name__");
+        let itself = |e: &Expr| match e {
+            // `sys.modules[__name__]`
+            Expr::Subscript(s) => {
+                named(&s.slice) && dotted(&s.value).is_some_and(|p| p.last() == Some(&"modules"))
+            }
+            Expr::Call(c) => {
+                c.arguments.is_empty()
+                    && matches!(c.func.as_ref(), Expr::Name(n) if n.id.as_str() == "globals")
+            }
+            _ => named(e),
+        };
+        (m.text.contains("__name__") || m.text.contains("globals()"))
+            && (super::effective_body(&m.ast.body).iter()).any(|stmt| {
+                let Stmt::Expr(e) = stmt else { return false };
+                let Expr::Call(c) = e.value.as_ref() else {
+                    return false;
+                };
+                let named = c.arguments.keywords.iter().map(|k| &k.value);
+                c.arguments.args.iter().chain(named).any(itself)
+                    && dotted(&c.func)
+                        .and_then(|parts| self.resolve(name, &parts))
+                        .is_some_and(|full| {
+                            let root = full.split('.').next().unwrap_or(&full);
+                            !super::stdlib_names::STDLIB_MODULES.contains(&root)
+                                && !self.has_module(root)
+                                && !self.has_package(root)
+                        })
+            })
     }
 
     /// Whether `full` is a name a generated module gives itself when it is
@@ -6598,16 +6751,38 @@ impl EnumIndex {
     /// The setter symbol of property `name` (own class first, then bases):
     /// `Some(None)` for a property without a setter, `None` for no property.
     pub fn property_setter(&self, class: &str, name: &str) -> Option<Option<String>> {
+        self.accessor(class, name, |r| &r.property_setters)
+    }
+
+    /// The deleter of property `name`, as [`EnumIndex::property_setter`].
+    pub fn property_deleter(&self, class: &str, name: &str) -> Option<Option<String>> {
+        self.accessor(class, name, |r| &r.property_deleters)
+    }
+
+    fn accessor(
+        &self,
+        class: &str,
+        name: &str,
+        of: impl Fn(&RecordDef) -> &BTreeMap<String, String>,
+    ) -> Option<Option<String>> {
         let (getter, kind) = self.find_method(class, name)?;
         if kind != "property" {
             return None;
         }
         let owner = getter.rsplit_once('.')?.0;
-        Some(
-            self.record_def(owner)
-                .and_then(|r| r.property_setters.get(name))
-                .map(|s| format!("{owner}.{s}")),
-        )
+        let symbol = self
+            .record_def(owner)
+            .and_then(|r| of(r).get(name).cloned());
+        Some(symbol.map(|s| format!("{owner}.{s}")))
+    }
+
+    /// What writing and deleting the property `name` of an object of
+    /// `class` run.
+    pub fn accessors(&self, class: &str, name: &str) -> [Option<String>; 2] {
+        [
+            self.property_setter(class, name).flatten(),
+            self.property_deleter(class, name).flatten(),
+        ]
     }
 
     /// Whether instances use custom comparison, hashing, truthiness or length.
@@ -6714,12 +6889,13 @@ impl EnumIndex {
         }
     }
 
-    /// Turns the class `class` away: what its metaclass makes of it is not
-    /// known.
+    /// What the metaclass makes of the class `class` is not known.
     pub fn turn_away(&mut self, class: &str) {
         if let Some(r) = self.records.get_mut(class) {
-            r.opaque = Some(METACLASS.into());
-            r.metaclass = None;
+            r.remade = false;
+            r.direct = None;
+            r.line.clear();
+            r.bases.extend(r.metaclass.take().map(|m| made_by(&m)));
         }
         self.made_by_code.remove(class);
     }
@@ -7173,11 +7349,13 @@ impl EnumIndex {
         self.enum_line(class)
             .iter()
             .filter_map(|c| self.body_of(c))
-            .any(|r| r.metaclass.is_some() || r.opaque.as_deref() == Some(METACLASS))
+            .any(|r| {
+                r.metaclass.is_some() || r.made_by_other() || r.opaque.as_deref() == Some(METACLASS)
+            })
     }
 
     /// The symbols of the methods in the body of `class`: where a name is
-    /// defined again the last one, and the setters of properties.
+    /// defined again the last one, and the setters and deleters of properties.
     pub fn symbols_in(&self, class: &str) -> Vec<String> {
         let Some(body) = self.body_of(class) else {
             return Vec::new();
@@ -7189,6 +7367,7 @@ impl EnumIndex {
             .flat_map(|m| [m.clone(), last(m)])
             .collect();
         names.extend(body.property_setters.values().cloned());
+        names.extend(body.property_deleters.values().cloned());
         names.sort_unstable();
         names.dedup();
         names.into_iter().map(|m| format!("{class}.{m}")).collect()

@@ -17,7 +17,7 @@ use super::eval::SimEnv;
 use super::{ParsedModule, PythonSnapshot, class_statements, effective_body, enums};
 use crate::fast::HashMap;
 use crate::model::NodeKind;
-use crate::simulation::explore::is_test_or_example;
+use crate::simulation::explore::{in_tests, is_test_or_example};
 
 /// Values followed from one change, and functions found.
 const MAX_VALUES: usize = 2_000;
@@ -806,7 +806,7 @@ impl<'a> Readers<'a> {
                 match unit {
                     Unit::Function(_) if !functions && step == 1 => {}
                     Unit::Function(f) | Unit::Definition(f) => {
-                        if out.len() < MAX_FUNCTIONS && !is_test_or_example(f) {
+                        if out.len() < MAX_FUNCTIONS && !in_tests([&self.snap.modules], f) {
                             out.entry(f.clone()).or_insert(step);
                         }
                     }

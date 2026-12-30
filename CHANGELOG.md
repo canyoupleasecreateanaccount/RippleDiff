@@ -22,6 +22,14 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 - A changed `except` clause is run: when no case comes to it, Explore lets a call in the `try` raise what the clause catches, in both versions. An exception that only the new version catches now shows as a changed error, and a clause that does something else with it as a changed result. A scenario can do the same with `"?requests.get()#1 raises requests.Timeout": true`. A function of the analyzed code called in the `try` can raise as well (`"?shop.load() raises shop.Missing": true`), when it has a `raise` of that exception no input leads to.
 
+- Classes whose metaclass comes from outside the repository, or is one Explore cannot run, are explored like classes with a base from outside. Before, none of their methods ran ("a metaclass or class keyword arguments"): 9,700 functions in 38 of 434 repositories. `len(Port)`, `for name in Port`, `"ssh" in Port`, `Port[1]`, `str(Port)` and `bool(Port)` call the special methods of the metaclass; they used to give a false `TypeError`.
+
+- Functions whose inputs have a type Explore cannot make run with a value from outside in that place: fields of dataclasses (`origin: Token`, `parts: dict[Path, bool]`), items of containers (`set[Token]`, `list[Entry]`, `tuple[Entry, list[Token]]`) and arguments of constructors. Before, one such field left out every method of the class: 634 functions in 64 of 434 repositories.
+
+- Constructors written in classes derived from dataclasses and `attrs` classes (`class Processing(Step): def __init__(self, name): super().__init__(name, "processing")`) run; so does an `__init__` in a class of `@define`, and `@dataclass(unsafe_hash=True)` is followed. The 399 methods of such classes in 18 of 434 repositories were left out.
+
+- Functions of product modules that are named like tests (`test_connection(host)` in `app/mail.py`, `Trainer.test`) are explored; the module says what is a test. In 9 of 434 repositories such functions were left out.
+
 - Inputs are shaped as the code reads them, at every depth: for `event["issue"]["labels"]` Explore makes a dict with a dict that has a list, for `row.get("price", 0.0) * n` a number. It follows the value through names, loops, comprehensions and into the functions it is handed to, and does so for parameters, for fields of objects and for JSON texts. Before, only the outer keys were known, and such functions failed with the same error on every input.
 
 - Values that a constructor turns away (`raise ValueError("size must be positive")`) are left out once others build the object, and give their place to those. A parameter that is `None` when it is not given gets a value when the constructor does not take `None`.
@@ -123,6 +131,8 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 ### Fixed
 
+- A change in the setter or the deleter of a property was "the same code" for functions that write or delete it (`box.side = 3`, `del box.side`), also in 0.9.0. They are run now, and `del` runs the deleter or the `__delete__` of a descriptor.
+
 - An annotation added to a property, a static or a class method, or below `functools.wraps`, `contextmanager` or `lru_cache` counted as changed code. Code outside that was given such a function was named as used differently.
 
 - A module function with the name of a field (`def rows(size): return Rows(size).rows`) was left out when what the field is made from changed.
@@ -130,10 +140,13 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - `ripplediff ... | head` ended with a panic ("failed printing to stdout: Broken pipe"). A reader that closes the output early is no error now.
 
 - Errors that Python does not raise, found with the list of likely errors:
+  - `module 'app.api' has no attribute 'Add'` for a module that hands itself to code from outside (`native.fill("app", __name__)`, `sys.modules[__name__]`, `globals()`), which sets its names.
   - `cli()` of a function decorated with `@click.command()` gave "missing 1 required positional argument". It is a call outside now, and a change of the command shows as code outside used differently.
   - Classes decorated by a name for `attr.s(...)` or `partial(dataclass, ...)` (`frozen = partial(dataclass, frozen=True)`) had no constructor.
   - Members set after an `Enum` class (`Gate.I = Gate(0)`), `__class__` in a method of a class with a private name, and names a module sets on itself (`this = sys.modules[__name__]; setattr(this, name, value)`) were missing.
   - A dataclass whose base is outside the repository turned the fields of that base away.
+
+- A class derived from two dataclasses without `@dataclass` itself has the fields of the first only, as in Python. An object of a frozen dataclass that holds a list is not hashable.
 
 - A change in `_scale` was "same" for what calls `half = partial(_scale, by=2)` of the module, and for a function that the module replaces by a call of itself (`load = lru_cache(load)`, `twice = partial(twice, by=2)`).
 

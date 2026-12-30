@@ -2001,6 +2001,7 @@ impl<'m> Aliases<'m> {
             if r.methods.contains_key("__new__")
                 || !r.class_decorators.is_empty()
                 || r.remade
+                || r.made_by_other()
                 || r.opaque.as_deref().is_some_and(|o| o.contains("metaclass"))
             {
                 self.kept.insert(f);
@@ -2061,7 +2062,7 @@ impl<'m> Aliases<'m> {
                 generator: super::eval::is_generator(&def.body),
                 locals: flow::local_names(def),
                 imports,
-                outside_scope: crate::simulation::explore::is_test_or_example(&s.symbol),
+                outside_scope: crate::simulation::explore::is_test_or_example(module),
             });
             self.functions_named.insert(def.name.id.as_str());
             self.unit_of.insert(s.symbol.clone(), id);

@@ -208,7 +208,7 @@ pub fn likely_errors(list: &[Exploration], after: &dyn SimEnv) -> Vec<LikelyErro
 }
 
 fn borne_out(s: &Suspect, env: &dyn SimEnv) -> bool {
-    if is_test_or_example(&s.at.function) {
+    if super::test_in(env, &s.at.function) {
         return false;
     }
     let (Some(what), Some((def, _, _))) = (wrong(&s.error), env.function(&s.at.function)) else {

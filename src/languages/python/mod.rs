@@ -89,7 +89,7 @@ use crate::model::{
     Callsite, Counts, Diagnostic, Edge, EdgeKind, Node, NodeKind, Resolution, Severity,
     SnapshotGraph, Span, UnresolvedCall,
 };
-use crate::simulation::explore::is_test_or_example;
+use crate::simulation::explore::{in_tests, is_test_or_example};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Side {
@@ -184,6 +184,13 @@ pub struct ParsedModule {
     pub(crate) rewritten: Vec<Rewrite>,
     compared: std::sync::OnceLock<crate::fast::HashSet<usize>>,
     pub(crate) names: NameFacts,
+}
+
+/// The text of the module.
+impl AsRef<str> for ParsedModule {
+    fn as_ref(&self) -> &str {
+        &self.text
+    }
 }
 
 /// What runs ask again and again about the names of a module, each found
@@ -2961,7 +2968,7 @@ pub fn stage(
                 }
                 // What tests hand a function of the product is outside the
                 // scope anyway.
-                let in_tests = |id: &String| is_test_or_example(&nodes[id].symbol);
+                let in_tests = |id: &String| in_tests([&modules], &nodes[id].symbol);
                 if targets.len() > MAX_CALL_TARGETS && !in_tests(&caller_id) {
                     targets.retain(|t| !in_tests(t));
                     if targets.is_empty() {
@@ -3452,7 +3459,7 @@ impl Writes {
         // own.
         let given = n.kind == NodeKind::Return && self.at_import.contains(&n.function);
         if added && !called && !given && !flow.added_escapes.contains(node)
-            || is_test_or_example(&n.function)
+            || in_tests([parts.modules], &n.function)
             || called && added && !parts.aliases(aliases).takes_adders()
         {
             return None;
@@ -3605,12 +3612,15 @@ fn wrapped_functions(modules: &BTreeMap<String, ParsedModule>) -> crate::fast::H
 }
 
 /// The functions the code of modules and classes calls outside functions.
-fn called_at_import(graph: &SnapshotGraph) -> crate::fast::HashSet<String> {
+fn called_at_import(
+    graph: &SnapshotGraph,
+    modules: &BTreeMap<String, ParsedModule>,
+) -> crate::fast::HashSet<String> {
     let modules: crate::fast::HashSet<&str> = graph
         .nodes
         .iter()
         .filter(|n| matches!(n.kind, NodeKind::Module | NodeKind::Class))
-        .filter(|n| !is_test_or_example(&n.symbol))
+        .filter(|n| !in_tests([modules], &n.symbol))
         .map(|n| n.id.as_str())
         .collect();
     let calls = graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls);
@@ -3703,7 +3713,7 @@ fn followed_writes<'a>(
         .collect();
     let in_scope = |n: &&String| {
         let node = flow.nodes.get(*n);
-        node.is_none_or(|n| !is_test_or_example(&n.function))
+        node.is_none_or(|n| !in_tests([parts.modules], &n.function))
     };
     let open = stuck.iter().filter(in_scope).count();
     stuck.retain(|n| !plain.reached.contains_key(n));
@@ -3889,7 +3899,7 @@ impl PythonSnapshot {
         };
         let mut aliases: Option<alias::Aliases> = None;
         let mut writes = Writes {
-            at_import: called_at_import(&self.graph),
+            at_import: called_at_import(&self.graph, &self.modules),
             all,
             ..Writes::default()
         };
@@ -4027,7 +4037,7 @@ impl PythonSnapshot {
                 let Some(n) = self.flow.nodes.get(id) else {
                     continue;
                 };
-                if is_test_or_example(&n.function) {
+                if in_tests([&self.modules], &n.function) {
                     continue;
                 }
                 if n.kind == NodeKind::Return {
@@ -4091,14 +4101,16 @@ impl PythonSnapshot {
         let Some(n) = self.flow.nodes.get(call) else {
             return Vec::new();
         };
-        if is_test_or_example(&n.function) {
+        if in_tests([&self.modules], &n.function) {
             return Vec::new();
         }
         let found = parts.aliases(aliases).handed(&n.function, &n.span, slot);
         if found.len() > MAX_CALL_TARGETS {
             return Vec::new();
         }
-        let found = found.into_iter().filter(|(s, _)| !is_test_or_example(s));
+        let found = found
+            .into_iter()
+            .filter(|(s, _)| !in_tests([&self.modules], s));
         found
             .filter_map(|(symbol, offset)| {
                 let id = self.callables.get(&symbol)?.id.clone();
@@ -4250,7 +4262,7 @@ impl PythonSnapshot {
                 else {
                     continue;
                 };
-                if is_test_or_example(caller) || !tried.insert((&u.callsite.id, name)) {
+                if in_tests([&self.modules], caller) || !tried.insert((&u.callsite.id, name)) {
                     continue;
                 }
                 let a = parts.aliases(aliases);
@@ -4343,7 +4355,7 @@ impl PythonSnapshot {
                 Some(calls) => calls.contains(&callsite.id),
                 None => changed.contains(from.as_str()),
             };
-            if !wanted || done.contains(&callsite.id) || is_test_or_example(caller) {
+            if !wanted || done.contains(&callsite.id) || in_tests([&self.modules], caller) {
                 continue;
             }
             if let Some(outside) = asked.get(callsite.id.as_str()) {
@@ -4364,7 +4376,7 @@ impl PythonSnapshot {
                 .iter()
                 .map(|s| s.as_str())
                 .chain(registered)
-                .filter(|s| !is_test_or_example(s))
+                .filter(|s| !in_tests([&self.modules], s))
                 .filter_map(|s| id_of.get(s).copied())
                 .collect();
             if targets.is_empty() {
@@ -4477,7 +4489,7 @@ fn owners_of(snap: &PythonSnapshot, name: &str) -> usize {
         .filter(|s| {
             s.rsplit_once('.').is_some_and(|(_, n)| n == name)
                 && snap.is_method(s)
-                && !is_test_or_example(s)
+                && !in_tests([&snap.modules], s)
         })
         .count()
 }
@@ -4712,6 +4724,7 @@ fn resolve_self_calls(
             r.class_decorators.is_empty()
                 && !r.methods.contains_key("__getattribute__")
                 && !r.remade
+                && !r.made_by_other()
                 && (r.mro || !r.multiple_bases)
                 && !r.opaque.as_deref().is_some_and(|o| {
                     o.starts_with("base class")

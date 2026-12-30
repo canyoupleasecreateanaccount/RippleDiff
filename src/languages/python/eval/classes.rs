@@ -320,7 +320,8 @@ impl<'s> Interp<'s> {
                     // The statement is here for what it changes, which a
                     // metaclass that is not followed may do.
                     let turned_away = snap.enums().record_def(&class).is_some_and(|r| {
-                        r.opaque.as_deref() == Some(super::super::enums::METACLASS)
+                        r.made_by_other()
+                            || r.opaque.as_deref() == Some(super::super::enums::METACLASS)
                     });
                     if turned_away || self.ready_class(&class).is_some() {
                         return Ok(false);
@@ -950,6 +951,7 @@ impl<'s> Interp<'s> {
         match v {
             Value::Object(o) => self.class_has(&o.class, name),
             Value::Enum(m) => self.class_has(&m.class, name),
+            Value::Class(c) => self.metaclass_method(c, name).is_some(),
             _ => false,
         }
     }
@@ -1728,7 +1730,7 @@ impl<'s> Interp<'s> {
             let args = [function(symbol), Some(Value::Class(class.into()))];
             return Ok(self.external_call(&full, &args, &[]));
         }
-        // More decorators, or a deleter, make another object. The mark of
+        // More decorators make another object. The mark of
         // `@abstractmethod` next to the function is one of the function.
         let decorators: usize = self
             .class_body(class)
@@ -1743,8 +1745,10 @@ impl<'s> Interp<'s> {
                 _ => list.len(),
             })
             .sum();
-        let setter = rec.property_setters.get(name).cloned();
-        if decorators != 1 + usize::from(setter.is_some()) {
+        let of_class = |s: &String| format!("{class}.{s}");
+        let setter = rec.property_setters.get(name).map(of_class);
+        let deleter = rec.property_deleters.get(name).map(of_class);
+        if decorators != 1 + usize::from(setter.is_some()) + usize::from(deleter.is_some()) {
             return Ok(None);
         }
         let mut args = vec![function(symbol)];
@@ -1753,7 +1757,10 @@ impl<'s> Interp<'s> {
             Some("classmethod") => super::super::library::CLASSMETHOD,
             Some("cached_property") => super::super::library::CACHED_PROPERTY,
             _ => {
-                args.extend(setter.map(function));
+                if setter.is_some() || deleter.is_some() {
+                    args.push(setter.map_or(Some(Value::None), &function));
+                }
+                args.extend(deleter.map(&function));
                 super::super::library::PROPERTY
             }
         };

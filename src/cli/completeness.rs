@@ -16,7 +16,7 @@ use ruff_python_ast::{Expr, StmtFunctionDef};
 use crate::git;
 use crate::languages::python::{ParsedModule, PythonSnapshot, lost_track};
 use crate::model::{ChangedSymbol, Diagnostic, EdgeKind, Impact, NodeKind, UnresolvedCall};
-use crate::simulation::explore::is_test_or_example;
+use crate::simulation::explore::{in_tests, is_test_or_example};
 
 /// Why the analysis of a change is partial, and notes that do not affect it.
 pub(super) struct Coverage {
@@ -555,7 +555,7 @@ impl OpenCalls {
         let stored = self.stored.get_or_init(|| stored_attributes(snap));
         let self_reach = classes.as_ref().zip(stored.as_ref());
         targets
-            .filter(|c| !is_test_or_example(c))
+            .filter(|c| !in_tests([&snap.modules], c))
             .any(|c| may_call(snap, &call, receiver.as_ref(), self_reach, c))
     }
 }
@@ -673,10 +673,10 @@ impl Coverage {
                 // can only be a call of a function of them, reaches product
                 // code only as tests pass it there: outside the scope.
                 let out_of_scope = name.is_some_and(|n| {
-                    caller.is_some_and(is_test_or_example)
+                    caller.is_some_and(|c| in_tests([&snap.modules], c))
                         || candidates
                             .get(n.as_str())
-                            .is_none_or(|all| all.iter().all(|c| is_test_or_example(c)))
+                            .is_none_or(|all| all.iter().all(|c| in_tests([&snap.modules], c)))
                 });
                 let name = name
                     .filter(|_| !out_of_scope && traced.is_none())
@@ -698,7 +698,8 @@ impl Coverage {
                 } else if out_of_scope && !changed_ids.contains(u.caller.as_str()) {
                     named_out_of_scope.insert(id);
                 } else if changed_ids.contains(u.caller.as_str()) {
-                    if lost_track(&u.cause) && caller.is_some_and(is_test_or_example) {
+                    if lost_track(&u.cause) && caller.is_some_and(|c| in_tests([&snap.modules], c))
+                    {
                         in_changed_tests.insert(id);
                     } else if lost_track(&u.cause) {
                         in_changed.insert(id);

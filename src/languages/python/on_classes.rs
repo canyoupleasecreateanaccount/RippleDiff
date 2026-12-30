@@ -65,11 +65,20 @@ impl<'m> OnClasses<'m> {
 
 /// The function `property(get, set)` gives the values an attribute is set to.
 pub(super) fn setter_given(value: &Expr) -> Option<&str> {
+    given_to_property(value, "fset", 1)
+}
+
+/// The function `del obj.x` runs, of `x = property(get_x, set_x, del_x)`.
+pub(super) fn deleter_given(value: &Expr) -> Option<&str> {
+    given_to_property(value, "fdel", 2)
+}
+
+fn given_to_property<'e>(value: &'e Expr, name: &str, position: usize) -> Option<&'e str> {
     let Expr::Call(c) = value else { return None };
     if last(&c.func) != Some("property") {
         return None;
     }
-    let given = c.arguments.find_argument_value("fset", 1)?;
+    let given = c.arguments.find_argument_value(name, position)?;
     given.as_name_expr().map(|n| n.id.as_str())
 }
 

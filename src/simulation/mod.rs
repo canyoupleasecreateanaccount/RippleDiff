@@ -210,6 +210,7 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 class: class.to_owned(),
                 kind: crate::languages::python::value::ObjectKind::Plain,
                 frozen: false,
+                hashed: false,
                 eq: false,
                 order: false,
                 fields: Vec::new(),
@@ -217,6 +218,7 @@ fn json_value(v: &serde_json::Value, what: &str) -> Result<Value> {
                 uncompared: Vec::new(),
                 attrs: Tracked::new(attrs),
                 unresolved: true,
+                left: Default::default(),
                 unknown: Default::default(),
                 custom: false,
             })))
@@ -666,6 +668,7 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                     RecordKind::Plain => ObjectKind::Plain,
                 },
                 frozen: def.frozen,
+                hashed: def.hashed,
                 eq: def.eq,
                 order: def.order,
                 fields: if def.kind == RecordKind::Plain {
@@ -677,6 +680,7 @@ fn resolve(env: &dyn SimEnv, v: &Value) -> Result<Value, String> {
                 uncompared: def.uncompared(),
                 attrs: Tracked::new(attrs),
                 unresolved: false,
+                left: Default::default(),
                 unknown: Default::default(),
                 custom: env.enums().is_custom(&o.class),
             })))

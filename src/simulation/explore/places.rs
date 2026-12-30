@@ -627,8 +627,7 @@ fn all_stores<'e>(env: &'e dyn SimEnv, place: &str) -> Vec<Store<'e>> {
             let Some(rec) = index.record_def(&class) else {
                 continue;
             };
-            for method in rec.methods.keys() {
-                let symbol = rec.symbol_of(&class, method);
+            for symbol in rec.symbols_run(&class) {
                 let Some((def, ..)) = env.function(&symbol) else {
                     continue;
                 };
@@ -812,8 +811,7 @@ fn set_by_name<'e>(env: &'e dyn SimEnv, class: &str, name: &str) -> Option<&'e E
         let Some(rec) = env.enums().record_def(class) else {
             return false;
         };
-        rec.methods.keys().any(|method| {
-            let symbol = rec.symbol_of(class, method);
+        rec.symbols_run(class).any(|symbol| {
             env.function(&symbol).is_some_and(|(def, ..)| {
                 let mut sets = SetsByName(false);
                 sets.visit_body(&def.body);

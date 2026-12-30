@@ -1761,13 +1761,11 @@ impl Interp<'_> {
             let Value::Object(o) = v else { unreachable!() };
             let mut items = Vec::new();
             for f in fields {
-                let Some(x) = o
-                    .attrs
-                    .borrow()
-                    .iter()
-                    .find(|(k, _)| *k == f)
-                    .map(|(_, x)| x.clone())
-                else {
+                let mut held = o.get(&f);
+                if self.left_to_class(o, &f) {
+                    held = self.field_default_of(&o.class, &f, 0)?.flatten().flatten();
+                }
+                let Some(x) = held else {
                     return match o.unknown_reason(&f) {
                         Some(why) => Ok(self.unknown(why)),
                         None => Err(Abort::Raise {
@@ -1870,6 +1868,7 @@ impl Interp<'_> {
                 class: o.class.clone(),
                 kind: o.kind,
                 frozen: o.frozen,
+                hashed: o.hashed,
                 eq: o.eq,
                 order: o.order,
                 fields: o.fields.clone(),
@@ -1877,6 +1876,7 @@ impl Interp<'_> {
                 uncompared: o.uncompared.clone(),
                 attrs: Tracked::new(o.attrs.borrow().clone()),
                 unresolved: o.unresolved,
+                left: o.left.clone(),
                 unknown: std::cell::RefCell::new(o.unknown_list()),
                 custom: o.custom,
             })),
@@ -3685,6 +3685,7 @@ fn url_object(class: &str, fields: Vec<(&str, Value)>) -> Value {
         class: class.into(),
         kind: ObjectKind::NamedTuple,
         frozen: true,
+        hashed: false,
         eq: true,
         order: true,
         fields: fields.iter().map(|(k, _)| (*k).to_owned()).collect(),
@@ -3692,6 +3693,7 @@ fn url_object(class: &str, fields: Vec<(&str, Value)>) -> Value {
         uncompared: Vec::new(),
         attrs: Tracked::new(fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()),
         unresolved: false,
+        left: Default::default(),
         unknown: Default::default(),
         custom: false,
     }))

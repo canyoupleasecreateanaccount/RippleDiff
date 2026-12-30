@@ -1,0 +1,241 @@
+Code that writes or deletes a property whose setter or deleter changed is not the same.
+=== base m.py
+class Box:
+    def __init__(self):
+        self._side = 1
+
+    @property
+    def side(self):
+        return self._side
+
+    @side.setter
+    def side(self, value):
+        self._side = value
+
+    @side.deleter
+    def side(self):
+        self._side = 0
+
+
+class Old:
+    def __init__(self):
+        self._n = 1
+
+    def _get(self):
+        return self._n
+
+    def _set(self, value):
+        self._n = value
+
+    def _del(self):
+        self._n = 0
+
+    n = property(_get, _set, _del)
+
+
+class Sub(Box):
+    pass
+
+
+def put(n):
+    b = Box()
+    b.side = n
+    return b.side
+
+
+def drop(n):
+    b = Box()
+    b.side = n
+    del b.side
+    return b.side
+
+
+def sub(n):
+    b = Sub()
+    b.side = n
+    return b.side
+
+
+def sub_drop():
+    b = Sub()
+    del b.side
+    return b.side
+
+
+def given(b: Box, n: int):
+    b.side = n
+    return b.side
+
+
+def old_put(n):
+    o = Old()
+    o.n = n
+    return o.n
+
+
+def old_drop():
+    o = Old()
+    del o.n
+    return o.n
+
+
+def named(n):
+    b = Box()
+    setattr(b, "side", n)
+    return b.side
+
+
+def by_property(n):
+    b = Box()
+    Box.side.fset(b, n)
+    return b.side
+
+
+def drop_by_name():
+    b = Box()
+    delattr(b, "side")
+    return b.side
+
+
+def grown(n):
+    b = Box()
+    b.side += n
+    return b.side
+
+
+def looped(n):
+    b = Box()
+    for b.side in range(n):
+        pass
+    return b.side
+
+
+def reads():
+    return Box().side
+=== head m.py
+class Box:
+    def __init__(self):
+        self._side = 1
+
+    @property
+    def side(self):
+        return self._side
+
+    @side.setter
+    def side(self, value):
+        self._side = value * 2 + 1
+
+    @side.deleter
+    def side(self):
+        self._side = -1
+
+
+class Old:
+    def __init__(self):
+        self._n = 1
+
+    def _get(self):
+        return self._n
+
+    def _set(self, value):
+        self._n = value * 2 + 1
+
+    def _del(self):
+        self._n = -1
+
+    n = property(_get, _set, _del)
+
+
+class Sub(Box):
+    pass
+
+
+def put(n):
+    b = Box()
+    b.side = n
+    return b.side
+
+
+def drop(n):
+    b = Box()
+    b.side = n
+    del b.side
+    return b.side
+
+
+def sub(n):
+    b = Sub()
+    b.side = n
+    return b.side
+
+
+def sub_drop():
+    b = Sub()
+    del b.side
+    return b.side
+
+
+def given(b: Box, n: int):
+    b.side = n
+    return b.side
+
+
+def old_put(n):
+    o = Old()
+    o.n = n
+    return o.n
+
+
+def old_drop():
+    o = Old()
+    del o.n
+    return o.n
+
+
+def named(n):
+    b = Box()
+    setattr(b, "side", n)
+    return b.side
+
+
+def by_property(n):
+    b = Box()
+    Box.side.fset(b, n)
+    return b.side
+
+
+def drop_by_name():
+    b = Box()
+    delattr(b, "side")
+    return b.side
+
+
+def grown(n):
+    b = Box()
+    b.side += n
+    return b.side
+
+
+def looped(n):
+    b = Box()
+    for b.side in range(n):
+        pass
+    return b.side
+
+
+def reads():
+    return Box().side
+=== expect
+m.put: same output_changed
+m.drop: output_changed
+m.sub: same output_changed
+m.sub_drop: output_changed
+m.given: same output_changed
+m.old_put: same output_changed
+m.old_drop: output_changed
+m.named: same output_changed
+m.by_property: same output_changed
+m.drop_by_name: output_changed
+m.grown: output_changed
+m.looped: same output_changed
+m.reads: same

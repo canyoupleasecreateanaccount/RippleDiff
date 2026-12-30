@@ -10,6 +10,7 @@ pub mod parts;
 pub mod value;
 
 use crate::fast::HashMap;
+use crate::fast::Id;
 use std::collections::{BTreeMap, VecDeque};
 
 use crate::model::{Caller, Impact, ImpactKind, NodeKind, Resolution, SnapshotGraph};
@@ -17,12 +18,12 @@ use crate::model::{Caller, Impact, ImpactKind, NodeKind, Resolution, SnapshotGra
 struct Reached {
     distance: u32,
     resolution: Resolution,
-    parent: Option<String>,
+    parent: Option<Id>,
 }
 
 struct Traversal {
     /// node id -> (symbol, distance, weakest resolution, path to target)
-    callers: BTreeMap<String, (String, u32, Resolution, Vec<String>)>,
+    callers: BTreeMap<Id, (String, u32, Resolution, Vec<Id>)>,
     truncated: bool,
 }
 
@@ -30,7 +31,7 @@ struct Traversal {
 /// every changed symbol.
 pub struct Calls<'g> {
     symbols: HashMap<&'g str, (&'g str, NodeKind)>,
-    incoming: HashMap<&'g str, Vec<(&'g str, Resolution)>>,
+    incoming: HashMap<&'g str, Vec<(&'g Id, Resolution)>>,
 }
 
 impl<'g> Calls<'g> {
@@ -40,7 +41,7 @@ impl<'g> Calls<'g> {
             .iter()
             .map(|n| (n.id.as_str(), (n.symbol.as_str(), n.kind)))
             .collect();
-        let mut incoming: HashMap<&str, Vec<(&str, Resolution)>> = HashMap::default();
+        let mut incoming: HashMap<&str, Vec<(&Id, Resolution)>> = HashMap::default();
         for e in graph
             .edges
             .iter()
@@ -49,7 +50,7 @@ impl<'g> Calls<'g> {
             incoming
                 .entry(e.to.as_str())
                 .or_default()
-                .push((e.from.as_str(), e.resolution));
+                .push((&e.from, e.resolution));
         }
         for list in incoming.values_mut() {
             // Sorted by (caller, resolution): the first entry per caller is its strongest edge.
@@ -60,20 +61,31 @@ impl<'g> Calls<'g> {
     }
 }
 
-fn callers_in(calls: &Calls, targets: &[&str], max_nodes: usize) -> Traversal {
+/// The longest path listed in full. A longer one ends at the first caller
+/// whose distance is a multiple of this: the path of that one goes on.
+const PATH: u32 = 10;
+
+/// `other`: whether a caller is listed with a path of its own that is
+/// another one than here.
+fn callers_in(
+    calls: &Calls,
+    targets: &[&str],
+    max_nodes: usize,
+    other: &dyn Fn(&str) -> bool,
+) -> Traversal {
     let Calls { symbols, incoming } = calls;
-    let mut reached: HashMap<String, Reached> = HashMap::default();
+    let mut reached: HashMap<Id, Reached> = HashMap::default();
     let mut queue = VecDeque::new();
     for target in targets {
         reached.insert(
-            (*target).to_owned(),
+            (*target).into(),
             Reached {
                 distance: 0,
                 resolution: Resolution::Resolved,
                 parent: None,
             },
         );
-        queue.push_back((*target).to_owned());
+        queue.push_back(Id::from(*target));
     }
     let mut truncated = false;
     while let Some(current) = queue.pop_front() {
@@ -82,9 +94,9 @@ fn callers_in(calls: &Calls, targets: &[&str], max_nodes: usize) -> Traversal {
             (r.distance, r.resolution)
         };
         for (from, edge_res) in incoming.get(current.as_str()).into_iter().flatten() {
-            if reached.contains_key(*from)
+            if reached.contains_key(from.as_str())
                 || symbols
-                    .get(from)
+                    .get(from.as_str())
                     .is_some_and(|(_, k)| *k == NodeKind::External)
             {
                 continue;
@@ -94,14 +106,14 @@ fn callers_in(calls: &Calls, targets: &[&str], max_nodes: usize) -> Traversal {
                 break;
             }
             reached.insert(
-                (*from).to_owned(),
+                (*from).clone(),
                 Reached {
                     distance: dist + 1,
                     resolution: res.max(*edge_res),
                     parent: Some(current.clone()),
                 },
             );
-            queue.push_back((*from).to_owned());
+            queue.push_back((*from).clone());
         }
     }
     let mut callers = BTreeMap::new();
@@ -112,7 +124,13 @@ fn callers_in(calls: &Calls, targets: &[&str], max_nodes: usize) -> Traversal {
         let mut path = vec![id.clone()];
         let mut cursor = r.parent.clone();
         while let Some(p) = cursor {
-            cursor = reached[&p].parent.clone();
+            let at = &reached[&p];
+            // In a large repository a change may have thousands of callers
+            // at the end of paths of a hundred calls.
+            let goes_on = at.distance > 0
+                && at.distance.is_multiple_of(PATH)
+                && !other(symbols.get(p.as_str()).map_or(p.as_str(), |(s, _)| s));
+            cursor = at.parent.clone().filter(|_| !goes_on);
             path.push(p);
         }
         let symbol = symbols
@@ -128,7 +146,10 @@ fn callers_in(calls: &Calls, targets: &[&str], max_nodes: usize) -> Traversal {
 /// with the distance to the nearest.
 pub fn callers_of(calls: &Calls, targets: &[&str], max_nodes: usize) -> BTreeMap<String, u32> {
     let mut out: BTreeMap<String, u32> = BTreeMap::new();
-    for (symbol, distance, _, _) in callers_in(calls, targets, max_nodes).callers.into_values() {
+    for (symbol, distance, _, _) in callers_in(calls, targets, max_nodes, &|_| false)
+        .callers
+        .into_values()
+    {
         let at = out.entry(symbol).or_insert(distance);
         *at = distance.min(*at);
     }
@@ -148,7 +169,7 @@ pub fn impact(
         let Some((calls, target)) = side else {
             continue;
         };
-        let t = callers_in(calls, &[target], max_nodes);
+        let t = callers_in(calls, &[target], max_nodes, &|s| merged.contains_key(s));
         truncated |= t.truncated;
         for (_, (symbol, distance, resolution, path)) in t.callers {
             let entry = merged.entry(symbol.clone()).or_insert_with(|| Caller {

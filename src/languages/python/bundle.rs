@@ -7,6 +7,7 @@
 //! flow nodes (for NOT_EXECUTED cells and before/after alignment).
 
 use crate::fast::HashMap;
+use crate::fast::Id;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use ruff_python_ast::{AnyNodeRef, StmtFunctionDef};
@@ -47,7 +48,7 @@ pub struct BundleData {
     pub prefix: String,
     pub modules: Vec<BundleModule>,
     pub scopes: Vec<BundleScope>,
-    pub call_targets: BTreeMap<String, Vec<String>>,
+    pub call_targets: BTreeMap<Id, Vec<Id>>,
     /// See `SimEnv::uneven_call`.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub uneven_calls: BTreeSet<String>,
@@ -71,7 +72,7 @@ impl PythonSnapshot {
     pub fn bundle(&self, functions: &BTreeSet<String>, classes: &BTreeSet<String>) -> BundleData {
         let scope_of: HashMap<&str, &Scope> =
             self.scopes.iter().map(|s| (s.symbol.as_str(), s)).collect();
-        let mut sites_by_fn: HashMap<&str, Vec<(&String, &Vec<String>)>> = HashMap::default();
+        let mut sites_by_fn: HashMap<&str, Vec<(&Id, &Vec<Id>)>> = HashMap::default();
         for (id, targets) in &self.call_targets {
             // `<p>:call:<function>@<path>`
             let Some(rest) = id.splitn(3, ':').nth(2) else {
@@ -130,8 +131,8 @@ impl PythonSnapshot {
                 for (id, targets) in sites_by_fn.get(f.as_str()).into_iter().flatten() {
                     call_targets.insert((*id).clone(), (*targets).clone());
                     for t in targets.iter() {
-                        if scope_of.contains_key(t.as_str()) && !closure.contains(t) {
-                            queue.push_back(t.clone());
+                        if scope_of.contains_key(t.as_str()) && !closure.contains(t.as_str()) {
+                            queue.push_back(t.to_string());
                         }
                     }
                 }
@@ -242,7 +243,7 @@ impl PythonSnapshot {
             .filter_map(|m| {
                 self.modules.get(*m).map(|pm| BundleModule {
                     name: (*m).to_owned(),
-                    path: pm.path.clone(),
+                    path: pm.path.to_string(),
                     text: pm.text.clone(),
                     rewritten: pm.rewritten.clone(),
                 })
@@ -264,28 +265,30 @@ impl PythonSnapshot {
             })
             .collect();
         let mut methods: BTreeSet<String> = BTreeSet::new();
-        for t in call_targets.values().flatten().chain(closure.iter()) {
+        let called = call_targets.values().flatten().map(Id::as_str);
+        for t in called.chain(closure.iter().map(String::as_str)) {
             if self.is_method(t) {
-                methods.insert(t.clone());
+                methods.insert(t.to_owned());
             }
         }
         let mut flow = FlowGraph::default();
         for (id, n) in &self.flow.nodes {
-            if closure.contains(&n.function) {
+            if closure.contains(n.function.as_str()) {
                 flow.nodes.insert(id.clone(), n.clone());
             }
         }
         flow.functions = self
             .flow
             .functions
-            .intersection(&closure)
+            .iter()
+            .filter(|f| closure.contains(f.as_str()))
             .cloned()
             .collect();
         flow.incomplete = self
             .flow
             .incomplete
             .iter()
-            .filter(|(k, _)| closure.contains(*k))
+            .filter(|(k, _)| closure.contains(k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         BundleData {
@@ -555,7 +558,7 @@ pub struct SimBundle {
     modules: BTreeMap<String, ParsedModule>,
     scopes: Vec<Scope>,
     scope_index: HashMap<String, usize>,
-    call_targets: HashMap<String, Vec<String>>,
+    call_targets: HashMap<Id, Vec<Id>>,
     uneven_calls: BTreeSet<String>,
     methods: BTreeSet<String>,
     flow: FlowGraph,
@@ -649,7 +652,7 @@ impl SimEnv for SimBundle {
         self.methods.contains(symbol) || library::is_method(symbol)
     }
 
-    fn call_targets(&self, callsite: &str) -> Option<&Vec<String>> {
+    fn call_targets(&self, callsite: &str) -> Option<&Vec<Id>> {
         self.call_targets.get(callsite)
     }
 

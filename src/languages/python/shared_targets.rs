@@ -27,7 +27,7 @@ fn text_of<'a>(snap: &'a PythonSnapshot, function: &str) -> Option<&'a str> {
 /// stay different (see `SimEnv::uneven_call`).
 pub fn share_call_targets(before: &mut PythonSnapshot, after: &mut PythonSnapshot) {
     let mut alike: HashMap<String, bool> = HashMap::default();
-    let mut given: [Vec<(String, Vec<String>)>; 2] = Default::default();
+    let mut given: [Vec<(crate::fast::Id, Vec<crate::fast::Id>)>; 2] = Default::default();
     let mut uneven: Vec<String> = Vec::new();
     let sides = [(&*before, &*after), (&*after, &*before)];
     for (side, (one, other)) in sides.into_iter().enumerate() {
@@ -36,7 +36,7 @@ pub fn share_call_targets(before: &mut PythonSnapshot, after: &mut PythonSnapsho
                 continue;
             };
             let there = format!("{}:{tail}", other.prefix);
-            let known = other.call_targets.get(&there);
+            let known = other.call_targets.get(there.as_str());
             if known
                 .is_some_and(|k| k.len() == targets.len() && targets.iter().all(|t| k.contains(t)))
             {
@@ -56,7 +56,7 @@ pub fn share_call_targets(before: &mut PythonSnapshot, after: &mut PythonSnapsho
             }
             match (known, targets.as_slice()) {
                 (None, [t]) if other.function(t).is_some() => {
-                    given[1 - side].push((there, targets.clone()));
+                    given[1 - side].push((there.into(), targets.clone()));
                 }
                 _ => uneven.push(tail.to_owned()),
             }

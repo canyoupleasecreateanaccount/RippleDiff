@@ -36,9 +36,9 @@ pub(super) fn values(
                 for t in env.call_targets(id).into_iter().flatten() {
                     if changed.is_some_and(|c| c.reaches(t))
                         && env.function(t).is_some()
-                        && !functions.contains(t)
+                        && !functions.iter().any(|f| t == f)
                     {
-                        functions.push(t.clone());
+                        functions.push(t.to_string());
                     }
                 }
             }

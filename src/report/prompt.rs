@@ -250,7 +250,7 @@ fn source(
     if lines.is_empty() {
         return None;
     }
-    Some((span.path.clone(), span.start_line, lines.join("\n")))
+    Some((span.path.to_string(), span.start_line, lines.join("\n")))
 }
 
 fn status(s: ChangeStatus) -> &'static str {

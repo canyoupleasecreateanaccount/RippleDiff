@@ -561,7 +561,7 @@ impl OpenCalls {
 }
 
 /// Up to five names in backticks.
-pub(super) fn listed(names: &BTreeSet<String>) -> String {
+pub(super) fn listed(names: &BTreeSet<impl std::fmt::Display>) -> String {
     let mut text: Vec<String> = names.iter().take(5).map(|n| format!("`{n}`")).collect();
     if names.len() > 5 {
         text.push(format!("{} more", names.len() - 5));
@@ -658,17 +658,17 @@ impl Coverage {
             for u in &snap.graph.unresolved_calls {
                 let id = site(&u.callsite.id);
                 // Where the called object comes from is known.
-                let traced = snap.traced_calls.get(&u.callsite.id);
+                let traced = snap.traced_calls.get(u.callsite.id.as_str());
                 if traced == Some(&false) {
                     from_outside.insert(id);
-                    outside_as.extend(u.name.clone());
+                    outside_as.extend(u.name.as_ref().map(ToString::to_string));
                     continue;
                 }
                 let caller = symbol_of.get(u.caller.as_str()).copied();
                 let name = u
                     .name
                     .as_ref()
-                    .filter(|n| candidates.contains_key(*n) && !outside(&u.cause));
+                    .filter(|n| candidates.contains_key(n.as_str()) && !outside(&u.cause));
                 // A call in tests, examples, docs or benchmarks, or one that
                 // can only be a call of a function of them, reaches product
                 // code only as tests pass it there: outside the scope.
@@ -693,7 +693,7 @@ impl Coverage {
                         open.may_call(snap, (caller, u), &modules, &mut here)
                     });
                 if let Some(n) = name {
-                    named_as.insert(n.clone());
+                    named_as.insert(n.to_string());
                     named.insert(id);
                 } else if out_of_scope && !changed_ids.contains(u.caller.as_str()) {
                     named_out_of_scope.insert(id);

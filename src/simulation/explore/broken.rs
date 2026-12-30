@@ -196,7 +196,7 @@ pub fn likely_errors(list: &[Exploration], after: &dyn SimEnv) -> Vec<LikelyErro
             borne_out(s, after).then(|| LikelyError {
                 error: s.error.clone(),
                 function: s.at.function.clone(),
-                path: module.path.clone(),
+                path: module.path.to_string(),
                 line: module.line(s.at.statement[0].into()),
                 cases,
                 entries,

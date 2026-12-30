@@ -75,7 +75,7 @@ Where to look:
 | Question | Field |
 |---|---|
 | What changed | `changed_symbols`, `call_changes`, `config_changes` |
-| Who is affected | `impacts` (callers), `value_impacts` (where changed values go), `change_sets` |
+| Who is affected | `impacts` (callers; a `path` of more than ten calls ends at a caller whose own `path` goes on), `value_impacts` (where changed values go), `change_sets` |
 | Does the new version break by itself | `likely_errors` (a call that does not fit, a name or an attribute that nothing sets) |
 | Does it behave differently | `explorations[].cases[]` and `counts`, `scenario_runs` |
 | How far to trust a difference | `confidence` and `confidence_reason` of a case |

@@ -395,13 +395,13 @@ pub(super) fn reached_of(env: &dyn SimEnv, entry: &str, most: usize) -> (Vec<Str
     let mut at = 0;
     while at < all.len() && all.len() < most {
         let calls = env.flow().nodes_of(&all[at]);
-        let calls: Vec<&String> = calls
+        let calls: Vec<&crate::fast::Id> = calls
             .filter(|(_, n)| n.kind == NodeKind::Callsite)
             .flat_map(|(id, _)| env.call_targets(id).into_iter().flatten())
             .collect();
         for target in calls {
-            if env.function(target).is_some() && !all.contains(target) {
-                all.push(target.clone());
+            if env.function(target).is_some() && !all.iter().any(|a| target == a) {
+                all.push(target.to_string());
             }
         }
         at += 1;

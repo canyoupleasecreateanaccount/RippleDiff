@@ -108,7 +108,7 @@ pub trait SimEnv {
         symbol: &str,
     ) -> Option<(&ast::StmtFunctionDef, AnyNodeRef<'_>, &ParsedModule)>;
     fn is_method(&self, symbol: &str) -> bool;
-    fn call_targets(&self, callsite: &str) -> Option<&Vec<String>>;
+    fn call_targets(&self, callsite: &str) -> Option<&Vec<crate::fast::Id>>;
     /// Whether the function of the call is the same in both versions while
     /// the call graph has other targets for the call in each of them: which
     /// one a value from outside has is not to be told by them.
@@ -18463,14 +18463,14 @@ impl<'s> Interp<'s> {
     /// The names `module` binds (see `module_bindings`), found once for
     /// the runs on the snapshot.
     fn bindings_of(&mut self, module: &ParsedModule) -> Option<std::sync::Arc<HashSet<String>>> {
-        if let Some(n) = self.module_names.get(&module.path) {
+        if let Some(n) = self.module_names.get(module.path.as_str()) {
             return n.clone();
         }
         let shared = self.snap.module_bindings();
         let found = shared.and_then(|s| {
             s.lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .get(&module.path)
+                .get(module.path.as_str())
                 .cloned()
         });
         let names = found.unwrap_or_else(|| {
@@ -18478,11 +18478,12 @@ impl<'s> Interp<'s> {
             if let Some(s) = shared {
                 s.lock()
                     .unwrap_or_else(|p| p.into_inner())
-                    .insert(module.path.clone(), n.clone());
+                    .insert(module.path.to_string(), n.clone());
             }
             n
         });
-        self.module_names.insert(module.path.clone(), names.clone());
+        self.module_names
+            .insert(module.path.to_string(), names.clone());
         names
     }
 
@@ -28557,7 +28558,7 @@ impl<'s> Interp<'s> {
                     | "frozenset"
                     | "enumerate"
             )
-            && !self.stubs.contains_key(t)
+            && !self.stubs.contains_key(t.as_str())
         {
             let unordered = matches!(name, "min" | "max" | "sorted" | "set" | "frozenset");
             let Some(items) = self.generator_items(f, g, depth, unordered)? else {
@@ -28599,7 +28600,7 @@ impl<'s> Interp<'s> {
                     }
                     // A call of outside code with them: it depends on that
                     // value, however many items it has.
-                    let analyzed = |t: &String| {
+                    let analyzed = |t: &crate::fast::Id| {
                         t.starts_with('<')
                             || self.snap.function(t).is_some()
                             || self.snap.enums().record_def(t).is_some()
@@ -29355,7 +29356,7 @@ impl<'s> Interp<'s> {
                             && !in_tests(me, t)
                     }) && !made_outside(o))
                         || targets.iter().all(|t| {
-                            me.stubs.contains_key(t)
+                            me.stubs.contains_key(t.as_str())
                                 || gettext_kind(t).is_some()
                                 || t.strip_prefix("logging.Logger.")
                                     .is_some_and(|m| LOGGER_NOOPS.contains(&m))
@@ -29478,9 +29479,9 @@ impl<'s> Interp<'s> {
                     }
                     None if value::is_placeholder(&o.class) => {
                         // The names a stub can replace this call under.
-                        for t in self.snap.call_targets(id).cloned().unwrap_or_default() {
-                            if !self.external_origins.contains(&t) {
-                                self.external_origins.push(t);
+                        for t in self.snap.call_targets(id).into_iter().flatten() {
+                            if !self.external_origins.iter().any(|o| t == o) {
+                                self.external_origins.push(t.to_string());
                             }
                         }
                         // `loop.run_until_complete(main())`.
@@ -29718,11 +29719,13 @@ impl<'s> Interp<'s> {
         {
             return Ok(r);
         }
-        let targets = self.snap.call_targets(id).cloned().unwrap_or_default();
+        let targets: Vec<String> = (self.snap.call_targets(id).into_iter().flatten())
+            .map(String::from)
+            .collect();
         if !targets.is_empty()
             && targets.iter().all(|t| gettext_kind(t).is_some())
             && kwargs.is_empty()
-            && !targets.iter().any(|t| self.stubs.contains_key(t))
+            && !targets.iter().any(|t| self.stubs.contains_key(t.as_str()))
         {
             if args.iter().any(Option::is_none) {
                 return Ok(None);

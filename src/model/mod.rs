@@ -6,6 +6,7 @@
 //! `docs/schema/analysis.schema.json`; `docs/INTERFACE.md` says what stays
 //! the same in every 1.x version.
 
+use crate::fast::Id;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -213,7 +214,7 @@ pub enum Resolution {
 /// bytes; end exclusive (SDD §8.1, ADR 0003).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Span {
-    pub path: String,
+    pub path: Id,
     pub start_line: u64,
     pub start_column: u64,
     pub end_line: u64,
@@ -222,58 +223,115 @@ pub struct Span {
 
 #[derive(Serialize, Debug, Clone)]
 pub struct Node {
-    pub id: String,
+    pub id: Id,
     pub kind: NodeKind,
     pub language: &'static str,
-    pub symbol: String,
+    pub symbol: Id,
     /// `None` for external nodes (no source in the snapshot).
     pub source: Option<Span>,
     /// Flow nodes only: id of the owning function.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub function: Option<String>,
+    pub function: Option<Id>,
     /// Flow nodes only: assigned name, `return`, `if`, callee text, parameter name.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
+    pub label: Option<Id>,
     /// Flow nodes only: whitespace-collapsed source text (truncated).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expression: Option<String>,
+    pub expression: Option<Id>,
 }
 
 #[derive(Serialize, Debug, Clone)]
 pub struct Callsite {
-    pub id: String,
+    pub id: Id,
     pub source: Option<Span>,
     /// `call` for a call expression, `decorator`, or `implicit:<role>` for
     /// calls the interpreter makes without a call expression.
-    pub construct: String,
+    pub construct: Id,
 }
 
-#[derive(Serialize, Debug, Clone)]
+/// Its id is made of the others (see `Edge::id`): in a large repository the
+/// ids of all calls would take most of the memory of the call graph.
+#[derive(Debug, Clone)]
 pub struct Edge {
-    pub id: String,
     pub kind: EdgeKind,
-    pub from: String,
-    pub to: String,
+    pub from: Id,
+    pub to: Id,
     pub resolution: Resolution,
     /// CALLS edges only.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub callsite: Option<Callsite>,
     /// DEF_USE into a call node and ARG_TO_PARAM: the argument
     /// (`args[0]`, `kw:name`, `receiver`, `args[*]`, `kw:*`, `func`).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub slot: Option<String>,
+    pub slot: Option<Id>,
+}
+
+impl Edge {
+    /// The parts its id is made of.
+    fn id_parts(&self) -> [&str; 7] {
+        if let Some(site) = &self.callsite {
+            return [&site.id, "->", &self.to, "", "", "", ""];
+        }
+        let tag = match self.kind {
+            EdgeKind::DefUse => "def_use",
+            EdgeKind::ControlDep => "control_dep",
+            EdgeKind::ArgToParam => "arg_to_param",
+            EdgeKind::ReturnToCall => "return_to_call",
+            EdgeKind::Calls => "calls",
+        };
+        let (number, slot) = match &self.slot {
+            Some(slot) => ("#", slot.as_str()),
+            None => ("", ""),
+        };
+        [tag, ":", &self.from, "->", &self.to, number, slot]
+    }
+
+    pub fn id(&self) -> String {
+        self.id_parts().concat()
+    }
+
+    /// Orders edges by their ids.
+    pub fn by_id(&self, other: &Edge) -> std::cmp::Ordering {
+        if let (Some(a), Some(b)) = (&self.callsite, &other.callsite)
+            && a.id == b.id
+        {
+            return self.to.cmp(&other.to);
+        }
+        fn bytes<'e>(parts: [&'e str; 7]) -> impl Iterator<Item = u8> + 'e {
+            parts.into_iter().flat_map(str::bytes)
+        }
+        bytes(self.id_parts()).cmp(bytes(other.id_parts()))
+    }
+}
+
+impl Serialize for Edge {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let fields = 5 + usize::from(self.callsite.is_some()) + usize::from(self.slot.is_some());
+        let mut out = serializer.serialize_struct("Edge", fields)?;
+        out.serialize_field("id", &self.id())?;
+        out.serialize_field("kind", &self.kind)?;
+        out.serialize_field("from", &self.from)?;
+        out.serialize_field("to", &self.to)?;
+        out.serialize_field("resolution", &self.resolution)?;
+        if let Some(site) = &self.callsite {
+            out.serialize_field("callsite", site)?;
+        }
+        if let Some(slot) = &self.slot {
+            out.serialize_field("slot", slot)?;
+        }
+        out.end()
+    }
 }
 
 #[derive(Serialize, Debug, Clone)]
 pub struct UnresolvedCall {
-    pub caller: String,
+    pub caller: Id,
     pub callsite: Callsite,
-    pub cause: String,
+    pub cause: Id,
     /// The name the call uses (`predict` in `self.model.predict(x)`), when
     /// it ends in one; used to tell which unresolved calls may reach a
     /// changed function.
     #[serde(skip)]
-    pub name: Option<String>,
+    pub name: Option<Id>,
 }
 
 #[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -328,8 +386,9 @@ pub struct Caller {
     /// Snapshots in which this caller reaches the changed symbol.
     pub snapshots: Vec<&'static str>,
     /// One shortest path of node ids from this caller to the changed symbol,
-    /// in the first snapshot listed.
-    pub path: Vec<String>,
+    /// in the first snapshot listed. One of more than ten calls ends at a
+    /// caller whose own `path` goes on from there.
+    pub path: Vec<Id>,
     /// Whether the changed symbol's returned value reaches this caller's
     /// code: PROVEN (a value or control dependency was found), NONE (the
     /// caller's flow is fully modeled and the value is not used, which does

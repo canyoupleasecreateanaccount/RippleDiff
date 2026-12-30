@@ -187,10 +187,9 @@ pub(super) fn named_calls(
                 continue;
             }
             added.extend(targets.into_iter().map(|to| Edge {
-                id: format!("{}->{to}", u.callsite.id),
                 kind: EdgeKind::Calls,
                 from: u.caller.clone(),
-                to: to.to_owned(),
+                to: to.to_owned().into(),
                 resolution: Resolution::Possible,
                 callsite: Some(u.callsite.clone()),
                 slot: None,

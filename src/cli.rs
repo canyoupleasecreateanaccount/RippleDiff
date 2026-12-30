@@ -6,6 +6,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::fast::HashMap;
+use crate::fast::Id;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::analysis::value;
@@ -283,24 +284,26 @@ pub struct Built {
 /// Keep nodes owned by `symbols`, the direct CALLS targets of those nodes,
 /// and the edges between kept nodes.
 fn prune(graph: &mut model::SnapshotGraph, symbols: &BTreeSet<String>) {
-    let mut keep: BTreeSet<String> = graph
+    let mut keep: BTreeSet<Id> = graph
         .nodes
         .iter()
-        .filter(|n| symbols.contains(&n.symbol))
+        .filter(|n| symbols.contains(n.symbol.as_str()))
         .map(|n| n.id.clone())
         .collect();
-    let targets: Vec<String> = graph
+    let targets: Vec<Id> = graph
         .edges
         .iter()
-        .filter(|e| e.kind == EdgeKind::Calls && keep.contains(&e.from))
+        .filter(|e| e.kind == EdgeKind::Calls && keep.contains(e.from.as_str()))
         .map(|e| e.to.clone())
         .collect();
     keep.extend(targets);
-    graph.nodes.retain(|n| keep.contains(&n.id));
+    graph.nodes.retain(|n| keep.contains(n.id.as_str()));
     graph
         .edges
-        .retain(|e| keep.contains(&e.from) && keep.contains(&e.to));
-    graph.unresolved_calls.retain(|u| keep.contains(&u.caller));
+        .retain(|e| keep.contains(e.from.as_str()) && keep.contains(e.to.as_str()));
+    graph
+        .unresolved_calls
+        .retain(|u| keep.contains(u.caller.as_str()));
 }
 
 /// Run the CLI and return the process exit code.
@@ -411,11 +414,11 @@ impl Reach {
     /// Of each function by its `seeds`; nothing for one the version has not.
     fn of<'s>(
         flow: &value::FlowGraph,
-        seeds: impl Iterator<Item = Option<&'s [String]>>,
+        seeds: impl Iterator<Item = Option<&'s [Id]>>,
         max_nodes: usize,
     ) -> Vec<Reach> {
         let mut walker = value::Walker::new(flow);
-        let mut reach = |seeds: &[String]| {
+        let mut reach = |seeds: &[Id]| {
             let t = walker.walk(seeds, max_nodes, &mut |_| None);
             let (mut functions, mut proven) = (BTreeSet::new(), BTreeSet::new());
             let found = t.reached.into_iter().filter_map(|(id, r)| {
@@ -425,10 +428,10 @@ impl Reach {
                     proven.insert(n.function.as_str());
                 }
                 Some(ValueNode {
-                    id,
+                    id: id.into(),
                     kind: n.kind,
-                    function: n.function.clone(),
-                    label: n.label.clone(),
+                    function: n.function.to_string(),
+                    label: n.label.to_string(),
                     distance: r.distance,
                     resolution: r.resolution,
                     boundary: r.boundary,
@@ -883,7 +886,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     // Seeds (SDD §7.3 step 1): the returns of the changed function plus every
     // node of it that changed, so a changed value passed on to a callee is
     // followed too, not only what the function returns.
-    let seeds: Vec<[Option<Vec<String>>; 2]> = changed
+    let seeds: Vec<[Option<Vec<Id>>; 2]> = changed
         .iter()
         .map(|c| {
             let aligned = if c.before_id.is_some() && c.after_id.is_some() {
@@ -903,8 +906,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                             .iter()
                             .filter(|m| m.status != ChangeStatus::Unchanged)
                             .filter_map(|m| match side {
-                                Side::Before => m.before_id.clone(),
-                                Side::After => m.after_id.clone(),
+                                Side::Before => m.before_id.as_deref().map(Id::from),
+                                Side::After => m.after_id.as_deref().map(Id::from),
                             }),
                     );
                     seeds.sort();
@@ -918,7 +921,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             ]
         })
         .collect();
-    let [all_before, all_after] = [0, 1].map(|i| -> Vec<String> {
+    let [all_before, all_after] = [0, 1].map(|i| -> Vec<Id> {
         seeds
             .iter()
             .flat_map(|s| s[i].iter().flatten())
@@ -948,8 +951,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             caller.value_flow =
                 if proven_a.contains(&caller.symbol) || proven_b.contains(&caller.symbol) {
                     ValueFlow::Proven
-                } else if !flow.functions.contains(&caller.symbol)
-                    || flow.incomplete.contains_key(&caller.symbol)
+                } else if !flow.functions.contains(caller.symbol.as_str())
+                    || flow.incomplete.contains_key(caller.symbol.as_str())
                 {
                     ValueFlow::Unknown
                 } else {
@@ -992,8 +995,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 .map(|s| {
                     let value_flow = if proven.contains(&s) {
                         ValueFlow::Proven
-                    } else if !snap.flow.functions.contains(&s)
-                        || snap.flow.incomplete.contains_key(&s)
+                    } else if !snap.flow.functions.contains(s.as_str())
+                        || snap.flow.incomplete.contains_key(s.as_str())
                     {
                         ValueFlow::Unknown
                     } else {
@@ -1030,7 +1033,9 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
     }
     let mut node_matches = Vec::new();
     for function in scope_before.union(&scope_after) {
-        if before.flow.functions.contains(function) && after.flow.functions.contains(function) {
+        if before.flow.functions.contains(function.as_str())
+            && after.flow.functions.contains(function.as_str())
+        {
             node_matches.extend(diff::align_flow(function, &before.flow, &after.flow));
         }
     }
@@ -1059,7 +1064,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         (Side::After, &after, &scope_after, &reached_after),
     ] {
         for function in scope {
-            if let Some(reasons) = snap.flow.incomplete.get(function) {
+            if let Some(reasons) = snap.flow.incomplete.get(function.as_str()) {
                 let gap = reasons.iter().any(|r| {
                     ![
                         flow::ATTRIBUTE_WRITE,
@@ -1118,7 +1123,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         ] {
             for id in reached_nodes
                 .iter()
-                .filter(|id| id.starts_with(&prefix) && followed.contains(*id))
+                .filter(|id| id.starts_with(&prefix) && followed.contains(id.as_str()))
             {
                 if after_of
                     .get(id.as_str())
@@ -1130,7 +1135,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 if snap
                     .flow
                     .nodes
-                    .get(id)
+                    .get(id.as_str())
                     .is_none_or(|n| !simulation::explore::in_tests([&snap.modules], &n.function))
                 {
                     *count += 1;
@@ -1139,7 +1144,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         }
         for id in reached_nodes
             .iter()
-            .filter(|id| id.starts_with(&prefix) && snap.flow.escapes.contains(*id))
+            .filter(|id| id.starts_with(&prefix) && snap.flow.escapes.contains(id.as_str()))
         {
             if after_of
                 .get(id.as_str())
@@ -1148,14 +1153,14 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
                 continue;
             }
             counted.insert(id.as_str());
-            match snap.flow.nodes.get(id) {
+            match snap.flow.nodes.get(id.as_str()) {
                 Some(n) if simulation::explore::in_tests([&snap.modules], &n.function) => {
                     written_out_of_scope += 1;
                 }
                 Some(n) => {
                     written += 1;
                     written_in.insert(n.function.as_str());
-                    let kind = snap.flow.escape_kinds.get(id).copied();
+                    let kind = snap.flow.escape_kinds.get(id.as_str()).copied();
                     *gaps
                         .entry(kind.unwrap_or(value::WriteGap::OtherObject))
                         .or_default() += 1;
@@ -1241,7 +1246,7 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
             "changed values are part of the exceptions raised at {raised} place(s); the code that catches them is not followed"
         ));
     }
-    let calls_missing: BTreeSet<String> = [&before, &after]
+    let calls_missing: BTreeSet<Id> = [&before, &after]
         .iter()
         .flat_map(|s| &s.flow.calls_missing)
         .filter(|f| !in_tests(f))
@@ -1417,8 +1422,8 @@ pub fn build_report(args: &AnalyzeArgs) -> Result<Built> {
         let mut entries = Vec::new();
         for (entry, priority) in relevant {
             let is_changed = changed_functions.contains(entry.as_str());
-            let has_flow =
-                before.flow.functions.contains(&entry) || after.flow.functions.contains(&entry);
+            let has_flow = before.flow.functions.contains(entry.as_str())
+                || after.flow.functions.contains(entry.as_str());
             if !has_flow && !is_changed {
                 continue;
             }
@@ -1717,7 +1722,7 @@ fn add_flow(
 ) {
     let mut included = BTreeSet::new();
     for (id, n) in &flow.nodes {
-        if !scope.contains(&n.function) {
+        if !scope.contains(n.function.as_str()) {
             continue;
         }
         included.insert(id.clone());
@@ -1727,7 +1732,7 @@ fn add_flow(
             language: "python",
             symbol: n.function.clone(),
             source: Some(n.span.clone()),
-            function: callables.get(&n.function).map(|c| c.id.clone()),
+            function: callables.get(n.function.as_str()).map(|c| c.id.clone()),
             label: Some(n.label.clone()),
             expression: Some(n.expression.clone()),
         });
@@ -1736,16 +1741,7 @@ fn add_flow(
         if !(included.contains(&l.from) && included.contains(&l.to)) {
             continue;
         }
-        let tag = match l.kind {
-            EdgeKind::DefUse => "def_use",
-            EdgeKind::ControlDep => "control_dep",
-            EdgeKind::ArgToParam => "arg_to_param",
-            EdgeKind::ReturnToCall => "return_to_call",
-            EdgeKind::Calls => "calls",
-        };
-        let slot = l.slot.as_ref().map(|s| format!("#{s}")).unwrap_or_default();
         graph.edges.push(model::Edge {
-            id: format!("{tag}:{}->{}{slot}", l.from, l.to),
             kind: l.kind,
             from: l.from.clone(),
             to: l.to.clone(),
@@ -1755,8 +1751,8 @@ fn add_flow(
         });
     }
     graph.nodes.sort_by(|a, b| a.id.cmp(&b.id));
-    graph.edges.sort_by(|a, b| a.id.cmp(&b.id));
-    graph.edges.dedup_by(|a, b| a.id == b.id);
+    graph.edges.sort_by(model::Edge::by_id);
+    graph.edges.dedup_by(|a, b| a.by_id(b).is_eq());
 }
 
 /// Threads Explore uses unless `--explore-threads` says: the cores, at

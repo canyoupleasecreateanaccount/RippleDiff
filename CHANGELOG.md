@@ -136,6 +136,10 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - Loops that only something outside stops (`while True:` around `time.sleep(5)`, `while self.running:`) are run: Explore interrupts them in their third pass and compares what both versions did until then. They were UNKNOWN after using up the steps of a run, and took the longest. A scenario does the same with the stub `"?while in app.monitor is interrupted": true`.
 - Packages installed in the repository (`site-packages`, `dist-packages`, `node_modules`, a directory with a `pyvenv.cfg`) are not analyzed: they are not the project's code. The report names them (RD002), and is partial when a file in them changed. `--source-root` with a directory in them analyzes it. On a repository with a committed virtual environment a run went from 197 s to under a second.
 
+- Large repositories take less memory: a repository with 34 MB of Python needs 3.1 GB instead of 5.2, one with 72 MB 9 GB instead of more than 12, and most others a quarter less.
+
+- `impacts[].callers[].path` in `analysis.json` ends early when the way to the changed function is longer than ten calls: at a caller whose own `path` goes on from there. Reports of changes with thousands of far callers are smaller; the page still shows the whole way.
+
 - The schema of `analysis.json` is 1.0, and so is the version of scenario files (`"scenario_version": "1.0"`); files that say `0.1` are read as before.
 
 - A report is the same on every machine and with any number of threads. What Explore may do for one function was a share of the time, so a busy machine ran fewer cases of large functions; now it is a number of steps, more of them for a changed function and its direct callers. `--explore-seconds` still sets how much Explore does in all (about that many seconds on one thread), and Explore ends after twice that time whatever is left.
@@ -143,6 +147,8 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
 
 ### Fixed
+
+- With `--cache-dir`, a call graph kept from a run in which the same files were the new version was read wrongly when they became the base of the next run, or the other way round: calls lost their targets, and the report left out changed calls and callers. This is the usual order in CI, where the head of one pull request is the base of the next. Versions 0.8.0 and 0.9.0 have this fault; without `--cache-dir` they are not affected.
 
 - A change in the setter or the deleter of a property was "the same code" for functions that write or delete it (`box.side = 3`, `del box.side`), also in 0.9.0. They are run now, and `del` runs the deleter or the `__delete__` of a descriptor.
 

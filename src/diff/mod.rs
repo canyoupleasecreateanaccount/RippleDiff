@@ -37,8 +37,8 @@ pub fn compare(
         let kind = a.or(b).map(|c| c.kind).expect("present");
         matches.push(Match {
             symbol: symbol.clone(),
-            before_id: b.map(|c| c.id.clone()),
-            after_id: a.map(|c| c.id.clone()),
+            before_id: b.map(|c| c.id.to_string()),
+            after_id: a.map(|c| c.id.to_string()),
             status,
             method: "qualified_name",
             formatting_only,
@@ -48,8 +48,8 @@ pub fn compare(
                 symbol: symbol.clone(),
                 kind,
                 status,
-                before_id: b.map(|c| c.id.clone()),
-                after_id: a.map(|c| c.id.clone()),
+                before_id: b.map(|c| c.id.to_string()),
+                after_id: a.map(|c| c.id.to_string()),
                 same_code: false,
             });
         }
@@ -70,7 +70,10 @@ pub fn align_flow(
     fn in_order<'g>(
         g: &'g crate::analysis::value::FlowGraph,
         function: &str,
-    ) -> Vec<(&'g String, &'g crate::analysis::value::FlowNodeInfo)> {
+    ) -> Vec<(
+        &'g crate::fast::Id,
+        &'g crate::analysis::value::FlowNodeInfo,
+    )> {
         let mut v: Vec<_> = g.nodes_of(function).collect();
         v.sort_by(|a, b| {
             (a.1.span.start_line, a.1.span.start_column, a.1.kind, a.0).cmp(&(
@@ -113,8 +116,8 @@ pub fn align_flow(
             Some((bi, method)) => NodeMatch {
                 function: function.to_owned(),
                 kind: an.kind,
-                before_id: Some(bs[bi].0.clone()),
-                after_id: Some((*aid).clone()),
+                before_id: Some(bs[bi].0.to_string()),
+                after_id: Some(aid.to_string()),
                 status: if method == "syntax" {
                     ChangeStatus::Unchanged
                 } else {
@@ -126,7 +129,7 @@ pub fn align_flow(
                 function: function.to_owned(),
                 kind: an.kind,
                 before_id: None,
-                after_id: Some((*aid).clone()),
+                after_id: Some(aid.to_string()),
                 status: ChangeStatus::Added,
                 method: "none",
             },
@@ -137,7 +140,7 @@ pub fn align_flow(
             out.push(NodeMatch {
                 function: function.to_owned(),
                 kind: bn.kind,
-                before_id: Some((*bid).clone()),
+                before_id: Some(bid.to_string()),
                 after_id: None,
                 status: ChangeStatus::Removed,
                 method: "none",

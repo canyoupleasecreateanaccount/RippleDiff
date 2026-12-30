@@ -5162,8 +5162,8 @@ impl EnumIndex {
                         let scope = super::privates::symbol_in(&scope, &f.name);
                         let mut own = around.as_deref().cloned().unwrap_or_default();
                         let bound = super::flow::local_names(f);
-                        own.classes.retain(|n, _| !bound.contains(n));
-                        own.names.extend(bound);
+                        own.classes.retain(|n, _| !bound.contains(n.as_str()));
+                        own.names.extend(bound.into_iter().map(String::from));
                         let inner = statements_of(&f.body);
                         let classes: Vec<&str> = inner
                             .iter()

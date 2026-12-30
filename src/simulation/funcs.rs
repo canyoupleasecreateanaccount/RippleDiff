@@ -1877,7 +1877,7 @@ impl Cx<'_> {
             reads.extend(
                 function_reads(env, &own)?
                     .into_iter()
-                    .filter(|n| locals.contains(n) || outer.parameters.includes(n)),
+                    .filter(|n| locals.contains(n.as_str()) || outer.parameters.includes(n)),
             );
         }
         Some(reads)
@@ -3453,7 +3453,7 @@ fn function_reads(env: &dyn SimEnv, f: &FuncVal) -> Option<BTreeSet<String>> {
             let (def, _, _) = env.function(&f.symbol)?;
             ReadsAll(&mut names.0).visit_body(&def.body);
             let own = crate::languages::python::flow::local_names(def);
-            names.0.retain(|n| !own.contains(n));
+            names.0.retain(|n| !own.contains(n.as_str()));
             for d in &def.decorator_list {
                 names.visit_expr(&d.expression);
             }

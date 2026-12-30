@@ -23,6 +23,7 @@ mod settled;
 pub(crate) use funcs::ChangedMembers;
 
 use crate::fast::HashMap;
+use crate::fast::Id;
 use crate::languages::python::watch::Tracked;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -45,7 +46,7 @@ use crate::model::{
 };
 
 /// (function, kind, label, before id, after id) of an aligned node pair.
-type NodePair = (String, NodeKind, String, Option<String>, Option<String>);
+type NodePair = (String, NodeKind, Id, Option<Id>, Option<Id>);
 
 pub const SCENARIO_VERSION: &str = "1.0";
 /// The version files had before 1.0; the format is the same.
@@ -1479,7 +1480,7 @@ fn run_side_unguarded(
         )
     };
     for (id, n) in entered.into_iter().flat_map(|f| snap.flow().nodes_of(f)) {
-        let Some(blocked) = out.entered.get(&n.function) else {
+        let Some(blocked) = out.entered.get(n.function.as_str()) else {
             continue;
         };
         if seen.contains(id.as_str()) {
@@ -1491,10 +1492,10 @@ fn run_side_unguarded(
             (CellStatus::NotExecuted, None)
         };
         cells.push(Cell {
-            id: id.clone(),
-            function: n.function.clone(),
+            id: id.to_string(),
+            function: n.function.to_string(),
             kind: n.kind,
-            label: n.label.clone(),
+            label: n.label.to_string(),
             status,
             value: None,
             reason,
@@ -2325,11 +2326,16 @@ fn paired_nodes(
             let label = m
                 .after_id
                 .as_ref()
-                .and_then(|i| after.nodes.get(i))
-                .or_else(|| m.before_id.as_ref().and_then(|i| before.nodes.get(i)))
+                .and_then(|i| after.nodes.get(i.as_str()))
+                .or_else(|| {
+                    m.before_id
+                        .as_ref()
+                        .and_then(|i| before.nodes.get(i.as_str()))
+                })
                 .map(|n| n.label.clone())
                 .unwrap_or_default();
-            pairs.push((function.to_owned(), m.kind, label, m.before_id, m.after_id));
+            let [b, a] = [m.before_id, m.after_id].map(|i| i.map(Id::from));
+            pairs.push((function.to_owned(), m.kind, label, b, a));
         }
     } else {
         let g = if in_b { before } else { after };
@@ -2512,12 +2518,12 @@ fn paired(
         let kind = *kind;
         let bc: Vec<&eval::Cell> = bid
             .as_ref()
-            .and_then(|i| bm.get(i))
+            .and_then(|i| bm.get(i.as_str()))
             .map(|v| v.iter().map(|&i| &b.raw[i]).collect())
             .unwrap_or_default();
         let ac: Vec<&eval::Cell> = aid
             .as_ref()
-            .and_then(|i| am.get(i))
+            .and_then(|i| am.get(i.as_str()))
             .map(|v| v.iter().map(|&i| &a.raw[i]).collect())
             .unwrap_or_default();
         let n = bc.len().max(ac.len()).max(1);
@@ -2544,9 +2550,9 @@ fn paired(
             comparisons.push(CellComparison {
                 function: function.clone(),
                 kind,
-                label: label.clone(),
-                before_id: bid.clone(),
-                after_id: aid.clone(),
+                label: label.to_string(),
+                before_id: bid.as_ref().map(Id::to_string),
+                after_id: aid.as_ref().map(Id::to_string),
                 occurrence,
                 before: sb.map(|(s, v)| CellState {
                     status: s,
@@ -3373,7 +3379,7 @@ mod tests {
         fn is_method(&self, _: &str) -> bool {
             panic!("is_method")
         }
-        fn call_targets(&self, _: &str) -> Option<&Vec<String>> {
+        fn call_targets(&self, _: &str) -> Option<&Vec<Id>> {
             panic!("call_targets")
         }
         fn flow(&self) -> &FlowGraph {

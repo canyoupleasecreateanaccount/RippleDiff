@@ -276,7 +276,11 @@ Left:
   page, leave out what the page does not show, and cap the callers kept by
   distance.
 - Memory and time of the static phase: modelscope over 11 GB, 1Cat-vLLM
-  and mlx-vlm over 13 GB with Explore, ludwig over 600 s.
+  and mlx-vlm over 13 GB with Explore, ludwig over 600 s. In 1.0.0 ids,
+  labels and slots are shared texts: dagster (34 MB of Python) peaks at
+  3.1 GB instead of 5.2, ouroboros (72 MB) at 9 GB instead of over 12.
+  Of what is left, half are the nodes and links of the value flow of all
+  functions, a quarter the syntax trees.
 
 ## From the full rerun for 0.9.0
 

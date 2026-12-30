@@ -276,13 +276,15 @@ impl<'c> Cx<'c> {
                     .then(|| Target::Class(class.to_owned()))
             };
             let targets = env.call_targets(id).into_iter().flatten();
+            let of_methods = of_logger.iter().flat_map(|m| &m.functions);
             out.push(Call {
                 label: label.to_owned(),
                 unnamed: of_logger.is_some_and(|m| m.unnamed),
                 targets: targets
-                    .chain(of_logger.iter().flat_map(|m| &m.functions))
+                    .map(crate::fast::Id::as_str)
+                    .chain(of_methods.map(String::as_str))
                     .filter_map(|t| match env.function(t) {
-                        Some(_) => Some(Target::Function(t.clone())),
+                        Some(_) => Some(Target::Function(t.to_owned())),
                         None => class(t),
                     })
                     .collect(),

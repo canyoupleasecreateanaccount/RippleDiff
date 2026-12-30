@@ -14,28 +14,29 @@ use std::rc::Rc;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use super::parts::{Divided, Parts, is_long};
+use crate::fast::Id;
 use crate::model::{EdgeKind, NodeKind, Resolution, Span};
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FlowNodeInfo {
     /// Symbol of the owning function.
-    pub function: String,
+    pub function: Id,
     pub kind: NodeKind,
-    pub label: String,
-    pub expression: String,
+    pub label: Id,
+    pub expression: Id,
     pub span: Span,
-    pub path: String,
+    pub path: Id,
     pub key: u64,
     /// Call nodes only: (slot, span) of each argument.
-    pub args: Vec<(String, Span)>,
+    pub args: Vec<(Id, Span)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FlowLink {
-    pub from: String,
-    pub to: String,
+    pub from: Id,
+    pub to: Id,
     pub kind: EdgeKind,
-    pub slot: Option<String>,
+    pub slot: Option<Id>,
     pub resolution: Resolution,
 }
 
@@ -103,63 +104,63 @@ impl WriteGap {
 #[derive(Debug, Clone, Default)]
 pub struct HeldWrite {
     /// The write node.
-    pub write: String,
+    pub write: Id,
     /// The nodes of the values written.
-    pub values: Vec<String>,
+    pub values: Vec<Id>,
     /// The call nodes whose results the object may be.
-    pub calls: BTreeSet<String>,
+    pub calls: BTreeSet<Id>,
 }
 
 /// Serialized (in a slice bundle) without links: simulation needs nodes,
 /// functions and incompleteness only.
 #[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FlowGraph {
-    pub nodes: BTreeMap<String, FlowNodeInfo>,
+    pub nodes: BTreeMap<Id, FlowNodeInfo>,
     #[serde(skip)]
     pub links: Vec<FlowLink>,
     /// Function symbol -> reasons its flow is not fully modeled.
-    pub incomplete: BTreeMap<String, BTreeSet<String>>,
+    pub incomplete: BTreeMap<Id, BTreeSet<Id>>,
     /// Functions with a flow model.
-    pub functions: BTreeSet<String>,
+    pub functions: BTreeSet<Id>,
     /// Call nodes with no modeled callee (external, class, unresolved).
-    pub opaque_calls: BTreeSet<String>,
+    pub opaque_calls: BTreeSet<Id>,
     /// Value nodes written to an attribute or item (see `FunctionFlow`).
     #[serde(skip)]
-    pub escapes: BTreeSet<String>,
+    pub escapes: BTreeSet<Id>,
     /// Why the flow does not follow each of `escapes`, where known.
     #[serde(skip)]
-    pub escape_kinds: BTreeMap<String, WriteGap>,
+    pub escape_kinds: BTreeMap<Id, WriteGap>,
     /// Values a method adds to an object (`rows.append(v)`) the flow does
     /// not follow otherwise: a write when the analyzed code holds the
     /// object, a call of other code when it came from there.
     #[serde(skip)]
-    pub added_escapes: BTreeSet<String>,
+    pub added_escapes: BTreeSet<Id>,
     /// Value nodes written to an attribute that are followed to every read
     /// of an attribute of that name: the object's class is not known, or
     /// code outside the analyzed code may read the attribute too.
     #[serde(skip)]
-    pub by_name: BTreeSet<String>,
+    pub by_name: BTreeSet<Id>,
     /// Value nodes the flow builder stopped at, followed to the reads of
     /// the written object through the analyzed code's references to it.
     #[serde(skip)]
-    pub by_reference: BTreeSet<String>,
+    pub by_reference: BTreeSet<Id>,
     /// Exceptions raised with the values they are made of: where they are
     /// caught is not followed.
     #[serde(skip)]
-    pub raised: BTreeSet<String>,
+    pub raised: BTreeSet<Id>,
     /// Functions and classes handed around as values whose calls were not
     /// all found while `by_reference` was followed.
     #[serde(skip)]
-    pub calls_missing: BTreeSet<String>,
+    pub calls_missing: BTreeSet<Id>,
     /// Nodes that only pass a value on: links through them stand for links
     /// from each of their sources to each of their targets (writes into
     /// attributes to reads of attributes by computed name). Not reached.
     #[serde(skip)]
-    pub hubs: BTreeSet<String>,
+    pub hubs: BTreeSet<Id>,
     /// Writes into the object a parameter gives (write node, parameter
     /// node), to follow back to the callers' arguments.
     #[serde(skip)]
-    pub param_writes: Vec<(String, String)>,
+    pub param_writes: Vec<(Id, Id)>,
     /// Those of `param_writes` followed back: into the objects of the
     /// callers' arguments (see `Walker`).
     #[serde(skip)]
@@ -167,7 +168,7 @@ pub struct FlowGraph {
     /// Those of `param_writes` made by a method that adds items
     /// (`d.append(v)`): not escapes when they cannot be followed back.
     #[serde(skip)]
-    pub added_writes: BTreeSet<String>,
+    pub added_writes: BTreeSet<Id>,
     /// Item stores into what calls returned: escapes unless each call
     /// returns a new container.
     #[serde(skip)]
@@ -175,14 +176,14 @@ pub struct FlowGraph {
     /// Arguments (call node, slot) that are the name of an object no other
     /// code holds before the call, with the parameter that gave it.
     #[serde(skip)]
-    pub owned_args: BTreeMap<(String, String), Option<String>>,
+    pub owned_args: BTreeMap<(Id, Id), Option<Id>>,
     /// Node ids by function, built on first use once the graph is complete.
     #[serde(skip)]
-    by_function: std::sync::OnceLock<crate::fast::HashMap<String, Vec<String>>>,
+    by_function: std::sync::OnceLock<crate::fast::HashMap<Id, Vec<Id>>>,
     /// Resolved argument links (indexes into `links`) by the function of
     /// the call site, built on first use once the graph is complete.
     #[serde(skip)]
-    args_by_function: std::sync::OnceLock<crate::fast::HashMap<String, Vec<usize>>>,
+    args_by_function: std::sync::OnceLock<crate::fast::HashMap<Id, Vec<usize>>>,
     /// A number of its own, given on first use once the graph is complete
     /// (see `serial`).
     #[serde(skip)]
@@ -199,26 +200,26 @@ pub fn span_contains(outer: &Span, inner: &Span) -> bool {
 #[derive(Debug, Default)]
 pub struct GivenBack {
     /// (write node, parameter node)
-    pub writes: BTreeSet<(String, String)>,
+    pub writes: BTreeSet<(Id, Id)>,
     /// By parameter node: a call that gives it an object of its own, and
     /// the node that made the object or the parameter it came by.
-    pub calls: BTreeMap<String, BTreeSet<(String, Object)>>,
+    pub calls: BTreeMap<Id, BTreeSet<(Id, Object)>>,
     /// Parameters with an object as their default: the same one at every
     /// call that does not give another.
-    pub defaults: BTreeSet<String>,
+    pub defaults: BTreeSet<Id>,
     /// The links from the writes to the callers' objects these stand for.
     pub links: BTreeSet<FlowLink>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Object {
-    Made(String),
-    Given(String),
+    Made(Id),
+    Given(Id),
 }
 
 impl FlowGraph {
     /// Adds `node` to `escapes`, for the first reason given.
-    pub fn escape(&mut self, node: String, kind: WriteGap) {
+    pub fn escape(&mut self, node: Id, kind: WriteGap) {
         self.escape_kinds.entry(node.clone()).or_insert(kind);
         self.escapes.insert(node);
     }
@@ -249,9 +250,9 @@ impl FlowGraph {
     pub fn nodes_of<'g>(
         &'g self,
         function: &str,
-    ) -> impl Iterator<Item = (&'g String, &'g FlowNodeInfo)> + 'g {
+    ) -> impl Iterator<Item = (&'g Id, &'g FlowNodeInfo)> + 'g {
         let index = self.by_function.get_or_init(|| {
-            let mut m: crate::fast::HashMap<String, Vec<String>> = crate::fast::HashMap::default();
+            let mut m: crate::fast::HashMap<Id, Vec<Id>> = crate::fast::HashMap::default();
             for (id, n) in &self.nodes {
                 m.entry(n.function.clone()).or_default().push(id.clone());
             }
@@ -269,7 +270,7 @@ impl FlowGraph {
     /// parameters, so the grouping is computed once.
     pub fn arg_links_of<'g>(&'g self, function: &str) -> impl Iterator<Item = &'g FlowLink> + 'g {
         let index = self.args_by_function.get_or_init(|| {
-            let mut m: crate::fast::HashMap<String, Vec<usize>> = crate::fast::HashMap::default();
+            let mut m: crate::fast::HashMap<Id, Vec<usize>> = crate::fast::HashMap::default();
             for (i, link) in self.links.iter().enumerate() {
                 if link.kind != EdgeKind::ArgToParam || link.resolution != Resolution::Resolved {
                     continue;
@@ -287,7 +288,7 @@ impl FlowGraph {
             .filter_map(move |&i| self.links.get(i))
     }
 
-    pub fn returns_of(&self, function: &str) -> Vec<String> {
+    pub fn returns_of(&self, function: &str) -> Vec<Id> {
         self.nodes_of(function)
             .filter(|(_, n)| n.kind == NodeKind::Return)
             .map(|(id, _)| id.clone())
@@ -306,14 +307,14 @@ pub struct Reached {
 }
 
 pub struct Traversal {
-    pub reached: BTreeMap<String, Reached>,
+    pub reached: BTreeMap<Id, Reached>,
     /// The returns that give the value to any caller of their function: it
     /// did not come through a parameter from a call the graph has.
-    pub to_callers: BTreeSet<String>,
+    pub to_callers: BTreeSet<Id>,
     pub truncated: bool,
 }
 
-pub fn traverse(g: &FlowGraph, seeds: &[String], max_nodes: usize) -> Traversal {
+pub fn traverse(g: &FlowGraph, seeds: &[Id], max_nodes: usize) -> Traversal {
     Walker::new(g).walk(seeds, max_nodes, &mut |_| None)
 }
 
@@ -463,20 +464,27 @@ impl Entered {
 /// of the time of a traversal. Slot 0 is none.
 #[derive(Clone, Default)]
 struct Names {
-    ids: HashMap<Rc<str>, u32>,
-    list: Vec<Rc<str>>,
-    slots: HashMap<String, u32>,
+    ids: HashMap<Id, u32>,
+    list: Vec<Id>,
+    slots: HashMap<Id, u32>,
 }
 
 impl Names {
     fn node(&mut self, id: &str) -> u32 {
+        match self.ids.get(id) {
+            Some(n) => *n,
+            None => self.known(&id.into()),
+        }
+    }
+
+    /// The number of a node of the graph: its id is not copied.
+    fn known(&mut self, id: &Id) -> u32 {
         if let Some(n) = self.ids.get(id) {
             return *n;
         }
         let n = self.list.len() as u32;
-        let id: Rc<str> = id.into();
         self.list.push(id.clone());
-        self.ids.insert(id, n);
+        self.ids.insert(id.clone(), n);
         n
     }
 
@@ -488,13 +496,13 @@ impl Names {
             return *n;
         }
         let n = self.slots.len() as u32 + 1;
-        self.slots.insert(slot.to_owned(), n);
+        self.slots.insert(slot.into(), n);
         n
     }
 
     fn link(&mut self, l: &FlowLink) -> Link {
         Link {
-            to: self.node(&l.to),
+            to: self.known(&l.to),
             slot: self.slot(l.slot.as_deref()),
             kind: l.kind,
             resolution: l.resolution,
@@ -517,9 +525,9 @@ const SHARED_READS: &str = ":hub:shared-reads:";
 /// `FlowGraph::hubs`).
 #[derive(Default)]
 pub struct SharedLinks {
-    parts: Parts<(String, Option<String>)>,
+    parts: Parts<(Id, Option<Id>)>,
     /// By the numbers of the parts.
-    lists: Vec<(String, LinkList)>,
+    lists: Vec<(Id, LinkList)>,
 }
 
 impl SharedLinks {
@@ -537,9 +545,9 @@ impl SharedLinks {
         let side = from.split(':').next().unwrap_or_default();
         let (reads, mut out): (Vec<_>, Vec<_>) = links.into_iter().partition(of_any);
         let places: Vec<_> = reads.into_iter().map(|l| (l.to, l.slot)).collect();
-        let link = |from: &str, to: &str, slot: &Option<String>| FlowLink {
-            from: from.to_owned(),
-            to: to.to_owned(),
+        let link = |from: &str, to: &str, slot: &Option<Id>| FlowLink {
+            from: from.into(),
+            to: to.into(),
             kind: EdgeKind::DefUse,
             slot: slot.clone(),
             resolution: Resolution::Possible,
@@ -553,7 +561,7 @@ impl SharedLinks {
                 let hub = format!("{side}{SHARED_READS}{number}");
                 let of_hub = part.iter().map(|(to, slot)| link(&hub, to, slot));
                 let of_hub = Rc::new(of_hub.collect());
-                self.lists.push((hub, of_hub));
+                self.lists.push((hub.into(), of_hub));
             }
             out.push(link(&from, &self.lists[number].0, &None));
         }
@@ -754,7 +762,7 @@ impl<'g> Walker<'g> {
     /// Adds links to those of the graph.
     pub fn add<'l>(&mut self, links: impl IntoIterator<Item = &'l FlowLink>) {
         for l in links {
-            let from = self.names.node(&l.from);
+            let from = self.names.known(&l.from);
             let link = self.names.link(l);
             self.leaving(from).push(link);
             self.place_nodes();
@@ -831,7 +839,7 @@ impl<'g> Walker<'g> {
     /// closure is a value of any call of the function that reads it.
     pub fn walk(
         &mut self,
-        seeds: &[String],
+        seeds: &[Id],
         max_nodes: usize,
         more: &mut dyn FnMut(&str) -> Option<LinkList>,
     ) -> Traversal {
@@ -842,7 +850,7 @@ impl<'g> Walker<'g> {
             to_callers,
             truncated,
         } = self.go(seeds, max_nodes, more, &mut |_, _| false);
-        let id = |at: u32| self.names.list[at as usize].to_string();
+        let id = |at: u32| self.names.list[at as usize].clone();
         Traversal {
             reached: reached.into_iter().map(|(at, r)| (id(at), r)).collect(),
             to_callers: to_callers.into_iter().map(id).collect(),
@@ -1164,10 +1172,10 @@ mod tests {
 
     fn link(from: &str, to: &str, slot: Option<&str>, kind: EdgeKind) -> FlowLink {
         FlowLink {
-            from: from.to_owned(),
-            to: to.to_owned(),
+            from: from.into(),
+            to: to.into(),
             kind,
-            slot: slot.map(str::to_owned),
+            slot: slot.map(Id::from),
             resolution: Resolution::Possible,
         }
     }
@@ -1202,7 +1210,7 @@ mod tests {
         let mut graph = FlowGraph::default();
         let on = link("h:call:m.r100", "h:expr:m.w1", None, EdgeKind::DefUse);
         graph.add_links([on]);
-        let seeds = ["h:expr:m.w0".to_owned()];
+        let seeds = [Id::from("h:expr:m.w0")];
         let of = |lists: &[LinkList], node: &str| {
             let n = node.strip_prefix("h:expr:m.w")?.parse::<usize>().ok()?;
             Some(lists[n].clone())
@@ -1231,7 +1239,7 @@ mod tests {
         );
     }
 
-    fn value_walk(graph: &FlowGraph, seeds: &[String]) -> Traversal {
+    fn value_walk(graph: &FlowGraph, seeds: &[Id]) -> Traversal {
         Walker::new(graph).walk(seeds, 10_000, &mut |_| None)
     }
 

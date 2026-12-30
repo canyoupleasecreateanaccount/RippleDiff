@@ -452,7 +452,7 @@ fn closure(env: &dyn SimEnv, entry: &str) -> Vec<String> {
             if n.kind == NodeKind::Callsite {
                 for t in env.call_targets(id).into_iter().flatten() {
                     if env.function(t).is_some() && !env.is_method(t) {
-                        todo.push(t.clone());
+                        todo.push(t.to_string());
                     }
                 }
             }
@@ -478,8 +478,8 @@ fn boundaries(
             // An explicit shared scenario assumption can override a modeled
             // external call (for example gettext) or supply an unsupported
             // stdlib result. Keep analyzing calls defined in the snapshot.
-            if fixed_stubs.contains_key(t) && env.function(t).is_none() {
-                out.insert(t.clone());
+            if fixed_stubs.contains_key(t.as_str()) && env.function(t).is_none() {
+                out.insert(t.to_string());
                 continue;
             }
             let supported = crate::languages::python::eval::is_gettext(t)
@@ -509,7 +509,7 @@ fn boundaries(
             let simulatable = env.function(t).is_some()
                 && (!env.is_method(t) || record_method)
                 && !is_placeholder(env.function(t).map(|f| f.0));
-            let enum_class = env.enums().classes.contains_key(t);
+            let enum_class = env.enums().classes.contains_key(t.as_str());
             // Builtins and standard library calls the evaluator does not model
             // stay unknown: arbitrary stub values would make up results.
             let stdlib = t.starts_with("<builtin>.")
@@ -532,7 +532,7 @@ fn boundaries(
                 && !dunder
                 && !lambda
             {
-                out.insert(t.clone());
+                out.insert(t.to_string());
             }
         }
     }
@@ -2938,7 +2938,7 @@ fn passed_to<'e>(
                 (p.as_ref()).is_none_or(|p| p.name.id.as_str() != target.label)
             };
             if gathers.iter().all(one) {
-                out.push((target.function.clone(), def, target.label.clone()));
+                out.push((target.function.to_string(), def, target.label.to_string()));
             }
         }
     }

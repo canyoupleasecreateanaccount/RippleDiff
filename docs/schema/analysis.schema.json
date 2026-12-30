@@ -296,7 +296,7 @@
                   "uniqueItems": true
                 },
                 "path": {
-                  "description": "Nodes of one shortest way from the caller to the changed symbol.",
+                  "description": "Nodes of one shortest way from the caller to the changed symbol. One of more than ten calls ends at a caller whose own `path` goes on from there.",
                   "type": "array",
                   "items": {
                     "$ref": "#/$defs/id"

@@ -23,6 +23,16 @@ function cellMaps(run) {
   return out;
 }
 
+// The way from a caller to the changed function. A long one is listed up to
+// a caller whose own way goes on.
+function pathOf(caller, callerAt) {
+  const path = [...caller.path];
+  for (let next = callerAt.get(path.at(-1)); next; next = callerAt.get(path.at(-1))) {
+    path.push(...next.path.slice(1));
+  }
+  return path;
+}
+
 function ChangeSetPage({ data, index, sim, set }) {
   const report = data.report;
   const inSet = useMemo(() => new Set(set ? set.changed_symbols : report.changed_symbols.map((c) => c.symbol)), [set, report]);
@@ -93,6 +103,7 @@ function ChangeSetPage({ data, index, sim, set }) {
 
   const impact = index.impacts.get(symbol);
   const callers = (impact?.callers || []).filter((c) => flowFilter[c.value_flow]);
+  const callerAt = useMemo(() => new Map((impact?.callers || []).map((c) => [c.path[0], c])), [impact]);
   const symbols = changed.filter((c) => changeFilter === 'all' || c.status === changeFilter);
   const cells = useMemo(() => cellMaps(active?.run), [active]);
   const selectIds = (ids) => {
@@ -141,7 +152,7 @@ function ChangeSetPage({ data, index, sim, set }) {
             <ul className="rd-list" data-testid="callers">
               {callers.map((c) => (
                 <li key={c.symbol}>
-                  <button onClick={() => selectCaller(c)} title={c.path.join(' → ')}>
+                  <button onClick={() => selectCaller(c)} title={pathOf(c, callerAt).join(' → ')}>
                     <span className={`rd-badge b-${c.value_flow.toLowerCase()}`}>{c.value_flow.toLowerCase()}</span> {shortSymbol(c.symbol)}
                     <span className="rd-muted"> {c.kind === 'DIRECT' ? 'direct' : `distance ${c.distance}`}{c.snapshots.length === 1 ? ` · ${c.snapshots[0]} only` : ''}</span>
                   </button>

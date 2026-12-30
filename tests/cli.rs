@@ -14011,11 +14011,13 @@ fn threads_and_the_call_graph_cache_do_not_change_the_report() {
     let repo = checkout_repo();
     let out = tempfile::tempdir().unwrap();
     let cache = out.path().join("cache");
-    let run = |name: &str, extra: &[&str]| -> Vec<u8> {
+    let compare = |versions: [&str; 2], name: &str, extra: &[&str]| -> Vec<u8> {
         let dir = out.path().join(name);
         let mut flags = vec![
             "--base",
-            "HEAD~1",
+            versions[0],
+            "--head",
+            versions[1],
             "--comparison",
             "direct",
             "--explore",
@@ -14030,6 +14032,7 @@ fn threads_and_the_call_graph_cache_do_not_change_the_report() {
         );
         std::fs::read(dir.join("analysis.json")).unwrap()
     };
+    let run = |name: &str, extra: &[&str]| compare(["HEAD~1", "HEAD"], name, extra);
     let one = run("one", &["--explore-threads", "1"]);
     assert_eq!(run("four", &["--explore-threads", "4"]), one);
     let cache_flag = [
@@ -14048,6 +14051,10 @@ fn threads_and_the_call_graph_cache_do_not_change_the_report() {
         assert_eq!(std::fs::read(&path).unwrap()[..2], [0x1f, 0x8b], "{path:?}");
     }
     assert_eq!(run("warm", &cache_flag), one);
+    // The head of one run is the base of the next one.
+    let back = ["HEAD", "HEAD~1"];
+    let fresh = compare(back, "back", &["--explore-threads", "1"]);
+    assert!(compare(back, "warm-back", &cache_flag) == fresh);
     assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 2);
 }
 

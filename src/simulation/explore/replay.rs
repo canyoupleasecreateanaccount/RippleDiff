@@ -168,12 +168,12 @@ impl Replay {
                     continue;
                 }
                 let call = sites.entry(site_id).or_insert_with(|| Call {
-                    callee: param.function.clone(),
-                    caller: site.function.clone(),
+                    callee: param.function.to_string(),
+                    caller: site.function.to_string(),
                     arguments: Vec::new(),
                 });
                 call.arguments.push(Argument {
-                    callee_param: param.label.clone(),
+                    callee_param: param.label.to_string(),
                     caller_param: name.to_owned(),
                     offset,
                 });

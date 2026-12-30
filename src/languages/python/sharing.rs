@@ -172,7 +172,7 @@ impl Scope {
         Scope {
             kind: Kind::Function,
             id: def.range().start().to_u32() + 1,
-            locals: local_names(def).into_iter().collect(),
+            locals: local_names(def).into_iter().map(String::from).collect(),
             globals,
             nonlocals,
         }

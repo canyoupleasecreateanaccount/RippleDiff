@@ -6,7 +6,8 @@
 //! analyzed, the source root and the object cap: an entry is keyed by a
 //! digest of those and of the versions of RippleDiff and PyCG, and holds
 //! the graph and the diagnostics PyCG gave, as gzipped JSON (about a
-//! twelfth of its size: ids repeat). A missing, unreadable or mismatched
+//! twelfth of its size: ids repeat). The base of one run is often the head
+//! of an earlier one: ids get the side they are read for. A missing, unreadable or mismatched
 //! entry is computed again; a failed analysis is not stored.
 
 use std::collections::BTreeMap;
@@ -15,51 +16,51 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::{ParsedModule, Side, diag};
+use crate::fast::{Id, Known, sharing};
 use crate::model::{
     Callsite, Diagnostic, Edge, EdgeKind, Node, NodeKind, Resolution, Severity, SnapshotGraph,
     Span, UnresolvedCall,
 };
 
 /// Changes whenever what is stored or how PyCG's output is read changes.
-const FORMAT: &str = "rd-callgraph-5";
+const FORMAT: &str = "rd-callgraph-6";
 /// The PyCG revision RippleDiff builds with (Cargo.toml).
 const PYCG_REV: &str = "b9c8fdfc6ce1b62ed2c3c46a4b6d93b321edcd1f";
 
 #[derive(Serialize, Deserialize)]
 struct CachedNode {
-    id: String,
+    id: Id,
     kind: NodeKind,
-    symbol: String,
+    symbol: Id,
     source: Option<Span>,
-    function: Option<String>,
-    label: Option<String>,
-    expression: Option<String>,
+    function: Option<Id>,
+    label: Option<Id>,
+    expression: Option<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CachedCallsite {
-    id: String,
+    id: Id,
     source: Option<Span>,
-    construct: String,
+    construct: Id,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CachedEdge {
-    id: String,
     kind: EdgeKind,
-    from: String,
-    to: String,
+    from: Id,
+    to: Id,
     resolution: Resolution,
     callsite: Option<CachedCallsite>,
-    slot: Option<String>,
+    slot: Option<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CachedUnresolved {
-    caller: String,
+    caller: Id,
     callsite: CachedCallsite,
-    cause: String,
-    name: Option<String>,
+    cause: Id,
+    name: Option<Id>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,7 +128,8 @@ pub(super) fn load(dir: &Path, key: &str, side: Side) -> Option<Cached> {
     flate2::read::GzDecoder::new(gz)
         .read_to_end(&mut text)
         .ok()?;
-    let entry: Entry = serde_json::from_slice(&text).ok()?;
+    let entry: Entry = sharing(|| serde_json::from_slice(&text)).ok()?;
+    drop(text);
     if entry.key != key {
         return None;
     }
@@ -136,7 +138,7 @@ pub(super) fn load(dir: &Path, key: &str, side: Side) -> Option<Cached> {
         source: c.source,
         construct: c.construct,
     };
-    let graph = SnapshotGraph {
+    let mut graph = SnapshotGraph {
         sha: String::new(),
         nodes: entry
             .nodes
@@ -156,7 +158,6 @@ pub(super) fn load(dir: &Path, key: &str, side: Side) -> Option<Cached> {
             .edges
             .into_iter()
             .map(|e| Edge {
-                id: e.id,
                 kind: e.kind,
                 from: e.from,
                 to: e.to,
@@ -176,12 +177,42 @@ pub(super) fn load(dir: &Path, key: &str, side: Side) -> Option<Cached> {
             })
             .collect(),
     };
+    move_to(side, &mut graph);
     let diagnostics = entry
         .diagnostics
         .into_iter()
         .map(|d| Some(diag(code(&d.code)?, d.severity, d.message, side, d.path)))
         .collect::<Option<Vec<Diagnostic>>>()?;
     Some(Cached { graph, diagnostics })
+}
+
+/// Gives the ids of a graph stored for the other side the prefix of this
+/// one.
+fn move_to(side: Side, graph: &mut SnapshotGraph) {
+    let prefix = side.prefix();
+    let of_side = |id: &str| id.split_once(':').is_some_and(|(p, _)| p == prefix);
+    if graph.nodes.first().is_none_or(|n| of_side(&n.id)) {
+        return;
+    }
+    let mut known = Known::default();
+    let mut moved = |id: &mut Id| {
+        if let Some((_, rest)) = id.split_once(':') {
+            *id = known.id(&format!("{prefix}:{rest}"));
+        }
+    };
+    for n in &mut graph.nodes {
+        moved(&mut n.id);
+        n.function.iter_mut().for_each(&mut moved);
+    }
+    for e in &mut graph.edges {
+        moved(&mut e.from);
+        moved(&mut e.to);
+        e.callsite.iter_mut().for_each(|c| moved(&mut c.id));
+    }
+    for u in &mut graph.unresolved_calls {
+        moved(&mut u.caller);
+        moved(&mut u.callsite.id);
+    }
 }
 
 /// The codes of diagnostics the call graph analysis gives.
@@ -222,7 +253,6 @@ pub(super) fn store(dir: &Path, key: &str, graph: &SnapshotGraph, diagnostics: &
             .edges
             .iter()
             .map(|e| CachedEdge {
-                id: e.id.clone(),
                 kind: e.kind,
                 from: e.from.clone(),
                 to: e.to.clone(),

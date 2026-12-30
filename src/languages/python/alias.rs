@@ -43,6 +43,7 @@ use super::{
 };
 use crate::analysis::parts::{Divided, Parts};
 use crate::analysis::value::{FlowGraph, FlowLink};
+use crate::fast::Id;
 use crate::model::{EdgeKind, NodeKind, Resolution, SnapshotGraph, Span};
 
 mod found;
@@ -333,7 +334,7 @@ struct Unit<'m> {
     family: u32,
     bound: bool,
     generator: bool,
-    locals: BTreeSet<String>,
+    locals: BTreeSet<Id>,
     /// Names bound by imports in the function, with what they stand for.
     imports: HashMap<String, String>,
     /// In tests, examples, docs or benchmarks.
@@ -390,14 +391,14 @@ trait OnStates<'m> {
 }
 
 /// Flow nodes that read something, and the slots they read it into.
-type Users = Vec<(String, Option<String>)>;
+type Users = Vec<(Id, Option<Id>)>;
 
 /// The reads and writes of one function's flow by source position.
 struct UnitFlow {
     names: HashMap<u32, Users>,
-    attrs: HashMap<(u32, String), Users>,
+    attrs: HashMap<(u32, Id), Users>,
     calls: HashMap<u32, Users>,
-    written: HashMap<String, Vec<TextRange>>,
+    written: HashMap<Id, Vec<TextRange>>,
 }
 
 /// What a name (or a dotted name) of a module stands for.
@@ -458,7 +459,7 @@ struct Asked<'m> {
 
 /// An argument that may be a function, by its slot, and whether the call
 /// calls what it gets there.
-type GivenTo<'m> = (String, Asked<'m>, bool);
+type GivenTo<'m> = (Id, Asked<'m>, bool);
 
 /// What a call the call graph has no target for may call.
 #[derive(Default)]
@@ -2931,7 +2932,10 @@ impl<'m> Aliases<'m> {
             let path = u.callsite.source.as_ref().map(|s| s.path.as_str());
             if let Some(from) = unit_at(self, &u.caller, path) {
                 if let Some(name) = &u.name {
-                    self.unresolved.entry(name.clone()).or_default().push(from);
+                    self.unresolved
+                        .entry(name.to_string())
+                        .or_default()
+                        .push(from);
                 }
                 if let Some(s) = &u.callsite.source {
                     self.open_calls.insert((
@@ -8548,7 +8552,7 @@ impl<'m> Aliases<'m> {
             }
             Place::Names(u) => {
                 let unit = &self.units[u as usize];
-                let mut names: Vec<String> = unit.locals.iter().cloned().collect();
+                let mut names: Vec<String> = unit.locals.iter().map(Id::to_string).collect();
                 if let Some(d) = unit.def {
                     names.extend(d.parameters.iter().map(|p| p.name().id.to_string()));
                 }
@@ -9583,12 +9587,16 @@ impl<'m> Aliases<'m> {
             let users = match l.attr {
                 None => f.names.get(&l.offset),
                 Some(CALL) => f.calls.get(&l.offset),
-                Some(a) => f.attrs.get(&(l.offset, self.text_list[a as usize].clone())),
+                Some(a) => f
+                    .attrs
+                    .get(&(l.offset, self.text_list[a as usize].as_str().into())),
             };
             for (to, slot) in users.into_iter().flatten() {
                 let other = given
                     && l.attr != Some(CALL)
-                    && g.nodes.get(to).is_none_or(|n| n.kind != NodeKind::Return);
+                    && g.nodes
+                        .get(to.as_str())
+                        .is_none_or(|n| n.kind != NodeKind::Return);
                 if to != node && !other {
                     made.links.insert(link_to(node, to, slot.clone()));
                 }
@@ -9729,7 +9737,7 @@ impl<'m> Aliases<'m> {
         for (u, name) in params {
             let unit = &self.units[u as usize];
             let to = format!("{}:param:{}@args.{name}", self.prefix, unit.symbol);
-            if !unit.outside_scope && g.nodes.contains_key(&to) {
+            if !unit.outside_scope && g.nodes.contains_key(to.as_str()) {
                 links.insert(link_to(node, &to, None));
             }
         }
@@ -9930,7 +9938,7 @@ impl<'m> Aliases<'m> {
         if added && g.nodes[node].kind == NodeKind::Return {
             return self.given_at_import(g, node);
         }
-        let unit = *self.unit_of.get(function).ok_or(Stop::Unknown)?;
+        let unit = *self.unit_of.get(function.as_str()).ok_or(Stop::Unknown)?;
         self.read_unit(unit);
         let flow = self.flow_of(unit).ok_or(Stop::Unknown)?;
         let mut targets: Vec<Target> = flow
@@ -10006,10 +10014,10 @@ impl<'m> Aliases<'m> {
     }
 }
 
-fn link_to(from: &str, to: &str, slot: Option<String>) -> FlowLink {
+fn link_to(from: &str, to: &str, slot: Option<Id>) -> FlowLink {
     FlowLink {
-        from: from.to_owned(),
-        to: to.to_owned(),
+        from: from.into(),
+        to: to.into(),
         kind: EdgeKind::DefUse,
         slot,
         resolution: Resolution::Possible,

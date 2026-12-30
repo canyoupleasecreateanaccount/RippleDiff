@@ -3778,6 +3778,13 @@ fn followed_writes<'a>(
 }
 
 impl PythonSnapshot {
+    /// Takes no module the `other` version has for one from outside: an
+    /// import of a module the change removed fails.
+    pub fn without_modules_of(&mut self, other: &PythonSnapshot) {
+        let other = &other.enums;
+        (self.enums.submodules).retain(|m| !other.has_package(m));
+    }
+
     /// Turns the classes away whose metaclass a run cannot follow.
     #[cfg(feature = "cli")]
     fn with_followed_metaclasses(mut self) -> PythonSnapshot {

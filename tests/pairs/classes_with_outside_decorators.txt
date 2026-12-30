@@ -1,0 +1,99 @@
+A class decorator from outside that may write the constructor (`@flax.struct.dataclass`, `@strawberry.type`) counts as a base class outside the analyzed code: the methods of the class run.
+=== base m.py
+import strawberry
+from flax import struct
+
+
+@struct.dataclass
+class State:
+    step: int
+    rate: float = 0.5
+
+    def next(self):
+        return self.step + 1
+
+    def scaled(self, k):
+        return self.next() * k
+
+
+@strawberry.type
+class User:
+    name: str
+    age: int = 0
+
+    def label(self):
+        return f"{self.name}"
+
+
+def start(n):
+    s = State(n)
+    return s.next()
+
+
+def read(n):
+    return State(n, rate=0.1).rate
+
+
+def user(n):
+    return User(name=n).label()
+
+
+def given(u: User):
+    return u.label() + "x"
+
+
+def same(n):
+    return State(n)
+=== head m.py
+import strawberry
+from flax import struct
+
+
+@struct.dataclass
+class State:
+    step: int
+    rate: float = 0.5
+
+    def next(self):
+        return self.step + 2
+
+    def scaled(self, k):
+        return self.next() * k
+
+
+@strawberry.type
+class User:
+    name: str
+    age: int = 0
+
+    def label(self):
+        return f"{self.name}!"
+
+
+def start(n):
+    s = State(n)
+    return s.next()
+
+
+def read(n):
+    return State(n, rate=0.2).rate
+
+
+def user(n):
+    return User(name=n).label()
+
+
+def given(u: User):
+    return u.label() + "y"
+
+
+def same(n):
+    return State(n)
+=== expect
+m.State.next: output_changed
+m.State.scaled: outside_changed output_changed
+m.User.label: output_changed
+m.start: output_changed
+m.read: outside_changed
+m.user: output_changed
+m.given: output_changed

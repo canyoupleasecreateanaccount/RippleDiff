@@ -1,0 +1,152 @@
+Class decorators that go through the members of a class (`inspect.getmembers`, `vars`, `dir`) and wrap its methods.
+=== base m.py
+import inspect
+
+
+def around(cls):
+    def wrap(f):
+        def inner(*args, **kwargs):
+            return ("w", f(*args, **kwargs))
+
+        return inner
+
+    for name, f in inspect.getmembers(cls, inspect.isfunction):
+        if not name.startswith("_"):
+            setattr(cls, name, wrap(f))
+    return cls
+
+
+def around_vars(cls):
+    def wrap(f):
+        def inner(*args, **kwargs):
+            return ("v", f(*args, **kwargs))
+
+        return inner
+
+    for name, f in list(vars(cls).items()):
+        if callable(f) and not name.startswith("_"):
+            setattr(cls, name, wrap(f))
+    return cls
+
+
+def around_dir(cls):
+    def wrap(f):
+        def inner(*args, **kwargs):
+            return ("d", f(*args, **kwargs))
+
+        return inner
+
+    for name in dir(cls):
+        f = getattr(cls, name)
+        if callable(f) and not name.startswith("_"):
+            setattr(cls, name, wrap(f))
+    return cls
+
+
+@around
+class A:
+    def one(self, n):
+        return n + 1
+
+
+@around_vars
+class B:
+    def one(self, n):
+        return n + 1
+
+
+@around_dir
+class C:
+    def one(self, n):
+        return n + 1
+
+
+def a(n):
+    return A().one(n)
+
+
+def b(n):
+    return B().one(n)
+
+
+def c(n):
+    return C().one(n)
+=== head m.py
+import inspect
+
+
+def around(cls):
+    def wrap(f):
+        def inner(*args, **kwargs):
+            return ("w", f(*args, **kwargs))
+
+        return inner
+
+    for name, f in inspect.getmembers(cls, inspect.isfunction):
+        if not name.startswith("_"):
+            setattr(cls, name, wrap(f))
+    return cls
+
+
+def around_vars(cls):
+    def wrap(f):
+        def inner(*args, **kwargs):
+            return ("v", f(*args, **kwargs))
+
+        return inner
+
+    for name, f in list(vars(cls).items()):
+        if callable(f) and not name.startswith("_"):
+            setattr(cls, name, wrap(f))
+    return cls
+
+
+def around_dir(cls):
+    def wrap(f):
+        def inner(*args, **kwargs):
+            return ("d", f(*args, **kwargs))
+
+        return inner
+
+    for name in dir(cls):
+        f = getattr(cls, name)
+        if callable(f) and not name.startswith("_"):
+            setattr(cls, name, wrap(f))
+    return cls
+
+
+@around
+class A:
+    def one(self, n):
+        return n + 2
+
+
+@around_vars
+class B:
+    def one(self, n):
+        return n + 2
+
+
+@around_dir
+class C:
+    def one(self, n):
+        return n + 2
+
+
+def a(n):
+    return A().one(n)
+
+
+def b(n):
+    return B().one(n)
+
+
+def c(n):
+    return C().one(n)
+=== expect
+m.a: output_changed
+m.b: output_changed
+m.c: output_changed
+m.A.one: output_changed
+m.B.one: output_changed
+m.C.one: output_changed

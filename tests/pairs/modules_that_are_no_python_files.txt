@@ -1,0 +1,54 @@
+Modules an `import` statement names in a package of the code that are none of its Python files (compiled ones, directories of other files) come from outside.
+=== base pack/__init__.py
+VERSION = 1
+=== base pack/sub/deep/words.py
+LONGEST = 12
+=== base m.py
+import pack._native
+import pack.data
+import pack.sub.deep.words
+
+
+def native(n):
+    return [n, pack._native.count(n)]
+
+
+def data(n):
+    return [n, pack.data.__path__[0]]
+
+
+def words(n):
+    return [n, pack.sub.deep.words.LONGEST]
+
+
+def missing(n):
+    return [n, pack.nothing]
+=== head pack/__init__.py
+VERSION = 1
+=== head pack/sub/deep/words.py
+LONGEST = 12
+=== head m.py
+import pack._native
+import pack.data
+import pack.sub.deep.words
+
+
+def native(n):
+    return [n + 1, pack._native.count(n)]
+
+
+def data(n):
+    return [n + 1, pack.data.__path__[0]]
+
+
+def words(n):
+    return [n + 1, pack.sub.deep.words.LONGEST]
+
+
+def missing(n):
+    return [n + 1, pack.nothing]
+=== expect
+m.native: output_changed
+m.data: output_changed
+m.words: output_changed
+m.missing: same_error

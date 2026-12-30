@@ -1,0 +1,69 @@
+`raise TypeError(...)` in a class with a base from outside is certain, whatever its text names.
+=== base m.py
+from framework import Table as Base
+
+
+class Meta(type):
+    def __new__(mcs, name, bases, attrs):
+        attrs["columns"] = [k for k in attrs if not k.startswith("_")]
+        return super().__new__(mcs, name, bases, attrs)
+
+
+class Table(Base, metaclass=Meta):
+    size = 3
+
+    def __init__(self, data=None, order=None):
+        if data is None:
+            raise TypeError("Argument data to Table is required")
+        self.data = data
+        self.order = order
+
+    def rows(self):
+        return len(self.data) + 1
+
+
+def rows(data):
+    return Table(data).rows()
+
+
+def empty():
+    try:
+        return Table()
+    except TypeError as e:
+        return str(e)
+=== head m.py
+from framework import Table as Base
+
+
+class Meta(type):
+    def __new__(mcs, name, bases, attrs):
+        attrs["columns"] = [k for k in attrs if not k.startswith("_")]
+        return super().__new__(mcs, name, bases, attrs)
+
+
+class Table(Base, metaclass=Meta):
+    size = 3
+
+    def __init__(self, data=None, order=None):
+        if data is None:
+            raise TypeError("Argument data to Table is required!")
+        self.data = data
+        self.order = order
+
+    def rows(self):
+        return len(self.data) + 2
+
+
+def rows(data):
+    return Table(data).rows()
+
+
+def empty():
+    try:
+        return Table()
+    except TypeError as e:
+        return str(e)
+=== expect
+m.rows: output_changed
+m.empty: output_changed
+m.Table.rows: output_changed

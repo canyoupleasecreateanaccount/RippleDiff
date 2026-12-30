@@ -116,6 +116,12 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
   - makes texts that match the regular expressions the code applies to an input, JSON texts inside lists and dicts, and the keys the code reads from `**kwargs` and from options a constructor keeps;
   - uses inputs that stand for any value also when every made-up one fails at the changed line in the same way.
 
+- Classes with a decorator from outside that writes the constructor (`@flax.struct.dataclass`, `@strawberry.type`), pydantic models with an unknown base, and generic models with the classes derived from them: their own methods run, on fields that are values from outside. Before, none of them did.
+
+- `inspect.getmembers` of classes and objects of the repository, so class decorators that wrap every method in a loop are followed.
+
+- What the standard library gives as a text (`json.dumps`, `time.strftime`, `platform.system`, `os.path.join`) is known to be a `str`, so `isinstance(x, bytes)` asks nothing.
+
 ### Changed
 
   - gives `None` to inputs and fields that the code compares with `None`, whatever their annotation says;
@@ -132,6 +138,10 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 ### Fixed
 
 - A change in the setter or the deleter of a property was "the same code" for functions that write or delete it (`box.side = 3`, `del box.side`), also in 0.9.0. They are run now, and `del` runs the deleter or the `__delete__` of a descriptor.
+
+- `raise TypeError("Argument data to Table is required")` in a class with a base outside the repository gave UNKNOWN, since the text names the class. The statement says it, so the error is certain.
+
+- `import shop._native` of a compiled module, or of a directory without Python files, was named as a likely error (`module 'shop' has no attribute '_native'`). Such modules are values from outside.
 
 - An annotation added to a property, a static or a class method, or below `functools.wraps`, `contextmanager` or `lru_cache` counted as changed code. Code outside that was given such a function was named as used differently.
 

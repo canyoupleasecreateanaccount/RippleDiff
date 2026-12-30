@@ -618,7 +618,7 @@ fn load_from(
     };
     // The two commits are analyzed at once, unless they are large enough
     // for the memory of two call graph analyses to matter.
-    let (before, after) = if largest <= PARALLEL_STATIC_BYTES {
+    let (mut before, mut after) = if largest <= PARALLEL_STATIC_BYTES {
         let (before, after) = at_once(
             || stage(&before_snap, Side::Before),
             || stage(&after_snap, Side::After),
@@ -629,6 +629,8 @@ fn load_from(
         let after = stage(&after_snap, Side::After)?;
         (before.finish(), after.finish())
     };
+    before.without_modules_of(&after);
+    after.without_modules_of(&before);
     Ok(Loaded {
         mode,
         requested_base_sha,

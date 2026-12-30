@@ -762,6 +762,13 @@ impl EnumIndex {
             all.extended(model.clone());
             rec.model = Some(Box::new(all));
         }
+        // What the body of a class derived from a model leaves open is with
+        // pydantic: its objects are made outside.
+        for rec in self.records.values_mut().filter(|r| r.model.is_none()) {
+            for b in (rec.bases.iter_mut()).filter(|b| *b == super::super::library::MODEL) {
+                BASES[0].clone_into(b);
+            }
+        }
     }
 }
 

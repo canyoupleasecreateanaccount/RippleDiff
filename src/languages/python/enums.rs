@@ -368,6 +368,11 @@ pub struct EnumIndex {
     /// their text binds.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub generated: BTreeMap<String, BTreeSet<String>>,
+    /// The modules that statements like `import shop._native` name in a
+    /// package of the analyzed code and that are none of its Python files:
+    /// compiled ones, those a build makes, and directories of other files.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub submodules: BTreeSet<String>,
     /// The functions the code puts on `logging.Logger`, by the name of the
     /// method (see `loggers`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3876,6 +3881,47 @@ fn has_inside(modules: &std::collections::BTreeSet<String>, name: &str) -> bool 
     (modules.range(inside.clone()..).next()).is_some_and(|m| m.starts_with(&inside))
 }
 
+/// What `EnumIndex::submodules` holds.
+fn outside_submodules(
+    modules: &BTreeMap<String, ParsedModule>,
+    known: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    use ruff_python_ast::statement_visitor::{StatementVisitor, walk_stmt};
+    struct Imported<'a> {
+        known: &'a BTreeSet<String>,
+        found: BTreeSet<String>,
+    }
+    impl<'a> StatementVisitor<'a> for Imported<'_> {
+        fn visit_stmt(&mut self, s: &'a Stmt) {
+            let Stmt::Import(i) = s else {
+                return walk_stmt(self, s);
+            };
+            for name in i.names.iter().map(|a| a.name.id.as_str()) {
+                let ends = name.match_indices('.').map(|(i, _)| i).chain([name.len()]);
+                let mut inside = false;
+                for part in ends.map(|end| &name[..end]) {
+                    let known = self.known.contains(part) || has_inside(self.known, part);
+                    if !known {
+                        if inside {
+                            self.found.insert(part.to_owned());
+                        }
+                        break;
+                    }
+                    inside = true;
+                }
+            }
+        }
+    }
+    let mut all = Imported {
+        known,
+        found: BTreeSet::new(),
+    };
+    for m in modules.values().filter(|m| m.text.contains("import ")) {
+        all.visit_body(&m.ast.body);
+    }
+    all.found
+}
+
 /// What `EnumIndex::star_sources` holds; `stars`: the modules with an
 /// `import *`, and what they import it from.
 fn star_sources(
@@ -4677,9 +4723,7 @@ impl EnumIndex {
                     .next()
                     .is_some_and(|(k, _)| k.starts_with(&format!("{c}.")))
             };
-            if let Some(effects::Decorated::Outside(names)) = done
-                && !makes_init
-            {
+            if let Some(effects::Decorated::Outside(names)) = done {
                 rec.opaque = None;
                 rec.class_decorators.clear();
                 rec.bases.extend(names.iter().cloned());
@@ -4711,10 +4755,9 @@ impl EnumIndex {
                     names.map(|n| set.names.extend(n)).is_some()
                 });
                 rec.set_by_decorators = known.then_some(set);
-            } else if !makes_init
-                && rest
-                    .iter()
-                    .all(|(name, _)| !name.starts_with('?') && name.contains('.') && !own(name))
+            } else if rest
+                .iter()
+                .all(|(name, _)| !name.starts_with('?') && name.contains('.') && !own(name))
             {
                 rec.opaque = None;
                 rec.class_decorators.clear();
@@ -5041,6 +5084,7 @@ impl EnumIndex {
                 index.generated.insert(name.clone(), bound);
             }
         }
+        index.submodules = outside_submodules(modules, &index.modules);
         index.flag_dicts.clear();
         index.class_makers.clear();
         for s in local_names {
@@ -6559,8 +6603,15 @@ impl EnumIndex {
     }
 
     /// Whether `full` is a name a generated module gives itself when it is
-    /// imported (`service_pb2.Request`), or one below it.
+    /// imported (`service_pb2.Request`), a module of the code's packages from
+    /// outside (`shop._native`), or a name below them.
     pub fn fills_itself(&self, full: &str) -> bool {
+        if !self.submodules.is_empty()
+            && (self.submodules.contains(full)
+                || (full.match_indices('.')).any(|(i, _)| self.submodules.contains(&full[..i])))
+        {
+            return true;
+        }
         !self.generated.is_empty()
             && full.match_indices('.').any(|(i, _)| {
                 let name = full[i + 1..].split('.').next().unwrap_or_default();
@@ -7025,6 +7076,7 @@ impl EnumIndex {
             registered: self.registered.clone(),
             abc_registered: self.abc_registered,
             generated: self.generated.clone(),
+            submodules: self.submodules.clone(),
             logger_methods: self.logger_methods.clone(),
             tried: HashMap::default(),
             in_branches: HashMap::default(),

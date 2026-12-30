@@ -169,8 +169,12 @@ fn other(b: &str, a: &str, depth: usize) -> bool {
                 _ => false,
             };
     }
-    let (Some(x), Some(y)) = (within(&b, "str("), within(&a, "str(")) else {
-        return false;
+    let (x, y) = match (within(&b, "str("), within(&a, "str(")) {
+        (Some(x), Some(y)) => (x, y),
+        // `x` and `f"{x}.txt"`.
+        (Some(text), None) => return adds_to(&text, &a),
+        (None, Some(text)) => return adds_to(&text, &b),
+        (None, None) => return false,
     };
     let (x, y) = (Pieces::of(&x), Pieces::of(&y));
     // The first place where they part, from either end: unlike there.
@@ -218,6 +222,14 @@ fn shifted(value: &str, sum: Option<String>) -> bool {
         _ => false,
     };
     same(l) && by(r) || same(r) && matches!(*op, "+" | "*") && by(l)
+}
+
+/// Whether the text of `pieces` is that of the outside value `of` alone,
+/// with more text around it.
+fn adds_to(pieces: &str, of: &str) -> bool {
+    let pieces = Pieces::of(pieces);
+    matches!(pieces.values.as_slice(), [v] if *v == format!("<external {of}>"))
+        && pieces.known.iter().any(|t| !t.is_empty())
 }
 
 /// A text of known texts and values between them, and of such texts.
@@ -823,6 +835,15 @@ mod tests {
             ("load()#1", "(<external load()#1> * 1)", false),
             ("load()#1", "(<external load()#1> * 0)", false),
             ("load()#1", "(<external other()#1> + 1)", false),
+            ("load()#1", "str(<external load()#1>, '!')", true),
+            ("str('a', <external load()#1>)", "load()#1", true),
+            ("load()#1", "str(<external load()#1>)", false),
+            ("load()#1", "str(<external other()#1>, '!')", false),
+            (
+                "load()#1",
+                "str(<external load()#1>, <external load()#1>)",
+                false,
+            ),
         ] {
             assert_eq!(surely_other(b, a), surely, "{b} / {a}");
         }

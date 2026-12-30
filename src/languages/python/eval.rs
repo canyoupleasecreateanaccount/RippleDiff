@@ -6405,6 +6405,22 @@ impl<'s> Interp<'s> {
         if let Some(v) = self.inherited_class_attr(c, attr) {
             return Ok(Some(v));
         }
+        // What `type` and `object` give every class.
+        if self.snap.enums().record_def(c).is_some() && self.outside_base(c).is_none() {
+            match attr {
+                "__dict__" => return self.class_dict(c, depth),
+                "__init_subclass__" | "__subclasshook__" => {
+                    let me = Value::Class(c.into());
+                    return Ok(Some(builtin_func_of(&format!("object.{attr}"), Some(me))));
+                }
+                "__weakref__" => {
+                    if let Some(v) = self.added_to_dict(c, attr, depth)? {
+                        return Ok(Some(v));
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(self.unknown(match &self.import_failed {
             Some(what) if self.snap.enums().record_def(c).is_some() => {
                 format!(
@@ -10030,7 +10046,9 @@ impl<'s> Interp<'s> {
     /// the class itself has none.
     fn doc_of_class(&mut self, class: &str) -> Option<Val> {
         let rec = self.snap.enums().record_def(class)?;
-        if rec.kind != super::enums::RecordKind::Plain || !rec.class_decorators.is_empty() {
+        if rec.kind != super::enums::RecordKind::Plain
+            || !(rec.class_decorators.is_empty() || rec.runs_decorators)
+        {
             return None;
         }
         let path = class.strip_prefix(&format!("{}.", rec.module))?;
@@ -14049,6 +14067,10 @@ impl<'s> Interp<'s> {
                             "re-raise outside an exception handler".into(),
                         ),
                     };
+                    // The statement says it, whatever the class it names has.
+                    if matches!(exc.as_str(), "TypeError" | "AttributeError") {
+                        self.lacking.insert(msg.clone());
+                    }
                     self.user_raise = msg_known.then(|| (exc.clone(), msg.clone(), obj));
                     self.code_raise = Some((exc.clone(), msg.clone()));
                     if self.handlers == 0 {
@@ -19346,6 +19368,15 @@ impl<'s> Interp<'s> {
                 made
             }
             Value::Func(func) if func.symbol.starts_with("<builtin>.logging.Logger.") => {
+                Ok(Some(Value::None))
+            }
+            // That of `object`, which does nothing.
+            Value::Func(func)
+                if func.symbol == "<builtin>.object.__init_subclass__"
+                    && func.bound.is_some()
+                    && args.is_empty()
+                    && kwargs.is_empty() =>
+            {
                 Ok(Some(Value::None))
             }
             // Every call runs the function, so there is nothing to clear.

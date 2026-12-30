@@ -1580,7 +1580,12 @@ impl<'s> Interp<'s> {
     }
 
     /// What Python itself puts into the `__dict__` of `class` as `name`.
-    fn added_to_dict(&mut self, class: &str, name: &str, depth: usize) -> R<Option<Value>> {
+    pub(super) fn added_to_dict(
+        &mut self,
+        class: &str,
+        name: &str,
+        depth: usize,
+    ) -> R<Option<Value>> {
         let snap = self.snap;
         let index = snap.enums();
         if index.class_binds(class, name) {
@@ -1841,6 +1846,108 @@ impl<'s> Interp<'s> {
         names.extend(own);
         names.extend(self.class_dict_names("object")?);
         Some(names.into_iter().collect())
+    }
+
+    /// `inspect.getmembers(object, predicate)` of a class or an object of the
+    /// analyzed code.
+    pub(super) fn members_call(
+        &mut self,
+        mut args: Vec<Value>,
+        mut kwargs: Vec<(String, Value)>,
+        depth: usize,
+    ) -> R<Val> {
+        // What the interpreter keeps in a class: no function, method or
+        // class.
+        const DATA: &[&str] = &[
+            "__abstractmethods__",
+            "__annotations__",
+            "__dict__",
+            "__doc__",
+            "__firstlineno__",
+            "__module__",
+            "__orig_bases__",
+            "__parameters__",
+            "__slots__",
+            "__static_attributes__",
+            "__type_params__",
+            "__weakref__",
+            "_abc_impl",
+        ];
+        for name in ["object", "predicate"].iter().skip(args.len()) {
+            let Some(at) = kwargs.iter().position(|(k, _)| k == name) else {
+                break;
+            };
+            args.push(kwargs.remove(at).1);
+        }
+        let names = match args.first() {
+            Some(v) if kwargs.is_empty() && args.len() < 3 => self.names_of(v),
+            _ => None,
+        };
+        let (Some(names), Some(of_object)) = (names, self.class_dict_names("object")) else {
+            let args: Vec<Val> = args.into_iter().map(Some).collect();
+            let kwargs: Vec<(String, Val)> =
+                (kwargs.into_iter()).map(|(k, v)| (k, Some(v))).collect();
+            return Ok(self.external_call("inspect.getmembers", &args, &kwargs));
+        };
+        let me = args[0].clone();
+        let test = args.get(1).filter(|p| !matches!(p, Value::None)).cloned();
+        let class = match &me {
+            Value::Class(c) => c.to_string(),
+            Value::Object(o) => o.class.clone(),
+            _ => return Ok(None),
+        };
+        let given = self.dict_names_along(&class).unwrap_or_default();
+        let made = |n: &String| match &me {
+            Value::Object(o) => o.get(n).is_some(),
+            _ => false,
+        };
+        // What tells functions, methods and classes from the rest.
+        let kinds = match &test {
+            Some(Value::Func(f)) => matches!(
+                f.symbol.strip_prefix("<builtin>.inspect."),
+                Some(
+                    "isfunction"
+                        | "ismethod"
+                        | "isclass"
+                        | "iscoroutinefunction"
+                        | "isgeneratorfunction"
+                        | "isasyncgenfunction"
+                )
+            ),
+            _ => false,
+        };
+        let mut found = Vec::new();
+        for n in &names {
+            let slot = of_object.contains(n) && !given.contains(n) && !made(n);
+            if kinds && n != "__class__" && (slot || DATA.contains(&n.as_str())) {
+                continue;
+            }
+            let v = match self.get_attribute(&me, n, depth) {
+                Ok(Some(Some(v))) => v,
+                Ok(Some(None)) => return Ok(None),
+                Err(Abort::Raise { exc, .. })
+                    if exc == "AttributeError" && matches!(me, Value::Object(_)) =>
+                {
+                    continue;
+                }
+                Ok(None) => {
+                    return Ok(self.unknown(format!(
+                        "inspect.getmembers(): the member {n} of {class} is not known"
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(test) = &test {
+                let said = self.call_value(test, vec![Some(v.clone())], Vec::new(), depth)?;
+                match self.truth_value(said)? {
+                    Some(yes) if yes.truthy() => {}
+                    Some(_) => continue,
+                    None => return Ok(None),
+                }
+            }
+            found.push(Value::tuple(vec![Value::str(n), v]));
+        }
+        Ok(Some(Value::list(found)))
     }
 }
 

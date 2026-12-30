@@ -118,6 +118,8 @@ escapes the characters CPython escapes.
 Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 `key=json.dumps`):
 
+- `inspect.getmembers` of a class or an object of the analyzed code, with
+  any test of the members.
 - `functools.reduce`.
 - `itertools`: `chain` (and `chain.from_iterable`), `islice`, `product`,
   `permutations`, `combinations`, `combinations_with_replacement`,
@@ -1374,7 +1376,7 @@ from outside.
 Any other model (`mode="wrap"` validators, `BaseSettings`, `RootModel`,
 generic models, `SQLModel`, hooks such as `__get_pydantic_core_schema__`,
 decorators or bases that are not known) is made outside the code: its
-fields are values from outside. What pydantic calls of it (validators) and
+fields are values from outside, and its own methods run on them. What pydantic calls of it (validators) and
 the text of its fields and options are compared between the versions, and a
 difference shows as a changed use of outside code.
 
@@ -1452,7 +1454,8 @@ external value too, an *outside text* named after how it was made
 (`<external str(<external requests.get('u')#1.status_code>, ' u')>`): the
 same text when made of the same pieces, however the code joins them
 (`"a " + str(x)`, `f"a {x}"`, `"a %s" % x`, `"a {}".format(x)`), a `str` for
-`isinstance()`, and different from a text made another way. Being a
+`isinstance()`, and different from a text made another way, also from the
+same one with more text around it. Being a
 `str`, it is never `None` and never equal to a number, a bool or a
 tuple, an attribute a `str` lacks raises `AttributeError`, and the `str`
 methods that make text of it and their arguments (`.strip()`,
@@ -1466,7 +1469,9 @@ on it and plain values, tuples or sets of them, or other external values
 (`<external (<external len(<external requests.get('u')#1>)> + 1)>`);
 so do `sep.join()` of such values and text (an outside text),
 `os.path` functions, `os.fspath()` and `re.escape()` of them, a plain
-slice of an outside text (another outside text), and the
+slice of an outside text (another outside text), what functions of the
+standard library that give a text give for them (`json.dumps`,
+`time.strftime`, `platform.system`, `html.escape`), and the
 `re` functions and pattern methods that match them (`re.match`,
 `search`, `fullmatch`, `findall`, `finditer`, `split`, `sub`, `subn`
 with a str replacement).
@@ -1787,8 +1792,9 @@ during iteration`.
 A class of the analyzed code can have a base class outside it
 (`class Panel(flask_admin.BaseView)`), also one a call outside gives
 (`declarative_base()`). A class decorator from outside
-(`@as_declarative()`, `@register_pytree_node_class`) counts as such a
-base: it may add to the class what a base does. Its objects are built and their
+(`@as_declarative()`, `@register_pytree_node_class`,
+`@flax.struct.dataclass`, `@strawberry.type`) counts as such a
+base: it may add to the class what a base does, a constructor too. Its objects are built and their
 own methods and attributes are simulated as usual. The base's
 constructor (`super().__init__(name)`, or the whole construction when the
 analyzed classes define no `__init__`) is a call outside: it does not

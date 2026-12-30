@@ -1,0 +1,108 @@
+Pydantic models with a base from outside, generic ones and classes derived from them: made outside, with their own methods run.
+=== base m.py
+from typing import Generic, Optional, TypeVar
+
+from outside import Mixin
+from pydantic import BaseModel
+from pydantic.generics import GenericModel
+
+
+class Base(BaseModel):
+    name: str = "x"
+
+    def label(self):
+        return self.name
+
+
+class Mixed(Base, Mixin):
+    size: int = 0
+
+    def total(self):
+        return self.size + 1
+
+
+T = TypeVar("T")
+
+
+class Answer(GenericModel, Generic[T], Base):
+    body: Optional[T] = None
+
+    def get(self):
+        return self.body
+
+
+class Text(Answer[str]):
+    def shown(self):
+        return f"{self.get()}"
+
+
+def mixed(n):
+    return Mixed(size=n).total()
+
+
+def label(n):
+    return Mixed(name=n).label()
+
+
+def text(n):
+    return Text(body=n).shown()
+
+
+def known(n):
+    return Base(name="a").label()
+=== head m.py
+from typing import Generic, Optional, TypeVar
+
+from outside import Mixin
+from pydantic import BaseModel
+from pydantic.generics import GenericModel
+
+
+class Base(BaseModel):
+    name: str = "x"
+
+    def label(self):
+        return self.name + "!"
+
+
+class Mixed(Base, Mixin):
+    size: int = 0
+
+    def total(self):
+        return self.size + 2
+
+
+T = TypeVar("T")
+
+
+class Answer(GenericModel, Generic[T], Base):
+    body: Optional[T] = None
+
+    def get(self):
+        return self.body
+
+
+class Text(Answer[str]):
+    def shown(self):
+        return f"{self.get()}?"
+
+
+def mixed(n):
+    return Mixed(size=n).total()
+
+
+def label(n):
+    return Mixed(name=n).label()
+
+
+def text(n):
+    return Text(body=n).shown()
+
+
+def known(n):
+    return Base(name="a").label()
+=== expect
+m.mixed: output_changed
+m.label: output_changed
+m.text: output_changed
+m.known: output_changed

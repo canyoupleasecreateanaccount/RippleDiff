@@ -1,0 +1,134 @@
+What functions of the standard library give as a text (`json.dumps`, `time.strftime`, `os.path.join`) is a `str`, and it is another text than the same one with more around it.
+=== base m.py
+import json
+import os
+import platform
+import time
+
+import click
+from outside import Base
+
+
+class Table(Base):
+    def __init__(self, data=None):
+        super().__init__()
+        if data is None:
+            raise TypeError("Argument data to {} is required".format(type(self).__name__))
+        self.data = data
+
+
+def make(data):
+    return Table(data).data
+
+
+def tries(data):
+    try:
+        t = Table(data)
+    except TypeError:
+        return "no data"
+    return t.data
+
+
+def config():
+    p = os.path.join(click.get_app_dir("x"), "config.yaml")
+    if isinstance(p, bytes):
+        raise TypeError("bytes")
+    if not isinstance(p, str):
+        raise TypeError("no text")
+    return p
+
+
+def either():
+    p = os.path.join(click.get_app_dir("x"), click.name())
+    if isinstance(p, bytes):
+        return 1
+    return 2
+
+
+def stamp():
+    p = time.strftime("%Y (%m")
+    if isinstance(p, bytes):
+        return 1
+    return 2
+
+
+def system():
+    p = platform.system().split("x")
+    if isinstance(p, str):
+        return 1
+    return 2
+
+
+def dumped(n):
+    p = json.dumps(click.x)
+    return (isinstance(p, (int, str)), isinstance(p, int))
+=== head m.py
+import json
+import os
+import platform
+import time
+
+import click
+from outside import Base
+
+
+class Table(Base):
+    def __init__(self, data=None):
+        super().__init__()
+        if data is None:
+            raise TypeError("Argument data to {} is required".format(type(self).__name__))
+        self.data = data
+
+
+def make(data):
+    return Table(data).data
+
+
+def tries(data):
+    try:
+        t = Table(data)
+    except TypeError:
+        return "no data!"
+    return t.data
+
+
+def config():
+    p = os.path.join(click.get_app_dir("x"), "config.yaml")
+    if isinstance(p, bytes):
+        raise TypeError("bytes")
+    if not isinstance(p, str):
+        raise TypeError("no text")
+    return p + "!"
+
+
+def either():
+    p = os.path.join(click.get_app_dir("x"), click.name())
+    if isinstance(p, bytes):
+        return 1
+    return 3
+
+
+def stamp():
+    p = time.strftime("%Y (%m")
+    if isinstance(p, bytes):
+        return 1
+    return 3
+
+
+def system():
+    p = platform.system().split("x")
+    if isinstance(p, str):
+        return 1
+    return 3
+
+
+def dumped(n):
+    p = json.dumps(click.x)
+    return (isinstance(p, (int, str)), isinstance(p, int), 1)
+=== expect
+m.tries: same output_changed
+m.config: output_changed
+m.either: same output_changed
+m.stamp: output_changed
+m.system: output_changed
+m.dumped: output_changed

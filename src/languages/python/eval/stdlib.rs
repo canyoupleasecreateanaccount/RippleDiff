@@ -36,6 +36,7 @@ pub const PURE_STDLIB_CALLS: &[&str] = &[
     "urllib.parse.quote_plus",
     "urllib.parse.unquote",
     "urllib.parse.unquote_plus",
+    "inspect.getmembers",
     "inspect.getmro",
     "inspect.isabstract",
     "inspect.isclass",
@@ -279,6 +280,7 @@ impl Interp<'_> {
             // `eval_str` makes text annotations into values; the values of
             // annotations are not known in either case.
             "inspect.signature" => &["eval_str", "follow_wrapped"],
+            "inspect.getmembers" => &["*"],
             _ => &[],
         };
         if !allowed.contains(&"*")
@@ -363,6 +365,9 @@ impl Interp<'_> {
         }
         if matches!(name, "inspect.signature" | "inspect.getfullargspec") {
             return self.signature_call(name, &args, &kwargs, depth);
+        }
+        if name == "inspect.getmembers" {
+            return self.members_call(args, kwargs, depth);
         }
         if let Some(pred) = name
             .strip_prefix("inspect.is")

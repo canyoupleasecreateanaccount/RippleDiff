@@ -3526,6 +3526,84 @@ pub fn is_external_text(v: &Value) -> bool {
         && ["str(", "repr(", "join(", "format(", "os.getenv("]
             .iter()
             .any(|p| label.starts_with(p))
+        || is_text_of_the_library(label)
+}
+
+/// Functions of the standard library that give a str whenever they give
+/// anything.
+const TEXT_FUNCTIONS: &[&str] = &[
+    "getpass.getuser",
+    "html.escape",
+    "html.unescape",
+    "inspect.getsource",
+    "json.dumps",
+    "os.getcwd",
+    "os.strerror",
+    "platform.machine",
+    "platform.node",
+    "platform.platform",
+    "platform.processor",
+    "platform.python_version",
+    "platform.release",
+    "platform.system",
+    "platform.version",
+    "pprint.pformat",
+    "secrets.token_hex",
+    "secrets.token_urlsafe",
+    "shlex.join",
+    "shlex.quote",
+    "socket.gethostname",
+    "textwrap.dedent",
+    "textwrap.fill",
+    "textwrap.indent",
+    "time.asctime",
+    "time.ctime",
+    "time.strftime",
+    "traceback.format_exc",
+    "urllib.parse.quote",
+    "urllib.parse.quote_plus",
+    "urllib.parse.unquote",
+    "urllib.parse.urlencode",
+];
+
+/// Whether `label` is what one call of such a function gave
+/// (`time.strftime('%Y')#1`), or `os.path.join` with a known text among the
+/// parts, which must all be of one kind.
+fn is_text_of_the_library(label: &str) -> bool {
+    let Some((function, rest)) = label.split_once('(') else {
+        return false;
+    };
+    let joined = function == "os.path.join";
+    if !joined && !TEXT_FUNCTIONS.contains(&function) {
+        return false;
+    }
+    let (mut depth, mut quote, mut escaped) = (1usize, None, false);
+    let (mut text, mut before) = (false, '(');
+    for (at, c) in rest.char_indices() {
+        match (quote, c) {
+            (Some(_), _) if escaped => escaped = false,
+            (Some(_), '\\') => escaped = true,
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => {
+                text |= depth == 1 && matches!(before, '(' | ' ' | ',');
+                quote = Some(c);
+            }
+            (None, '(' | '[' | '{') => depth += 1,
+            (None, ')' | ']' | '}') => {
+                depth -= 1;
+                if depth == 0 {
+                    let rest = &rest[at + 1..];
+                    let number = rest.strip_prefix('#').unwrap_or("0");
+                    return (rest.is_empty() || number.bytes().all(|b| b.is_ascii_digit()))
+                        && (!joined || text);
+                }
+            }
+            _ => {}
+        }
+        before = c;
+    }
+    false
 }
 
 /// An object whose class is not known: a synthesized input or an external

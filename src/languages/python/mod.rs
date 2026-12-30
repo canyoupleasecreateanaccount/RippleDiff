@@ -3643,7 +3643,8 @@ struct Traced {
 
 /// Where values go (see `PythonSnapshot::follow_values`).
 struct Followed {
-    /// What `graph` was linked with.
+    /// The calls the search added, and the functions given to calls.
+    found: Vec<Edge>,
     handed: HandedFound,
     links: Vec<(Id, LinkList)>,
     /// The hubs these links lead to.
@@ -3876,43 +3877,40 @@ impl PythonSnapshot {
     /// they are given to may call. The calls found become POSSIBLE calls of
     /// the graph; the writes it can follow are escapes no more.
     pub fn follow_values(&mut self, seeds: &[Id], max_nodes: usize, fits: &Fits<'_>) {
-        let Some(mut followed) = self.follow(seeds, max_nodes, fits, false) else {
+        let Some(mut followed) = self.follow(seeds, max_nodes, fits, None) else {
             return;
         };
         if (1..=MAX_STUCK).contains(&followed.stuck) {
-            // Two flows of a large snapshot at a time take too much memory:
-            // the first one is built again if it is needed.
-            const KEPT: usize = 200_000;
-            let first = followed.graph.is_some().then(|| {
-                let flow = std::mem::take(&mut self.flow);
-                let first = (flow, std::mem::take(&mut self.call_shapes));
-                let first = (first.0.nodes.len() <= KEPT).then_some(first);
-                self.link();
-                first
-            });
-            if let Some(all) = self.follow(seeds, max_nodes, fits, true) {
-                followed = all;
-            } else if let (Some(first), Some(graph)) = (first, &followed.graph) {
-                (self.flow, self.call_shapes) = first.unwrap_or_else(|| {
-                    self.flow = FlowGraph::default();
-                    self.call_shapes = CallShapes::default();
-                    self.flow_with(graph, &followed.handed)
-                });
+            if let Some(all) = self.follow(seeds, max_nodes, fits, Some(&followed)) {
+                followed = Followed {
+                    graph: all.graph.or(followed.graph),
+                    ..all
+                };
+            } else if self.flow.nodes.is_empty() {
+                // Two flows of a large snapshot at a time take too much
+                // memory: the first one is built again when it is needed.
+                let graph = followed.graph.as_ref().unwrap_or(&self.graph);
+                (self.flow, self.call_shapes) = self.flow_with(graph, &followed.handed);
             }
         }
         self.take_followed(followed);
     }
 
-    /// Looks for where the values of `seeds` go (see `follow_values`); for
-    /// `all` in searches with more states, None if they are not enough. The
+    /// Looks for where the values of `seeds` go (see `follow_values`). The
     /// flow is of the graph with the calls found then.
+    ///
+    /// After a `first` search that did not find all, one with more states,
+    /// which goes on with the calls found there: None if they are not
+    /// enough either, and the flow is empty then unless it is still that of
+    /// the first search.
     fn follow(
         &mut self,
         seeds: &[Id],
         max_nodes: usize,
         fits: &Fits<'_>,
-        all: bool,
+        first: Option<&Followed>,
     ) -> Option<Followed> {
+        let all = first.is_some();
         let parts = Parts {
             modules: &self.modules,
             scopes: &self.scopes,
@@ -3928,17 +3926,23 @@ impl PythonSnapshot {
             ..Writes::default()
         };
         let mut asked = crate::fast::HashSet::default();
-        let mut handed = AskedHanded::default();
-        let mut found: Vec<Edge> = Vec::new();
+        let mut handed = AskedHanded {
+            found: first.map(|f| f.handed.clone()).unwrap_or_default(),
+            ..AskedHanded::default()
+        };
+        let mut found: Vec<Edge> = first.map(|f| f.found.clone()).unwrap_or_default();
         let mut graph: Option<SnapshotGraph> = None;
         for _ in 0..MAX_REBUILDS {
             let search = (parts, &mut aliases);
             let known = handed.found.len();
             let state = (&mut writes, &mut asked, &mut handed);
-            let more = self.calls_along(seeds, max_nodes, fits, search, state);
+            let mut more = self.calls_along(seeds, max_nodes, fits, search, state);
             if writes.gave_up {
-                return None;
+                break;
             }
+            let call = |e: &Edge| Some((e.callsite.as_ref()?.id.clone(), e.to.clone()));
+            let had: crate::fast::HashSet<_> = found.iter().map(call).collect();
+            more.retain(|e| !had.contains(&call(e)));
             if more.is_empty() && handed.found.len() == known {
                 break;
             }
@@ -3953,6 +3957,17 @@ impl PythonSnapshot {
             (self.flow, self.call_shapes) = self.flow_with(&with_calls, &handed.found);
             graph = Some(with_calls);
         }
+        // What is left of a search that failed after it built another flow.
+        let failed = |snapshot: &mut Self, rebuilt: bool| {
+            if rebuilt {
+                snapshot.flow = FlowGraph::default();
+                snapshot.call_shapes = CallShapes::default();
+            }
+            None
+        };
+        if writes.gave_up {
+            return failed(self, graph.is_some());
+        }
         let (links, lost, stuck) = followed_writes(
             &self.flow,
             seeds,
@@ -3961,7 +3976,7 @@ impl PythonSnapshot {
             &mut writes,
         );
         if all && stuck > 0 {
-            return None;
+            return failed(self, graph.is_some());
         }
         Some(Followed {
             hubs: writes.hubs(links.iter().map(|(_, l)| l)),
@@ -3969,6 +3984,7 @@ impl PythonSnapshot {
             lost,
             stuck,
             graph,
+            found,
             handed: handed.found,
             calls_missing: aliases
                 .map(|a| a.callers_lost.into_iter().map(Id::from).collect())
@@ -5306,7 +5322,7 @@ fn build_flow(
             slots.entry(call.clone()).or_default().insert(slot.clone());
         }
     }
-    let mut linked: BTreeSet<Id> = BTreeSet::new();
+    let mut linked: crate::fast::HashSet<Id> = crate::fast::HashSet::default();
     let mut new_links = Vec::new();
     let symbol_of: HashMap<&str, String> = callables
         .iter()
@@ -6047,7 +6063,7 @@ const MAX_PARAM_WRITE_BACK: usize = 20_000;
 /// with its write.
 fn free_kept_escapes(
     g: &mut FlowGraph,
-    linked: &std::collections::BTreeSet<Id>,
+    linked: &crate::fast::HashSet<Id>,
     param_keeps: &HashMap<Id, (Option<std::collections::BTreeSet<Id>>, bool)>,
     kept_escapes: &[(Id, Id, std::collections::BTreeSet<Id>)],
 ) -> Vec<(Id, Id)> {
@@ -8516,7 +8532,7 @@ fn lambda_links(
     g: &mut FlowGraph,
     handed: &Handed,
     slots: &HashMap<Id, Slots>,
-    linked: &std::collections::BTreeSet<Id>,
+    linked: &crate::fast::HashSet<Id>,
     (modules, graph, infos): (
         &BTreeMap<String, ParsedModule>,
         &SnapshotGraph,
@@ -8688,6 +8704,7 @@ fn lambda_targets(
     }
     // Lambdas of the code of modules, by scope.
     let mut outside: HashMap<&str, Vec<ModuleLambda>> = HashMap::default();
+    let mut calls_in = None;
     for (scope, call) in calls {
         let given = slots[call]
             .into_iter()
@@ -8702,9 +8719,13 @@ fn lambda_targets(
             }
             continue;
         }
-        let found = outside
-            .entry(scope)
-            .or_insert_with(|| module_lambdas(scope, modules, graph));
+        let found = outside.entry(scope).or_insert_with(|| {
+            module_lambdas(
+                scope,
+                modules,
+                calls_in.get_or_insert_with(|| calls_by_path(graph)),
+            )
+        });
         for l in found.iter().filter(|l| fits(call, &l.params)) {
             for s in given.clone() {
                 for name in bound_params(&l.params, s, 0) {
@@ -8730,11 +8751,23 @@ struct ModuleLambda {
     calls: Vec<(Id, Id, crate::fast::HashSet<Id>)>,
 }
 
+/// Where the calls of each file are, and what they call.
+fn calls_by_path(graph: &SnapshotGraph) -> HashMap<&str, Vec<(&Span, &str)>> {
+    let mut out: HashMap<&str, Vec<(&Span, &str)>> = HashMap::default();
+    for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
+        if let Some(at) = e.callsite.as_ref().and_then(|c| c.source.as_ref()) {
+            let calls = out.entry(at.path.as_str()).or_default();
+            calls.push((at, e.to.as_str()));
+        }
+    }
+    out
+}
+
 /// The lambdas with parameters of a module's or a class's own code.
 fn module_lambdas(
     scope: &str,
     modules: &BTreeMap<String, ParsedModule>,
-    graph: &SnapshotGraph,
+    calls: &HashMap<&str, Vec<(&Span, &str)>>,
 ) -> Vec<ModuleLambda> {
     use flow::ParamKind::{KeywordOnly, Positional, VarArgs, VarKwargs};
     use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
@@ -8779,22 +8812,14 @@ fn module_lambdas(
             walk_expr(self, e);
         }
     }
-    let module = modules.iter().filter(|(m, _)| {
-        scope
-            .strip_prefix(m.as_str())
-            .is_some_and(|r| r.is_empty() || r.starts_with('.'))
-    });
-    let Some((_, module)) = module.max_by_key(|(m, _)| m.len()) else {
+    let mut names = std::iter::successors(Some(scope), |s| s.rsplit_once('.').map(|(s, _)| s));
+    let Some(module) = names.find_map(|m| modules.get(m)) else {
         return Vec::new();
     };
     let mut callees: HashMap<(u64, u64, u64, u64), Vec<&str>> = HashMap::default();
     let key = |s: &Span| (s.start_line, s.start_column, s.end_line, s.end_column);
-    for e in graph.edges.iter().filter(|e| e.kind == EdgeKind::Calls) {
-        if let Some(s) = e.callsite.as_ref().and_then(|c| c.source.as_ref())
-            && s.path == module.path
-        {
-            callees.entry(key(s)).or_default().push(&e.to);
-        }
+    for (at, to) in calls.get(module.path.as_str()).into_iter().flatten() {
+        callees.entry(key(at)).or_default().push(to);
     }
     let mut lambdas = Lambdas::default();
     for s in &module.ast.body {
@@ -8856,7 +8881,7 @@ fn handed_links(
     handed: &Handed,
     uses: &GlobalUses,
     infos: &HashMap<Id, FnInfo>,
-    (slots, linked): (&HashMap<Id, Slots>, &std::collections::BTreeSet<Id>),
+    (slots, linked): (&HashMap<Id, Slots>, &crate::fast::HashSet<Id>),
     attr_args: &mut BTreeMap<(Id, Id), (flow::ArgObject, Id)>,
     (modules, callables, graph, enums): (
         &BTreeMap<String, ParsedModule>,
@@ -9085,6 +9110,7 @@ fn handed_links(
 /// (`locals()`). Writes that cannot be followed stay escapes.
 fn nonlocal_links(g: &mut FlowGraph, uses: &GlobalUses) {
     let mut new_links = Vec::new();
+    let nested = Nested::of(uses);
     for (symbol, enclosing, writes) in &uses.nonlocal_writes {
         for (name, node) in writes {
             // The function that binds the name: the nearest one it is
@@ -9092,7 +9118,7 @@ fn nonlocal_links(g: &mut FlowGraph, uses: &GlobalUses) {
             let owner = enclosing
                 .iter()
                 .position(|e| uses.locals.get(e).is_some_and(|l| l.contains(name)));
-            let readers = owner.and_then(|i| nonlocal_readers(uses, &enclosing[i], name));
+            let readers = owner.and_then(|i| nonlocal_readers(uses, &nested, &enclosing[i], name));
             let Some(readers) = readers else {
                 g.escape(node.clone(), WriteGap::Enclosing);
                 g.incomplete
@@ -9119,26 +9145,59 @@ fn nonlocal_links(g: &mut FlowGraph, uses: &GlobalUses) {
     g.links.extend(new_links);
 }
 
+/// What `GlobalUses` has of the functions some code nested in them writes
+/// names of, by these functions: a large snapshot has tens of thousands.
+#[derive(Default)]
+struct Nested<'u> {
+    /// `GlobalUses::closure_reads` of the function and of those nested in it.
+    closure_reads: HashMap<&'u str, Vec<(&'u str, &'u Vec<flow::GlobalRead>)>>,
+    /// Places in `GlobalUses::reads`: those of the function and of those
+    /// nested in it.
+    reads: HashMap<&'u str, Vec<usize>>,
+}
+
+impl<'u> Nested<'u> {
+    fn of(uses: &'u GlobalUses) -> Nested<'u> {
+        let mut out = Nested::default();
+        if uses.nonlocal_writes.is_empty() {
+            return out;
+        }
+        for (f, reads) in &uses.closure_reads {
+            let around = std::iter::successors(Some(f.as_str()), |f| Some(f.rsplit_once('.')?.0));
+            for owner in around.filter(|f| uses.nonlocal_names.contains_key(*f)) {
+                let of = out.closure_reads.entry(owner).or_default();
+                of.push((f.as_str(), reads));
+            }
+        }
+        for (i, (f, _, enclosing, _)) in uses.reads.iter().enumerate() {
+            let own = f.split('#').next().unwrap_or(f);
+            let around = std::iter::once(own).chain(enclosing.iter().map(Id::as_str));
+            for owner in around.filter(|f| uses.nonlocal_names.contains_key(*f)) {
+                out.reads.entry(owner).or_default().push(i);
+            }
+        }
+        out
+    }
+}
+
 /// The reads of `name`, local to function `owner`, in it and in the
 /// functions nested there; `None` when some read is not known.
 fn nonlocal_readers<'u>(
     uses: &'u GlobalUses,
+    nested: &Nested<'u>,
     owner: &str,
     name: &str,
 ) -> Option<Vec<&'u flow::GlobalRead>> {
     let offsets = uses.nonlocal_names.get(owner)?.get(name)?;
-    let nested = format!("{owner}.");
     let mut readers: Vec<&flow::GlobalRead> = Vec::new();
-    for (f, reads) in &uses.closure_reads {
-        let local = uses
-            .locals
-            .get(f.as_str())
-            .is_some_and(|l| l.contains(name));
-        if (f == owner && local) || (f.starts_with(&nested) && !local) {
+    for (f, reads) in nested.closure_reads.get(owner).into_iter().flatten() {
+        let local = uses.locals.get(*f).is_some_and(|l| l.contains(name));
+        if (*f == owner) == local {
             readers.extend(reads.iter().filter(|r| r.name == name));
         }
     }
-    for (f, _, enclosing, reads) in &uses.reads {
+    for i in nested.reads.get(owner).into_iter().flatten() {
+        let (f, _, enclosing, reads) = &uses.reads[*i];
         let base = f.split('#').next().unwrap_or(f);
         if base == owner
             && reads

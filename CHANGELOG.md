@@ -144,7 +144,7 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 - A report is the same on every machine and with any number of threads. What Explore may do for one function was a share of the time, so a busy machine ran fewer cases of large functions; now it is a number of steps, more of them for a changed function and its direct callers. `--explore-seconds` still sets how much Explore does in all (about that many seconds on one thread), and Explore ends after twice that time whatever is left.
 
-- Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
+- Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, what importing a module runs in repositories with thousands of modules, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
 
 ### Fixed
 

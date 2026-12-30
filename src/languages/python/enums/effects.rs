@@ -1037,7 +1037,9 @@ struct Run {
 struct Runner<'a, 'p> {
     program: &'p Program<'a>,
     aliases: &'p BTreeMap<&'a String, BTreeMap<String, String>>,
-    modules: &'p BTreeSet<String>,
+    modules: HashSet<&'p str>,
+    /// The first parts of the names of the modules.
+    roots: HashSet<&'p str>,
     /// Parts of the longest module name.
     deepest: usize,
 }
@@ -1091,10 +1093,15 @@ impl Runner<'_, '_> {
             .flat_map(|p| p.split('.').map(str::to_owned))
             .collect();
         for _ in 0..8 {
-            let at = (1..parts.len().min(self.deepest + 1))
-                .rev()
-                .find(|n| self.modules.contains(&parts[..*n].join(".")))?;
-            let module = parts[..at].join(".");
+            let mut module = parts[..self.deepest.min(parts.len().saturating_sub(1))].join(".");
+            let mut at = self.deepest.min(parts.len().saturating_sub(1));
+            while at > 0 && !self.modules.contains(module.as_str()) {
+                at -= 1;
+                module.truncate(module.rfind('.').unwrap_or(0));
+            }
+            if at == 0 {
+                return None;
+            }
             let full = format!("{module}.{}", parts[at]);
             let rest = parts[at + 1..].to_vec();
             if let Some(f) = self.program.functions.get(&full) {
@@ -1495,10 +1502,7 @@ impl Runner<'_, '_> {
 
     /// Whether `path` is of the analyzed code.
     fn inside(&self, path: &str) -> bool {
-        let first = path.split('.').next().unwrap_or(path);
-        self.modules
-            .iter()
-            .any(|m| m.split('.').next() == Some(first))
+        self.roots.contains(path.split('.').next().unwrap_or(path))
     }
 
     /// Follows what the import of module `m` runs into `out`.
@@ -2024,7 +2028,8 @@ pub(super) fn effects<'a>(
     let runner = Runner {
         program: &program,
         aliases,
-        modules: names,
+        modules: names.iter().map(String::as_str).collect(),
+        roots: names.iter().filter_map(|m| m.split('.').next()).collect(),
         deepest: names
             .iter()
             .map(|m| m.split('.').count())

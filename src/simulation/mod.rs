@@ -2465,6 +2465,40 @@ fn left_in_modules(
         })
 }
 
+/// What a run left at `place` (`app.loader.configs['name']`), an attribute or
+/// an item the other version set in a value from outside: with the answers of
+/// this case its import fails, and something else stands for `app.loader`,
+/// which this run has.
+fn held_at(state: &funcs::State, place: &str) -> Option<Value> {
+    let goes_on = |rest: &str| rest.is_empty() || rest.starts_with(['.', '[']);
+    let (name, v) = (state.iter())
+        .filter(|(n, _)| place.strip_prefix(n.as_str()).is_some_and(goes_on))
+        .max_by_key(|(n, _)| n.len())?;
+    let (mut v, mut rest) = (v.clone()?, &place[name.len()..]);
+    while !rest.is_empty() {
+        (v, rest) = match (&v, rest.strip_prefix('.')) {
+            (Value::Object(o), Some(attr))
+                if !crate::languages::python::value::is_external(&o.class) =>
+            {
+                let end = attr.find(['.', '[']).unwrap_or(attr.len());
+                (o.get(&attr[..end])?, &attr[end..])
+            }
+            (Value::Dict(d), None) => (d.quiet().iter())
+                .filter_map(|(k, v)| {
+                    let rest = rest.strip_prefix(&format!("[{k}]"))?;
+                    goes_on(rest).then(|| (v.clone(), rest))
+                })
+                .next()?,
+            (Value::List(l), None) => {
+                let (at, rest) = rest.strip_prefix('[')?.split_once(']')?;
+                (l.quiet().get(at.parse::<usize>().ok()?)?.clone(), rest)
+            }
+            _ => return None,
+        };
+    }
+    Some(v)
+}
+
 /// Whether `v`, which a run left in the module-level name or class attribute
 /// `name`, is what it holds once the names the run read are computed.
 fn left_by_import(state: &funcs::State, env: &dyn SimEnv, name: &str, v: &Value) -> bool {
@@ -2912,7 +2946,10 @@ fn paired(
         for place in places {
             let (vb, va) = match (b.outside_sets.get(place), a.outside_sets.get(place)) {
                 (Some(None), _) | (_, Some(None)) => continue,
-                (vb, va) => (vb.cloned().flatten(), va.cloned().flatten()),
+                (vb, va) => (
+                    vb.map_or_else(|| held_at(states.0, place), Clone::clone),
+                    va.map_or_else(|| held_at(states.1, place), Clone::clone),
+                ),
             };
             if let (Some(vb), Some(va)) = (&vb, &va) {
                 let known = |v: &Value| Some((CellStatus::Value, Some(v.clone())));

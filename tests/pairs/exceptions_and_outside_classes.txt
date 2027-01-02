@@ -1,0 +1,111 @@
+Exceptions of Python and of the code are no instances of classes outside it,
+but for those a class of their own name there may stand for.
+=== base m.py
+import requests
+import websockets
+from compat import TimeoutError as TE
+
+
+def pick(a: dict):
+    try:
+        return a["x"] + 1
+    except websockets.ConnectionClosed as e:
+        return e.code
+    except KeyError:
+        return 2
+
+
+def pick2(a: dict):
+    try:
+        return a["x"] + 1
+    except Exception as e:
+        if isinstance(e, websockets.ConnectionClosed):
+            return e.rcvd
+        return 2
+
+
+def pick3(a: dict):
+    try:
+        return requests.get(a["x"])
+    except Exception as e:
+        if isinstance(e, websockets.ConnectionClosed):
+            return e.rcvd
+        if isinstance(e, requests.HTTPError):
+            return 7
+        return 2
+
+
+def pick4(a: str):
+    try:
+        raise TimeoutError(a)
+    except Exception as e:
+        if isinstance(e, TE):
+            return 5
+        return 2
+
+
+def pick5(a: int):
+    e = ValueError(a)
+    return isinstance(e, websockets.ConnectionClosed)
+
+
+def pick6(a: int):
+    return isinstance([a], websockets.ConnectionClosed), isinstance(a, websockets.Thing)
+=== head m.py
+import requests
+import websockets
+from compat import TimeoutError as TE
+
+
+def pick(a: dict):
+    try:
+        return a["x"] + 1
+    except websockets.ConnectionClosed as e:
+        return e.code
+    except KeyError:
+        return 3
+
+
+def pick2(a: dict):
+    try:
+        return a["x"] + 1
+    except Exception as e:
+        if isinstance(e, websockets.ConnectionClosed):
+            return e.rcvd
+        return 3
+
+
+def pick3(a: dict):
+    try:
+        return requests.get(a["x"])
+    except Exception as e:
+        if isinstance(e, websockets.ConnectionClosed):
+            return e.rcvd
+        if isinstance(e, requests.HTTPError):
+            return 7
+        return 3
+
+
+def pick4(a: str):
+    try:
+        raise TimeoutError(a)
+    except Exception as e:
+        if isinstance(e, TE):
+            return 5
+        return 3
+
+
+def pick5(a: int):
+    e = ValueError(a)
+    return not isinstance(e, websockets.ConnectionClosed)
+
+
+def pick6(a: int):
+    return not isinstance([a], websockets.ConnectionClosed), isinstance(a, websockets.Thing)
+=== expect
+m.pick: same output_changed
+m.pick2: same output_changed
+m.pick3: same output_changed
+m.pick4: same output_changed
+m.pick5: output_changed
+m.pick6: output_changed

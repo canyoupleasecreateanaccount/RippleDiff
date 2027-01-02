@@ -270,6 +270,16 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 - A call of a method that the value does not have (`None.split(load(x))`, `cart.old_total(load(x))`) raises `AttributeError` before the arguments are evaluated, as in Python. An error in the arguments, or a value that is not known in them, took its place.
 
+- Functions that failed on every input, and no longer do: methods of pydantic models with a constructor of their own (`def __init__(self, **kwargs): ...; super().__init__(**kwargs)`), 33 functions of one pull request; functions nested in another that use a name it binds further down (`server = Server(handler)` after `def handler`); functions and classes with type parameters (`def first[T](x: T)`, which ended in `NameError: name 'T' is not defined`); code that parses the text of a file (`json.loads(path.read_text())`, files of JSON lines, bytes). When an attribute other code sets gets a value and the cases then fail for another reason, those are shown, not the ones that stop at the missing attribute.
+
+- An exception is no instance of a class from outside that is not among its bases: `isinstance(e, HTTPError)` for a `ValueError` was a question, asked in one version only when the change added the check. `e.with_traceback(tb)` and `e.add_note(text)` do what they do in Python, and `data.keys()` compares with keys from outside.
+
+- A stand-in for an object of a module that only one version sets (`settings.cache = make()`) was compared with the real object of the other version and shown as a changed state.
+
+- `import regex` in a file that also imports `modules.regex` means the library, not the file next to it: it was taken for the file, and its names were "missing".
+
+- `strftime` knows all directives of the C locale (`%W`, `%U`, `%V`, `%G`, `%c`, `%x`, `%X`, `%F`, `%T`, `%-d` and so on), and `ctime()` has a value. Code that wrote a date in another form was UNKNOWN.
+
 ## 0.9.0
 
 Reports say more and leave less open: twice as many are complete, and the share of cases without an answer fell from a quarter to a fifteenth. In short:

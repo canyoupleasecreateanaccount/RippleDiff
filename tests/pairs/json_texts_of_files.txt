@@ -1,0 +1,86 @@
+Texts of files the code parses: JSON with the keys that are read from it, also
+where another function reads them, and a line for each item.
+=== base m.py
+import json
+from pathlib import Path
+
+CONFIG = Path("c.json")
+
+
+def load():
+    return json.loads(CONFIG.read_text())
+
+
+def vaults(name: str):
+    config = load()
+    found = config.get("vaults")
+    if name in found:
+        return found[name]
+    return 1
+
+
+def direct(path: Path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data["size"] + 1
+
+
+def lines(path: Path):
+    out = []
+    for line in path.read_text().splitlines():
+        out.append(json.loads(line)["id"])
+    return out
+
+
+def given(text: str):
+    data = json.loads(text)
+    return data["size"] + 1
+
+
+def raw(text: bytes):
+    data = json.loads(text.decode())
+    return data["size"]
+=== head m.py
+import json
+from pathlib import Path
+
+CONFIG = Path("c.json")
+
+
+def load():
+    return json.loads(CONFIG.read_text())
+
+
+def vaults(name: str):
+    config = load()
+    found = config.get("vaults")
+    if name in found:
+        return found[name]
+    return 2
+
+
+def direct(path: Path):
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data["size"] + 2
+
+
+def lines(path: Path):
+    out = []
+    for line in path.read_text().splitlines():
+        out.append(json.loads(line)["id"])
+    return out[1:]
+
+
+def given(text: str):
+    data = json.loads(text)
+    return data["size"] + 2
+
+
+def raw(text: bytes):
+    data = json.loads(text.decode())
+    return data["size"], 1
+=== expect
+m.direct: same_error output_changed
+m.lines: same_error output_changed
+m.given: same_error output_changed
+m.raw: same_error output_changed
+m.vaults: same_error output_changed

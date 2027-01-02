@@ -1,0 +1,42 @@
+With a value for the attribute another method sets, the cases fail later and
+for another reason: those are shown, not the ones that stop at the attribute.
+=== base m.py
+import lib
+
+
+class Scanner:
+    def __init__(self, args: lib.Args):
+        self.ecu: lib.Ecu
+        self.args = args
+
+    def setup(self):
+        self.ecu = lib.load(self.args)(3)
+
+
+class Ping(Scanner):
+    def main(self, level: int):
+        answer = self.ecu.open(level)
+        if level < 100:
+            raise ValueError("level")
+        return answer
+=== head m.py
+import lib
+
+
+class Scanner:
+    def __init__(self, args: lib.Args):
+        self.ecu: lib.Ecu
+        self.args = args
+
+    def setup(self):
+        self.ecu = lib.load(self.args)(3)
+
+
+class Ping(Scanner):
+    def main(self, level: int):
+        answer = self.ecu.open(level)
+        if level < 100:
+            raise KeyError("level")
+        return answer
+=== expect
+m.Ping.main: same error_changed

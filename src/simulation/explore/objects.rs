@@ -2,6 +2,7 @@
 //! their constructors, so that what it sets differently shows.
 
 use super::*;
+use crate::languages::python::library;
 use crate::languages::python::value::NewVal;
 
 /// Most classes inside one another built for an input.
@@ -402,6 +403,15 @@ struct HandedOn<'e> {
     read: bool,
 }
 
+/// The constructor another one hands its `**kwargs` to, and how.
+struct Handed {
+    symbol: String,
+    /// See [`HandedOn`].
+    first: usize,
+    named: Vec<String>,
+    read: bool,
+}
+
 /// The constructor `def` (`symbol`, run for an object of `class`) hands its
 /// `**kwargs` to: `super().__init__(*args, **kwargs)` or
 /// `Base.__init__(self, **kwargs)`.
@@ -411,6 +421,52 @@ fn handed_on<'e>(
     symbol: &str,
     def: &'e StmtFunctionDef,
 ) -> Option<HandedOn<'e>> {
+    let to = handed_to(env, class, symbol, def)?;
+    let (def, _, _) = env.function(&to.symbol)?;
+    Some(HandedOn {
+        module: env.module_of(&to.symbol).unwrap_or_default().to_owned(),
+        symbol: to.symbol,
+        def,
+        first: to.first,
+        named: to.named,
+        read: to.read,
+    })
+}
+
+/// Whether the constructor of the model `class` only takes fields and hands
+/// them to the one of pydantic: `def __init__(self, **data)` with
+/// `super().__init__(**data)`, or with some of the fields by name.
+pub(super) fn hands_fields_on(
+    env: &dyn SimEnv,
+    class: &str,
+    is_field: &dyn Fn(&str) -> bool,
+) -> bool {
+    let Some((mut symbol, _)) = env.enums().find_method(class, "__init__") else {
+        return false;
+    };
+    for _ in 0..HANDS {
+        if symbol == library::MODEL_INIT {
+            return true;
+        }
+        let Some((def, _, _)) = env.function(&symbol) else {
+            return false;
+        };
+        let p = &def.parameters;
+        let fields = (p.args.iter().skip(1))
+            .chain(&p.kwonlyargs)
+            .all(|x| x.default.is_some() || is_field(x.parameter.name.id.as_str()));
+        if !p.posonlyargs.is_empty() || !fields {
+            return false;
+        }
+        match handed_to(env, class, &symbol, def) {
+            Some(to) => symbol = to.symbol,
+            None => return false,
+        }
+    }
+    false
+}
+
+fn handed_to(env: &dyn SimEnv, class: &str, symbol: &str, def: &StmtFunctionDef) -> Option<Handed> {
     let p = &def.parameters;
     let mut on = HandingOn {
         kwargs: p.kwarg.as_deref()?.name.id.as_str(),
@@ -464,11 +520,8 @@ fn handed_on<'e>(
         .filter_map(|k| Some(k.arg.as_ref()?.id.to_string()))
         .collect();
     let (symbol, _) = enums.find_method(&next, "__init__")?;
-    let (def, _, _) = env.function(&symbol)?;
-    Some(HandedOn {
-        module: env.module_of(&symbol).unwrap_or_default().to_owned(),
+    Some(Handed {
         symbol,
-        def,
         first,
         named,
         read: on.read,

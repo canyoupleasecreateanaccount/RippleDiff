@@ -578,6 +578,10 @@ impl<'a> Side<'a> {
         if rest.and_then(|r| r.strip_suffix(".py")) == Some(top) {
             return false;
         }
+        // `import regex` next to `import modules.regex`: a library.
+        if rest.is_some() && self.names_by_path(import.file, &format!("/{dir}/{top}")) {
+            return false;
+        }
         let around: Vec<&str> = dir
             .match_indices('/')
             .map(|(at, _)| &dir[..at])
@@ -601,6 +605,22 @@ impl<'a> Side<'a> {
             || self
                 .text(import.file)
                 .is_some_and(|text| text.contains("sys.path"))
+    }
+
+    /// Whether the file `file` imports the module at `path` by more of its
+    /// path than its name.
+    fn names_by_path(&self, file: usize, path: &str) -> bool {
+        let first = self.imports.partition_point(|i| i.file < file);
+        let of_file = self.imports[first..].iter().take_while(|i| i.file == file);
+        let longer = |module: &str, name: &str| {
+            let module = module.replace('.', "/");
+            let full = joined(&module, name);
+            full.contains('/') && path.ends_with(&format!("/{}", full.trim_end_matches('/')))
+        };
+        of_file.filter(|i| i.level == 0).any(|i| {
+            i.module.contains('.') && longer(&i.module, "")
+                || (i.names.iter()).any(|n| longer(&i.module, n))
+        })
     }
 
     fn relative(&self, at: usize, import: &Import) -> Option<Relative<'a>> {
@@ -1360,6 +1380,26 @@ mod tests {
         ]);
         assert_eq!(l.symbol("app.gen.words.w"), "app.gen.words.w");
         assert_eq!(l.message(), None);
+    }
+
+    #[test]
+    fn a_file_that_imports_both_means_a_library_by_the_bare_name() {
+        let files = |rename: &'static str| {
+            [
+                ("app/main.py", "import modules.rename\n"),
+                ("app/modules/regex.py", "mark = 1\n"),
+                ("app/modules/rename.py", rename),
+            ]
+        };
+        for rename in [
+            "import regex\nimport modules.regex as marks\n",
+            "import regex\nfrom modules import regex as marks\n",
+        ] {
+            let l = layout(&files(rename));
+            assert_eq!(staged(&l, "app/modules/regex.py"), "modules/regex.py");
+        }
+        let l = layout(&files("import regex\n"));
+        assert_eq!(staged(&l, "app/modules/regex.py"), "regex.py");
     }
 
     #[test]

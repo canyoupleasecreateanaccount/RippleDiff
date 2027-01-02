@@ -1,0 +1,84 @@
+A model whose own constructor hands its `**kwargs` to pydantic is made with values for its fields.
+=== base m.py
+from lib import Host
+from pydantic import BaseModel
+
+
+class Conn(BaseModel):
+    host: Host
+    user: str
+    port: int = 21
+
+    def __init__(self, **kwargs):
+        if kwargs.get("port") == 5:
+            kwargs["port"] = 6
+        super().__init__(**kwargs)
+
+    def make(self, path: str):
+        return path + "/" + self.user + str(self.port)
+
+
+class Sub(Conn):
+    name: str
+
+    def call(self, path: str):
+        return path + self.name
+
+
+class Three(BaseModel):
+    a: int
+    b: int
+
+    def __init__(self, a: int, **data):
+        super().__init__(a=a, **data)
+
+    def sum(self):
+        return self.a + self.b
+
+
+def given(c: Conn, t: Three):
+    return c.port + t.b
+=== head m.py
+from lib import Host
+from pydantic import BaseModel
+
+
+class Conn(BaseModel):
+    host: Host
+    user: str
+    port: int = 21
+
+    def __init__(self, **kwargs):
+        if kwargs.get("port") == 5:
+            kwargs["port"] = 6
+        super().__init__(**kwargs)
+
+    def make(self, path: str):
+        return path + "//" + self.user + str(self.port)
+
+
+class Sub(Conn):
+    name: str
+
+    def call(self, path: str):
+        return path + "-" + self.name
+
+
+class Three(BaseModel):
+    a: int
+    b: int
+
+    def __init__(self, a: int, **data):
+        super().__init__(a=a, **data)
+
+    def sum(self):
+        return self.a - self.b
+
+
+def given(c: Conn, t: Three):
+    return c.port - t.b
+=== expect
+m.Conn.make: output_changed
+m.Sub.call: output_changed
+m.Three.sum: same output_changed
+m.given: same output_changed

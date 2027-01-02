@@ -4442,10 +4442,33 @@ fn rounds_with_places(
     options: &ExploreOptions<'_>,
 ) -> Result<Exploration> {
     places::begin();
-    let mut best = rounds_with(before, after, entry, options)?;
+    let best = rounds_with(before, after, entry, options)?;
     if best.skipped.is_some() || !places::fails_for_want(&best) {
         return Ok(best);
     }
+    // Without these values no case shows anything: looked for even when the
+    // cases that failed took all of the share.
+    match fails_everywhere(&best) && share_used_up() {
+        true => beside_share(FOR_PLACES, || {
+            with_places(before, after, entry, options, best)
+        }),
+        false => with_places(before, after, entry, options, best),
+    }
+}
+
+/// The work values for what other code sets may take when the share of the
+/// function is used up.
+const FOR_PLACES: u64 = 50_000;
+
+/// `best`, or the cases with values for what its cases need and other code
+/// sets, if more of them come to an end.
+fn with_places(
+    before: &dyn SimEnv,
+    after: &dyn SimEnv,
+    entry: &str,
+    options: &ExploreOptions<'_>,
+    mut best: Exploration,
+) -> Result<Exploration> {
     let mut given = options.places.cloned().unwrap_or_default();
     let known = given.clone();
     let envs = [after, before];
@@ -4470,7 +4493,10 @@ fn rounds_with_places(
         }
         let (done, before) = (places::ran_through(&next), places::ran_through(&best));
         let ran = |e: &Exploration| e.changed_lines.as_ref().map_or(0, |c| c.ran);
-        if done > before || done == before && ran(&next) > ran(&best) {
+        // Cases that fail later, for another reason, show more than those
+        // that stop at what nobody has set.
+        let further = ran(&next) > ran(&best) || !wants_more && ran(&next) == ran(&best);
+        if done > before || done == before && further {
             let names: Vec<&str> = given.difference(&known).map(String::as_str).collect();
             next.notes.push(format!(
                 "most cases failed for want of what other code sets before this function is called; given a value here: {}",
@@ -7343,6 +7369,17 @@ fn explore_round(
             };
             generated = nested::in_front(generated, &shape, ty, declared, name, &lits, &envs, most);
         }
+        // `body: bytes` read as JSON.
+        if let Some(all) = &mut generated
+            && !all.is_empty()
+            && all.iter().all(|v| matches!(v, Value::Bytes(_)))
+        {
+            let texts = json_texts::texts(&users, &lits, &[after, before]);
+            for t in texts.iter().rev() {
+                all.insert(0, json_texts::encoded(t));
+            }
+            all.truncate(MAX_VALUES_PER_INPUT);
+        }
         // `text: str` read as JSON or as a date.
         if let Some(all) = &mut generated
             && all.iter().any(|v| matches!(v, Value::Str(_)))
@@ -7686,6 +7723,31 @@ fn explore_round(
         out.truncate(MAX_VALUES_PER_STUB);
         out
     };
+    // What a file holds, where the code parses it: texts that can be parsed.
+    let in_files: std::cell::OnceCell<Vec<Value>> = Default::default();
+    let of_file = |s: &str, values: Vec<Value>| -> Vec<Value> {
+        if !json_texts::reads_file(s) {
+            return values;
+        }
+        let texts = in_files.get_or_init(|| {
+            let envs: [&dyn SimEnv; 2] = [after, before];
+            let defs = envs.iter().flat_map(|e| fns.iter().map(|f| e.function(f)));
+            let defs: Vec<&StmtFunctionDef> = defs.flatten().map(|(d, _, _)| d).collect();
+            json_texts::of_files(&defs, &lits, &envs)
+        });
+        if texts.is_empty() {
+            return values;
+        }
+        let bytes = s.ends_with("bytes");
+        let mut out: Vec<Value> = match bytes {
+            true => texts.iter().map(json_texts::encoded).collect(),
+            false => texts.clone(),
+        };
+        // One text that is none.
+        out.truncate(MAX_VALUES_PER_STUB - 1);
+        out.extend(values.into_iter().next());
+        out
+    };
     // Calls whose result was unknown in an earlier round: the values they
     // return literally, then values for their return annotation.
     let mut real_call: HashSet<usize> = HashSet::default();
@@ -7779,7 +7841,7 @@ fn explore_round(
                         }
                     }
                 }
-                shaped(s, values)
+                of_file(s, shaped(s, values))
             }
         };
         values.truncate(MAX_VALUES_PER_STUB);
@@ -7841,7 +7903,7 @@ fn explore_round(
                         .unwrap_or_else(|| vec![Value::Float(0.0), Value::Float(1.0)])
                     }
                 };
-                shaped(&s, values)
+                of_file(&s, shaped(&s, values))
             }
         };
         dims.push((s, "stub", values));

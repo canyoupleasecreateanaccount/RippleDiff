@@ -128,6 +128,20 @@ impl Date {
         (self.ordinal() + 6) % 7
     }
 
+    /// The year and the week of ISO 8601, whose weeks belong to the year
+    /// their Thursday is in.
+    fn iso_week(self) -> (i64, i64) {
+        let days = |year: i32| if is_leap(year) { 366 } else { 365 };
+        let day = days_before_month(self.year, self.month) + i64::from(self.day) - 1;
+        let thursday = day + 3 - self.weekday();
+        let (year, thursday) = match thursday {
+            t if t < 0 => (self.year - 1, t + days(self.year - 1)),
+            t if t >= days(self.year) => (self.year + 1, t - days(self.year)),
+            t => (self.year, t),
+        };
+        (i64::from(year), thursday / 7 + 1)
+    }
+
     pub fn add_days(self, days: i64) -> Option<Date> {
         Date::from_ordinal(self.ordinal().checked_add(days)?)
     }
@@ -406,8 +420,14 @@ pub const MONTHS: [&str; 12] = [
     "December",
 ];
 
-/// `strftime` for the portable directives (%Y %y %m %d %H %I %M %S %f %p
-/// %a %A %b %B %j %w %u %%) in the C locale; `None` otherwise.
+/// The week of the year of `d`, `since` days after the one weeks begin with.
+fn week(d: Date, since: i64) -> i64 {
+    let day = days_before_month(d.year, d.month) + i64::from(d.day) - 1;
+    (day + 7 - since) / 7
+}
+
+/// `strftime` in the C locale, with what glibc adds to it; `None` for other
+/// directives.
 pub fn strftime(dt: DateTime, fmt: &str) -> Option<String> {
     let mut out = String::new();
     let mut chars = fmt.chars();
@@ -438,7 +458,44 @@ pub fn strftime(dt: DateTime, fmt: &str) -> Option<String> {
             'p' => out.push_str(if dt.hour < 12 { "AM" } else { "PM" }),
             'w' => out.push_str(&((dt.date.weekday() + 1) % 7).to_string()),
             'u' => out.push_str(&(dt.date.weekday() + 1).to_string()),
+            // Weeks that begin with the first Sunday or Monday of the year.
+            'U' => out.push_str(&format!(
+                "{:02}",
+                week(dt.date, (dt.date.weekday() + 1) % 7)
+            )),
+            'W' => out.push_str(&format!("{:02}", week(dt.date, dt.date.weekday()))),
+            'G' => out.push_str(&format!("{:04}", dt.date.iso_week().0)),
+            'V' => out.push_str(&format!("{:02}", dt.date.iso_week().1)),
+            'C' => out.push_str(&format!("{:02}", dt.date.year / 100)),
+            'e' => out.push_str(&format!("{:2}", dt.date.day)),
+            'k' => out.push_str(&format!("{:2}", dt.hour)),
+            'l' => out.push_str(&format!("{:2}", (dt.hour + 11) % 12 + 1)),
+            'P' => out.push_str(if dt.hour < 12 { "am" } else { "pm" }),
+            // Without a time zone.
+            'z' | 'Z' => {}
+            'n' => out.push('\n'),
+            't' => out.push('\t'),
             '%' => out.push('%'),
+            // The C library puts these together from the others.
+            c @ ('T' | 'X' | 'R' | 'D' | 'x' | 'F' | 'c' | 'h' | 'r') => {
+                let parts = match c {
+                    'T' | 'X' => "%H:%M:%S",
+                    'R' => "%H:%M",
+                    'D' | 'x' => "%m/%d/%y",
+                    'F' => "%Y-%m-%d",
+                    'h' => "%b",
+                    'r' => "%I:%M:%S %p",
+                    _ => "%a %b %e %H:%M:%S %Y",
+                };
+                out.push_str(&strftime(dt, parts)?);
+            }
+            // glibc: the number without what fills it up.
+            '-' => {
+                let c = chars.next().filter(|c| "dmyHIMSjUWVe".contains(*c))?;
+                let filled = strftime(dt, &format!("%{c}"))?;
+                let number = filled.trim_start_matches(['0', ' ']);
+                out.push_str(if number.is_empty() { "0" } else { number });
+            }
             _ => return None,
         }
     }

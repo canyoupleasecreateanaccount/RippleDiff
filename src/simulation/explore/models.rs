@@ -29,9 +29,15 @@ pub(super) fn by_fields<'e>(
 ) -> Option<&'e ModelDef> {
     let model = record.model.as_deref()?;
     let (init, _) = env.enums().find_method(class, "__init__")?;
+    let is_field = |name: &str| {
+        model
+            .fields
+            .iter()
+            .any(|f| given_as(model, f) == Some(name))
+    };
     (record.opaque.is_none()
-        && init == library::MODEL_INIT
-        && model.fields.iter().all(|f| given_as(model, f).is_some()))
+        && model.fields.iter().all(|f| given_as(model, f).is_some())
+        && (init == library::MODEL_INIT || objects::hands_fields_on(env, class, &is_field)))
     .then_some(model)
 }
 

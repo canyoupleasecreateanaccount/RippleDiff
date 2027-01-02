@@ -1,0 +1,81 @@
+The type parameters of a function or a class (`def first[T](x: T)`) are names its code may use.
+=== base m.py
+from typing import Generic
+
+
+class Box(Generic):
+    def __init__(self, a):
+        self.a = a
+
+
+class Own[T]:
+    def __init__(self, a: T):
+        self.a = a
+
+    def other(self, b):
+        x: list[T] = []
+        y = list[T]
+        return y is not None, b
+
+
+def first[T](x: T) -> list[T]:
+    kind = list[T]
+    return kind([x])
+
+
+def second[T, *Ts, **P](x: int) -> int:
+    def inner(z: T):
+        names = [T, P]
+        return len(names) + x
+    return inner(1)
+
+
+def third[T](x: int):
+    return T.__name__, x
+
+
+def fourth[T: int = int](x: int):
+    return Own[T](x).a
+=== head m.py
+from typing import Generic
+
+
+class Box(Generic):
+    def __init__(self, a):
+        self.a = a
+
+
+class Own[T]:
+    def __init__(self, a: T):
+        self.a = a
+
+    def other(self, b):
+        x: list[T] = []
+        y = list[T]
+        return y is not None, [b]
+
+
+def first[T](x: T) -> list[T]:
+    kind = list[T]
+    return kind([x, x])
+
+
+def second[T, *Ts, **P](x: int) -> int:
+    def inner(z: T):
+        names = [T, P]
+        return len(names) - x
+    return inner(1)
+
+
+def third[T](x: int):
+    return T.__name__, -x
+
+
+def fourth[T: int = int](x: int):
+    return Own[T](x).a, 1
+=== expect
+m.Own.other: output_changed
+m.first: output_changed
+m.fourth: output_changed
+m.second: same output_changed
+m.third: same output_changed

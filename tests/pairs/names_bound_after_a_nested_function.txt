@@ -1,0 +1,125 @@
+A nested function runs with the names its factory binds after the `def`, also
+those the functions beside it read. What the factory only binds behind a
+question nobody can answer stays unknown.
+=== base m.py
+import lib
+
+
+def install(app: lib.App, limit: int):
+    lib.setup(1)
+
+    @app.post("/a")
+    def post(a: int):
+        return handle(a) + 1
+
+    @app.post("/b")
+    def post2(a: int):
+        return a + count
+
+    @app.post("/c")
+    def far(a: int):
+        return handle2(a) + 1
+
+    @app.post("/d")
+    def same(a: int):
+        return handle(a) + 7
+
+    @app.post("/e")
+    def never(a: int):
+        return a + other
+
+    def handle(a: int):
+        return a + limit
+
+    def handle2(a: int):
+        return handle3(a) + 1
+
+    def handle3(a: int):
+        return a * count
+
+    count = 3
+    lib.after(1)
+    if app.debug:
+        raise ValueError("x")
+    other = lib.more(1)
+    lib.after(1)
+
+
+def serve(port: int = 80):
+    async def handler(conn: lib.Conn):
+        server.add(conn)
+        return port + 1
+
+    async def handler2(conn: lib.Conn):
+        server.add(conn)
+        return port
+
+    server = lib.Server(handler, port)
+    lib.run(server)
+=== head m.py
+import lib
+
+
+def install(app: lib.App, limit: int):
+    lib.setup(2)
+
+    @app.post("/a")
+    def post(a: int):
+        return handle(a) + 2
+
+    @app.post("/b")
+    def post2(a: int):
+        return a - count
+
+    @app.post("/c")
+    def far(a: int):
+        return handle2(a) + 2
+
+    @app.post("/d")
+    def same(a: int):
+        b = handle(a)
+        return b + 7
+
+    @app.post("/e")
+    def never(a: int):
+        return other - a
+
+    def handle(a: int):
+        return a + limit
+
+    def handle2(a: int):
+        return handle3(a) + 1
+
+    def handle3(a: int):
+        return a * count
+
+    count = 3
+    lib.after(2)
+    if app.debug:
+        raise ValueError("x")
+    other = lib.more(1)
+    lib.after(2)
+
+
+def serve(port: int = 80):
+    async def handler(conn: lib.Conn):
+        server.add(conn)
+        return port + 2
+
+    async def handler2(conn: lib.Conn):
+        server.add(conn)
+        b = port
+        return b
+
+    server = lib.Server(handler, port)
+    lib.run(server)
+=== expect
+m.install: outside_changed
+m.install.far: output_changed
+m.install.never: outside_changed unknown
+m.install.post: output_changed
+m.install.post2: output_changed
+m.install.same: outside_changed
+m.serve: outside_changed
+m.serve.handler: output_changed
+m.serve.handler2: outside_changed

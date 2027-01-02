@@ -40,7 +40,11 @@ classes from the analyzed code.
   `isinstance`, `raise ... from e`) and its text and `args` are unknown.
   An exception of a class from outside the analyzed code that the code
   raises is a value from outside made with its arguments (`e.detail`,
-  `str(e)`), known to be of that class and not to be `None`.
+  `str(e)`), known to be of that class and not to be `None`. An exception
+  raised here is no instance of a class from outside that is not among its
+  bases (`isinstance(e, requests.HTTPError)` for a `ValueError`).
+  `e.with_traceback(tb)` gives `e`, `e.add_note(text)` fills `e.__notes__`,
+  which is missing before; `e.__traceback__` is not known.
 
 ## Builtins and methods
 
@@ -162,8 +166,9 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
   reads them in the C locale, with its errors; a text with a time zone is
   only refused where it does not fit, and else gives a value from outside.
   Week numbers and the directives of a locale (`%c`, `%x`, `%X`) are not
-  followed. `strftime` with a format from outside gives a value from
-  outside.
+  followed. `strftime` has all directives of the C locale, and those of
+  glibc that are used most (`%-d`, `%F`, `%T`, `%e`, `%P`); with a format
+  from outside it gives a value from outside.
 - `os.path` (`join`, `split`, `basename`, `dirname`, `splitext`,
   `normpath`, `isabs`), `os.fspath` and `os.sep`, `os.pathsep`,
   `os.linesep` and similar constants, with POSIX semantics: runs assume a
@@ -966,7 +971,10 @@ also through several calls. Where the declared class is a base class
 without the attributes the code reads (`node.op` of a `Node`), objects of
 the derived classes that have them are tried. A text the code gives to
 `json.loads` is a JSON text with the keys the code reads from it, `{}`,
-`[]`, or a text from outside. A text the code reads as a date
+`[]`, or a text from outside. So is the text of a file the code parses
+(`json.loads(path.read_text())`, `json.load(f)`, each line of a file of JSON
+lines), one of bytes, and one a function of the analyzed code parses. A text
+the code reads as a date
 (`date.fromisoformat(text)`, `datetime.strptime(text, "%d.%m.%Y")`) is one
 in that format, for a leap day and for the last second of a year, or one
 that does not fit; so is an attribute of an input (`file.start_date`) the
@@ -980,7 +988,10 @@ no class of the analyzed code has when the class is made to be combined
 with another: a mixin (`class PicturesMixin`), or a base of a class that
 has a base outside the analyzed code too (`class Page(Titled,
 models.Model)`). It is a value from outside then, and the exploration says
-which attributes were given one.
+which attributes were given one. Cases that fail later with these values, for
+another reason, take the place of those that stop at the attribute. A model
+whose constructor hands its `**kwargs` on to pydantic is made with values for
+its fields, as one without a constructor.
 
 `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`), with
 `NaN` and `Infinity`, the methods of the type, and all format specs but
@@ -1180,11 +1191,14 @@ index(): ...`) runs with the enclosing function's variables: Explore runs
 the enclosing function up to the `def`, with literal defaults, an object
 of a parameter's annotated class of the analyzed code built with no
 arguments (when that works), or placeholders for its parameters, and
-calls the nested function with the
-cells it captured. Any other nested function, and a method of a class
-defined in a function, is explored through the function around it. When the enclosing function stops before the `def`
-(it needs an outside value it cannot get), the nested function is
-UNKNOWN with that reason.
+calls the nested function with the cells it captured. When the nested
+function, or one beside it that it calls, reads a name that is only bound
+further down (`server = Server(handler)`), the enclosing function runs on
+until it is; a name it does not come to is not known. Any other nested
+function, and a method of a class defined in a function, is explored through
+the function around it. When the enclosing function stops before the `def`
+(it needs an outside value it cannot get), the nested function is UNKNOWN
+with that reason.
 
 A function the change adds has no old version. Explore runs the new
 version alone on the inputs it would generate and marks the exploration
@@ -1844,7 +1858,11 @@ of a class with its own `append` or `__setitem__`, and classes derived from
 Dict views (`d.keys()`) show later changes of the dict, and iterators read
 their container as they go: a list that grows during its loop gives the new
 items, a dict that gets a key raises `RuntimeError: dictionary changed size
-during iteration`.
+during iteration`. Compared with keys from outside (`data.keys() -
+response.keys()`), a view of keys is the set it stands for.
+
+The type parameters of a function or a class (`def first[T](items: list[T])`,
+`class Box[T]`) are names of its body that stand for a type from outside.
 
 A class of the analyzed code can have a base class outside it
 (`class Panel(flask_admin.BaseView)`), also one a call outside gives

@@ -1,0 +1,71 @@
+The settings of a module-level object are read from a file. In the old
+version some answers about the file make its import fail, and a value from
+outside stands for the object; the new version has the object. Both set the
+same item, which is no difference.
+=== base m.py
+import json
+from os.path import exists
+from tkinter.ttk import Combobox
+
+
+class Loader:
+    def __init__(self):
+        self.configs = self.defaults()
+        if not exists("a.json"):
+            return
+        with open("a.json", "r", encoding="utf-8") as f:
+            self.configs = {**self.configs, **json.load(f)}
+        for name, value in self.configs.items():
+            if name == "font":
+                self.configs.pop(name)
+                self.configs["global_font"] = value
+
+    @staticmethod
+    def defaults():
+        return {"label": False, "theme_name": "darkly", "ping": True, "global_font": "x", "most": 256, "motd": True}
+
+
+loader = Loader()
+
+
+class Selector:
+    def __init__(self, master):
+        self.box = Combobox(master)
+
+    def chosen(self, _):
+        loader.configs["theme_name"] = self.box.get()
+=== head m.py
+import json
+import warnings
+from os.path import exists
+from tkinter.ttk import Combobox
+
+
+class Loader:
+    def __init__(self):
+        self.configs = self.defaults()
+        if not exists("a.json"):
+            return
+        with open("a.json", "r", encoding="utf-8") as f:
+            found = json.load(f)
+            if self.configs.keys() != found.keys():
+                warnings.warn(f"not the same {found}")
+            self.configs = {**self.configs, **found}
+
+    @staticmethod
+    def defaults():
+        return {"label": False, "theme_name": "darkly", "ping": True, "global_font": "x", "most": 256, "motd": True}
+
+
+loader = Loader()
+
+
+class Selector:
+    def __init__(self, master):
+        self.box = Combobox(master)
+
+    def chosen(self, _):
+        loader.configs["theme_name"] = self.box.get()
+=== expect
+m.Loader.__init__: same outside_changed
+m.Selector.chosen: same outside_changed

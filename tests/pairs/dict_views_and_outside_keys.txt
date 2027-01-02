@@ -1,0 +1,114 @@
+Views of a dict compared with keys and items from outside: as sets are.
+=== base m.py
+import json
+
+
+def keys(a: int):
+    d = {"a": a}
+    if d.keys() != json.load(open("a")).keys():
+        return 1
+    return 2
+
+
+def sets(a: int):
+    if {"a", "b"} == json.load(open("a")):
+        return 1
+    return 2
+
+
+def items(a: int):
+    d = {"a": a}
+    return d.items() == json.load(open("a")).items()
+
+
+def less(a: int):
+    d = {"a": a}
+    if d.keys() <= json.load(open("a")).keys():
+        return 1
+    return 2
+
+
+def less2(a: int):
+    d = {"a", "b"}
+    if d <= json.load(open("a")).keys():
+        return 1
+    return 2
+
+
+def minus(a: int):
+    d = {"a": a}
+    return d.keys() - json.load(open("a")).keys()
+
+
+def minus2(a: int):
+    d = {"a": a}
+    return json.load(open("a")).keys() - d.keys()
+
+
+def minus3(a: int):
+    d = {"a", "b"}
+    return sorted(d - set(json.load(open("a"))))
+
+
+def right(a: int):
+    d = {"a": a}
+    return json.load(open("a")).keys() == d.keys()
+=== head m.py
+import json
+
+
+def keys(a: int):
+    d = {"a": a}
+    if d.keys() != json.load(open("a")).keys():
+        return 1
+    return 3
+
+
+def sets(a: int):
+    if {"a", "b"} == json.load(open("a")):
+        return 1
+    return 3
+
+
+def items(a: int):
+    d = {"a": a}
+    return d.items() == json.load(open("a")).items()
+
+
+def less(a: int):
+    d = {"a": a}
+    if d.keys() <= json.load(open("a")).keys():
+        return 1
+    return 3
+
+
+def less2(a: int):
+    d = {"a", "b"}
+    if d <= json.load(open("a")).keys():
+        return 1
+    return 3
+
+
+def minus(a: int):
+    d = {"a": a}
+    return d.keys() - json.load(open("a")).keys()
+
+
+def minus2(a: int):
+    d = {"a": a}
+    return json.load(open("a")).keys() - d.keys()
+
+
+def minus3(a: int):
+    d = {"a", "b"}
+    return sorted(d - set(json.load(open("a"))))
+
+
+def right(a: int):
+    d = {"a": a}
+    return json.load(open("a")).keys() == d.keys()
+=== expect
+m.keys: same output_changed
+m.sets: same output_changed
+m.less: same output_changed
+m.less2: same output_changed

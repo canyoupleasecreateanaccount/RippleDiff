@@ -131,8 +131,10 @@ From the final rerun for 0.9.0 (docs/BACKLOG.md has the details):
 - [ ] Functions beyond Explore's budget in 1,158 of 3,767 runs: prove more
       of them to run the same code, or give large changes more time.
 - [ ] Functions whose every case fails with the same error (a fifth of all).
-- [ ] Reports a browser cannot open (over 500 MB), and the size of large
-      reports in general.
+- [x] Reports a browser cannot open (over 500 MB), and the size of large
+      reports in general: the page holds its data compressed (143 MB of
+      `analysis.json` make a page of 22 MB), and one with 1 GB of data
+      opens in 8 seconds.
 - [ ] Memory and time of the static phase: vLLM, mlx-vlm and modelscope need
       over 11 GB, ludwig over 600 s. In 1.0.0 repositories of up to about
       70 MB of Python stay within 600 s and 12 GB.

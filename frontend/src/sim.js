@@ -23,8 +23,7 @@ self.onmessage = async (msg) => {
   const m = msg.data;
   try {
     if (m.type === 'init') {
-      const bytes = Uint8Array.from(atob(m.wasm), (c) => c.charCodeAt(0));
-      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const { instance } = await WebAssembly.instantiate(m.wasm, {});
       exportsRef = instance.exports;
       if (exportsRef.abi() !== m.abi) throw new Error('simulator ABI ' + exportsRef.abi() + ' does not match report ABI ' + m.abi);
       const r = call('load', m.bundles);
@@ -61,8 +60,8 @@ const TIMEOUT_MS = 3000;
 const EXPLORE_TIMEOUT_MS = 20000;
 
 export class Simulator {
-  constructor(wasmBase64, bundles) {
-    this.wasm = wasmBase64;
+  constructor(wasm, bundles) {
+    this.wasm = wasm;
     this.bundlesJson = JSON.stringify(bundles);
     this.url = URL.createObjectURL(new Blob([WORKER_SOURCE], { type: 'text/javascript' }));
     this.worker = null;

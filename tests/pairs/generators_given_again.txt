@@ -1,0 +1,69 @@
+Generators that give the same items whatever function makes them: a decorator
+that goes over what the function gives and yields it again leaves the same
+generator to the caller. One whose items differ still counts.
+=== base m.py
+import functools
+
+
+def kept(n: int):
+    yield n
+    yield n + 1
+
+
+def other(n: int):
+    yield n
+
+
+def ends(n: int):
+    yield n
+    return n
+
+
+def held(n: int):
+    return {"rows": kept(n), "n": n}
+
+
+def plain(n: int):
+    return (x for x in [n, n + 1])
+=== head m.py
+import functools
+
+
+def lines(func):
+    @functools.wraps(func)
+    def process(n):
+        found = list(func(n))
+        for line in found:
+            yield line
+    return process
+
+
+@lines
+def kept(n: int):
+    yield n
+    yield n + 1
+
+
+@lines
+def other(n: int):
+    yield n + 1
+
+
+@lines
+def ends(n: int):
+    yield n
+    return n
+
+
+def held(n: int):
+    return {"rows": kept(n), "n": n}
+
+
+def plain(n: int):
+    return kept(n)
+=== expect
+m.kept: same
+m.other: output_changed
+m.ends: output_changed
+m.held: same
+m.plain: same

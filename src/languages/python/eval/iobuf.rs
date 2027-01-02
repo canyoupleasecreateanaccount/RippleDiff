@@ -12,6 +12,28 @@ pub fn is_buffer(class: &str) -> bool {
 
 pub(super) const BUF: &str = "\u{0}buf";
 pub(super) const POS: &str = "\u{0}pos";
+/// The value from outside that a buffer given to outside code stands for.
+const GIVEN: &str = "\u{0}given";
+
+/// Whether code outside the analyzed one has the buffer.
+pub(super) fn given(o: &Object) -> bool {
+    o.get(GIVEN).is_some()
+}
+
+/// Marks a buffer as given to outside code: what it holds is `now`.
+pub(super) fn give(o: &Object, now: Value) {
+    o.set(GIVEN, now.clone());
+    o.set(BUF, now);
+    o.set(POS, Value::Int(0));
+}
+
+/// What answers the call of `method` on a buffer that outside code has:
+/// `None` when the buffer itself does.
+pub(super) fn holder(o: &Object, method: &str) -> Option<Value> {
+    let own = ["close", "readable", "writable", "seekable", "isatty"];
+    let held = o.get(GIVEN)?;
+    (!own.contains(&method) && o.get("closed") != Some(Value::Bool(true))).then_some(held)
+}
 
 /// The contents as items: chars for text, bytes otherwise.
 enum Buf {

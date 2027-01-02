@@ -1,14 +1,46 @@
 // Embedded report data and derived indexes. Everything here treats the
 // analyzed project as data: strings are only ever rendered as text.
 
-export function readEmbedded() {
-  const el = document.getElementById('ripplediff-data');
-  return JSON.parse(el ? el.textContent : '{}');
+/** The bytes of an element that holds base64 of gzipped data. */
+async function unpack(el) {
+  const text = atob(el.textContent.trim());
+  const gz = new Uint8Array(text.length);
+  for (let i = 0; i < text.length; i++) gz[i] = text.charCodeAt(i);
+  return new Response(new Blob([gz]).stream().pipeThrough(new DecompressionStream('gzip')));
 }
 
-export function readWasmBase64() {
+/** Put a part of the data where its path says: a list in several elements
+ * is put together, anything else is set. */
+function place(data, path, value) {
+  const names = path.split('.');
+  const last = names.pop();
+  let at = data;
+  for (const name of names) at = at[name] ??= {};
+  if (Array.isArray(value)) {
+    const list = (at[last] ??= []);
+    for (const row of value) list.push(row);
+  } else {
+    at[last] = value;
+  }
+}
+
+/** The report, the modules of both versions and the prompt, from the
+ * elements src/report/html.rs writes. The one without a path is the object
+ * the others belong in. */
+export async function readEmbedded() {
+  const parts = [...document.querySelectorAll('script.ripplediff-data')];
+  const first = parts.find((el) => !el.dataset.path);
+  const data = JSON.parse(await (await unpack(first)).text());
+  for (const el of parts) {
+    if (el !== first) place(data, el.dataset.path, JSON.parse(await (await unpack(el)).text()));
+  }
+  return data;
+}
+
+/** The simulator module, or null. */
+export async function readWasm() {
   const el = document.getElementById('ripplediff-wasm');
-  return el ? el.textContent.trim() : '';
+  return el ? new Uint8Array(await (await unpack(el)).arrayBuffer()) : null;
 }
 
 const SIDES = ['before', 'after'];

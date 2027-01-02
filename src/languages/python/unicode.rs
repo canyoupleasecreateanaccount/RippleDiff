@@ -404,6 +404,95 @@ pub fn capitalize(s: &str) -> Option<String> {
     Some(out)
 }
 
+/// What a character is to `isalpha`, `isdigit` and the like.
+#[derive(Clone, Copy, PartialEq)]
+enum Sort {
+    /// A letter without a numeric value.
+    Letter,
+    /// A CJK ideograph: a letter, and a few of them (`\u{4e00}`) are numeric.
+    Ideograph,
+    Decimal,
+    Neither,
+}
+
+/// The sort of `c` where every Unicode version Python has had says the same:
+/// the scripts and symbols most texts are made of.
+fn sort_of(c: char) -> Option<Sort> {
+    Some(match c {
+        'a'..='z' | 'A'..='Z' => Sort::Letter,
+        '0'..='9' => Sort::Decimal,
+        '\0'..='\u{7f}' => Sort::Neither,
+        '\u{c0}'..='\u{d6}'
+        | '\u{d8}'..='\u{f6}'
+        | '\u{f8}'..='\u{2af}'
+        | '\u{388}'..='\u{38a}'
+        | '\u{38e}'..='\u{3a1}'
+        | '\u{3a3}'..='\u{3ce}'
+        | '\u{400}'..='\u{481}'
+        | '\u{48a}'..='\u{52f}'
+        | '\u{531}'..='\u{556}'
+        | '\u{561}'..='\u{586}'
+        | '\u{5d0}'..='\u{5ea}'
+        | '\u{620}'..='\u{64a}'
+        | '\u{671}'..='\u{6d3}'
+        | '\u{904}'..='\u{939}'
+        | '\u{e01}'..='\u{e30}'
+        | '\u{3041}'..='\u{3096}'
+        | '\u{30a1}'..='\u{30fa}'
+        | '\u{ac00}'..='\u{d7a3}' => Sort::Letter,
+        '\u{3400}'..='\u{4db5}' | '\u{4e00}'..='\u{9fa5}' => Sort::Ideograph,
+        '\u{660}'..='\u{669}'
+        | '\u{6f0}'..='\u{6f9}'
+        | '\u{966}'..='\u{96f}'
+        | '\u{e50}'..='\u{e59}'
+        | '\u{ff10}'..='\u{ff19}' => Sort::Decimal,
+        '\u{a0}'..='\u{a9}'
+        | '\u{ab}'..='\u{b1}'
+        | '\u{b4}'
+        | '\u{b6}'..='\u{b8}'
+        | '\u{bb}'
+        | '\u{bf}'
+        | '\u{d7}'
+        | '\u{f7}'
+        | '\u{300}'..='\u{344}'
+        | '\u{2000}'..='\u{2064}'
+        | '\u{20a0}'..='\u{20bf}'
+        | '\u{2190}'..='\u{23ff}'
+        | '\u{2500}'..='\u{2767}'
+        | '\u{3001}'..='\u{3004}'
+        | '\u{3008}'..='\u{3020}'
+        | '\u{fe0f}'
+        | '\u{ff01}'..='\u{ff0f}'
+        | '\u{ff1a}'..='\u{ff20}'
+        | '\u{1f300}'..='\u{1f64f}'
+        | '\u{1f680}'..='\u{1f6d7}'
+        | '\u{1f900}'..='\u{1f9ff}' => Sort::Neither,
+        _ => return None,
+    })
+}
+
+/// `isalpha`, `isdigit`, `isdecimal`, `isnumeric` and `isalnum` of a text.
+/// `None` when they depend on a character whose sort is not known here.
+pub fn sort_predicate(s: &str, method: &str) -> Option<bool> {
+    let mut known = true;
+    for c in s.chars() {
+        let sort = sort_of(c);
+        let is = match (method, sort) {
+            (_, None) | ("isnumeric", Some(Sort::Ideograph)) => {
+                known = false;
+                continue;
+            }
+            ("isalpha", Some(sort)) => matches!(sort, Sort::Letter | Sort::Ideograph),
+            ("isalnum", Some(sort)) => sort != Sort::Neither,
+            (_, Some(sort)) => sort == Sort::Decimal,
+        };
+        if !is {
+            return Some(false);
+        }
+    }
+    known.then_some(!s.is_empty())
+}
+
 /// `islower`, `isupper`, `istitle` as CPython computes them.
 pub fn predicate(s: &str, method: &str) -> Option<bool> {
     if !exact(s) {

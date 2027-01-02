@@ -2382,15 +2382,14 @@ impl Value {
             (Value::View(ka, a), Value::View(kb, b)) => {
                 ka == kb && seq(&view_items(*ka, a), &view_items(*kb, b), seen)
             }
-            // Generators: the same function, the items still to come and how
-            // they end.
+            // Generators: the items still to come and how they end, whatever
+            // function they are of.
             (Value::Gen(a), Value::Gen(b)) => {
                 if Rc::ptr_eq(a, b) {
                     return true;
                 }
                 let (a, b) = (a.borrow(), b.borrow());
-                a.name == b.name
-                    && a.kind == b.kind
+                a.kind == b.kind
                     && a.lazy.is_none()
                     && b.lazy.is_none()
                     && a.owner.is_none()
@@ -6141,6 +6140,11 @@ pub fn str_method(s: &str, method: &str, args: &[Value]) -> Flow {
                     "str.{method}() of characters whose case data differ between Unicode versions is outside the subset"
                 )),
             }
+        }
+        ("isdigit" | "isalpha" | "isalnum" | "isdecimal" | "isnumeric", [])
+            if !ascii && let Some(is) = super::unicode::sort_predicate(s, method) =>
+        {
+            Flow::Value(Value::Bool(is))
         }
         ("lower" | "casefold" | "upper" | "swapcase" | "title" | "capitalize", []) if !ascii => {
             let r = match method {

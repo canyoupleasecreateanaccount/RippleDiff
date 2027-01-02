@@ -4051,6 +4051,7 @@ fn explore_unguarded(
     reach::past_failures(before, after, &mut best, &options)?;
     call_returned_functions(before, after, &mut best, &options)?;
     name_outside_changes(&mut best);
+    doubt_repeated_calls(&mut best);
     note_hidden(&mut best);
     ran::note(&mut best, before, after, changed);
     best.suspects = broken::suspects(&best, after);
@@ -4061,6 +4062,46 @@ fn explore_unguarded(
 fn of_both(before: &[String], after: &[String]) -> Vec<String> {
     let new = after.iter().filter(|x| !before.contains(x));
     before.iter().chain(new).cloned().collect()
+}
+
+/// A version that asks outside code once more (`print(find())` before
+/// `return find()`) differs from the other one in the cases that give the
+/// two calls different answers. That they do is made up, unless the answer
+/// to the first call is why the second one is made (a retry).
+fn doubt_repeated_calls(e: &mut Exploration) {
+    use crate::languages::python::eval::family_of;
+    let yes = |v: &crate::model::TypedValue| *v == typed(&Value::Bool(true));
+    let mut doubted = Vec::new();
+    for (i, c) in e.cases.iter().enumerate() {
+        if c.confidence.is_none_or(|level| level == Confidence::Low) {
+            continue;
+        }
+        let other_answer = |key: &String| {
+            let (answer, family) = (yes(c.stubs.get(key)?), family_of(key));
+            (c.stubs.iter())
+                .filter(|(k, v)| *k != key && k.starts_with('?') && yes(v) != answer)
+                .find(|(k, _)| k.len().abs_diff(key.len()) < 8 && family_of(k) == family)
+                .map(|(k, _)| (k, answer))
+        };
+        let made_up = |key: &String| {
+            other_answer(key).is_some_and(|(earlier, answer)| {
+                (e.cases.iter()).any(|c| {
+                    c.stubs.contains_key(key)
+                        && (c.stubs.get(earlier)).is_some_and(|v| yes(v) == answer)
+                })
+            })
+        };
+        if c.asked_by_one.iter().any(made_up) {
+            doubted.push(i);
+        }
+    }
+    for i in doubted {
+        e.cases[i].confidence = Some(Confidence::Low);
+        e.cases[i].confidence_reason = Some(
+            "the versions make a call outside the repository another number of times, and the case gives these calls different results"
+                .to_owned(),
+        );
+    }
 }
 
 /// The cases left unknown only because the versions use outside code
@@ -8344,6 +8385,13 @@ fn explore_round(
         if contradicting || run.before.impossible || run.after.impossible {
             continue;
         }
+        let keys = |r: &crate::model::SideRun| -> BTreeSet<String> {
+            r.questions.iter().map(|(k, _)| k.clone()).collect()
+        };
+        let asked_by_one: Vec<String> = keys(&run.before)
+            .symmetric_difference(&keys(&run.after))
+            .cloned()
+            .collect();
         // A run answers a question about an outside value the other way
         // when the stub's answer cannot fit the answers it already used
         // about that value (`x == 'auto'` true, then `x == 'multinomial'`
@@ -8593,7 +8641,14 @@ fn explore_round(
             .into_iter()
             .filter(|r| r.status == RunStatus::Error)
             .all(|r| r.own_raise || computed_error(r));
-        let unsure_error = unsure_error && !((known_split || checks) && raising_certain);
+        // A name that no line gave a value: the same answers lead the other
+        // version past that line, and outside code raises no such error.
+        let unbound = [&run.before, &run.after].into_iter().any(|r| {
+            side_exception(r)
+                .is_some_and(|e| e.starts_with("UnboundLocalError") || e.starts_with("NameError"))
+        });
+        let unsure_error =
+            unsure_error && !unbound && !((known_split || checks) && raising_certain);
         let split_past_assumptions =
             known_split && (unpaired_stubs || unpaired_questions) && !agree;
         let unpaired_stubs = unpaired_stubs && !agree && !known_split;
@@ -8859,6 +8914,7 @@ fn explore_round(
             may_raise: of_both(&run.before.may_raise, &run.after.may_raise),
             not_set: of_both(&run.before.not_set, &run.after.not_set),
             followed: run.before.followed || run.after.followed,
+            asked_by_one,
             confidence: None,
             confidence_reason: None,
         };
@@ -10079,6 +10135,7 @@ mod tests {
             may_raise: Default::default(),
             not_set: Default::default(),
             followed: false,
+            asked_by_one: Vec::new(),
             difference: None,
             confidence: None,
             confidence_reason: None,
@@ -10265,6 +10322,7 @@ mod tests {
             may_raise: Default::default(),
             not_set: Default::default(),
             followed: false,
+            asked_by_one: Vec::new(),
             difference: None,
             confidence: None,
             confidence_reason: None,

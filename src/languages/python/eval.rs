@@ -1050,6 +1050,9 @@ pub struct Interp<'s> {
     /// The texts and values the text of external values is joined from, by
     /// its class name (see `text_of`).
     text_parts: BTreeMap<String, Vec<Value>>,
+    /// The dates and times with a time zone, by their class name: without
+    /// the zone, and the zone (see `with_zone`).
+    zoned: HashMap<String, (Value, Value)>,
     /// The exceptions whose text is being put together, by address: one may
     /// be among its own arguments (`super().__init__(self, message)`).
     texts_open: Vec<usize>,
@@ -1119,6 +1122,9 @@ pub struct Interp<'s> {
     /// The names of the values from outside that code outside the analyzed
     /// one may have put items into.
     filled: HashSet<String>,
+    /// What `sys.stdout` and `sys.stderr` were before the `with` blocks
+    /// that redirect them now, the innermost last.
+    redirected: Vec<Option<Val>>,
     /// Values from outside the analyzed code that are `pathlib` paths, by
     /// their class: see [`PathInfo`].
     paths: HashMap<String, PathInfo>,
@@ -1981,13 +1987,8 @@ impl<'s> Interp<'s> {
             return Ok(None);
         }
         let index = self.snap.enums();
-        let prefix = format!("?isinstance({}, ", value::question_label(o));
-        let of = |(k, v): (&String, &Value)| {
-            let class = k.strip_prefix(&prefix)?.strip_suffix(')')?;
-            let depth = index.record_def(class)?.bases.len();
-            v.truthy().then(|| (depth, class.to_owned()))
-        };
-        let Some((_, class)) = self.stubs.iter().filter_map(of).max() else {
+        let mut told = self.told_classes(o).into_iter();
+        let Some((class, ..)) = told.find(|(_, yes, _)| *yes) else {
             return Ok(None);
         };
         let Some((symbol, kind)) = index.find_method(&class, name) else {
@@ -2027,6 +2028,76 @@ impl<'s> Interp<'s> {
             partial_kwargs: Vec::new(),
             attrs: Default::default(),
         })))))
+    }
+
+    /// The classes of the analyzed code that the answers of the run speak of
+    /// for a value from outside, the most derived first: each with whether
+    /// the value is of it and the answer that says so.
+    fn told_classes(&self, o: &value::Object) -> Vec<(String, bool, String)> {
+        let index = self.snap.enums();
+        let label = value::question_label(o);
+        let prefix = format!("?isinstance({label}, ");
+        let mut told: Vec<_> = self
+            .stubs
+            .keys()
+            .filter_map(|k| {
+                let class = k.strip_prefix(&prefix)?.strip_suffix(')')?;
+                let depth = index.record_def(class)?.bases.len();
+                let (yes, key) = self.class_answer(&label, class)?;
+                Some((std::cmp::Reverse(depth), class.to_owned(), yes, key))
+            })
+            .collect();
+        told.sort();
+        told.into_iter().map(|(_, c, yes, k)| (c, yes, k)).collect()
+    }
+
+    /// The method `name` of the class that the answers of the run say `obj`
+    /// is of, when it is not the method `callee`, the only one the call
+    /// graph gives: `Some(None)` when `obj` is not of the class of `callee`
+    /// nor of another one that has the method. The call graph of the other
+    /// version may know more classes here, so that it asks.
+    fn told_method(&mut self, obj: &Value, name: &str, callee: &str) -> Option<Val> {
+        let Value::Object(o) = obj else {
+            return None;
+        };
+        let about = [value::about_label(o)];
+        for (class, yes, key) in self.told_classes(o) {
+            let found = self.snap.enums().find_method(&class, name);
+            let Some((symbol, kind)) = found.map(|(s, k)| (s, k.to_owned())) else {
+                continue;
+            };
+            // A method that only says a subclass has to write it.
+            if self.placeholder_function(&symbol) {
+                continue;
+            }
+            self.answered_about(&about, key);
+            if !yes {
+                continue;
+            }
+            if symbol == callee {
+                return None;
+            }
+            let bound = match kind.as_str() {
+                "" | "decorated" => Some(obj.clone()),
+                "classmethod" => Some(Value::Class(class.as_str().into())),
+                "staticmethod" => None,
+                _ => return None,
+            };
+            return Some(Some(Value::Func(std::rc::Rc::new(value::FuncVal {
+                symbol,
+                captured: Vec::new(),
+                bound,
+                raw: false,
+                lambda: None,
+                partial: Vec::new(),
+                partial_kwargs: Vec::new(),
+                attrs: Default::default(),
+            }))));
+        }
+        let (owner, _) = callee.rsplit_once('.')?;
+        let (yes, key) = self.class_answer(&value::question_label(o), owner)?;
+        self.answered_about(&about, key);
+        (!yes).then_some(None)
     }
 
     /// `x.__call__` of an input `obj` made up for a parameter: the method
@@ -2214,30 +2285,53 @@ impl<'s> Interp<'s> {
     /// for one of its bases says it too, otherwise the question is asked.
     fn instance_of(&mut self, o: &value::Object, class: &str) -> Option<bool> {
         let label = value::question_label(o);
-        let question = format!("isinstance({label}, {class})");
         let about = [value::about_label(o)];
-        if !self.stubs.contains_key(&format!("?{question}")) {
-            let prefix = format!("?isinstance({label}, ");
-            let implied = self
-                .stubs
-                .iter()
-                .filter_map(|(k, v)| {
-                    let other = k.strip_prefix(&prefix)?.strip_suffix(')')?;
-                    let yes = v.truthy();
-                    let follows = if yes {
-                        self.is_subclass(other, class)
-                    } else {
-                        self.is_subclass(class, other)
-                    };
-                    (follows == Some(true)).then(|| (yes, k.clone()))
-                })
-                .max();
-            if let Some((yes, key)) = implied {
-                self.answered_about(&about, key);
-                return Some(yes);
-            }
+        if let Some((yes, key)) = self.class_answer(&label, class) {
+            self.answered_about(&about, key);
+            return Some(yes);
         }
-        self.decide(&about, &question)
+        self.decide(&about, &format!("isinstance({label}, {class})"))
+    }
+
+    /// What the answers of the run say about `isinstance(label, class)`, and
+    /// the one that says it. The answers are made up one by one: a "no" for
+    /// a base counts before a "yes" for a class derived from it, so that no
+    /// object is a `Fermions` and not a `Pair`, whatever is asked first.
+    fn class_answer(&self, label: &str, class: &str) -> Option<(bool, String)> {
+        let prefix = format!("?isinstance({label}, ");
+        let given: Vec<(&str, bool, &String)> = self
+            .stubs
+            .iter()
+            .filter_map(|(k, v)| {
+                let other = k.strip_prefix(&prefix)?.strip_suffix(')')?;
+                Some((other, v.truthy(), k))
+            })
+            .collect();
+        let refused = |class: &str| {
+            given
+                .iter()
+                .filter(|(other, yes, _)| {
+                    !yes && *other != class && self.is_subclass(class, other) == Some(true)
+                })
+                .map(|(_, _, k)| (*k).clone())
+                .max()
+        };
+        if given.is_empty() {
+            return None;
+        }
+        if let Some(key) = refused(class) {
+            return Some((false, key));
+        }
+        if let Some((_, yes, key)) = given.iter().find(|(other, _, _)| *other == class) {
+            return Some((*yes, (*key).clone()));
+        }
+        given
+            .iter()
+            .filter(|(other, yes, _)| {
+                *yes && self.is_subclass(other, class) == Some(true) && refused(other).is_none()
+            })
+            .map(|(_, _, k)| (true, (*k).clone()))
+            .max()
     }
 
     /// Whether `o` is an input made up for a parameter of one of `classes`,
@@ -4435,6 +4529,7 @@ impl<'s> Interp<'s> {
                 asked
             },
             text_parts: BTreeMap::new(),
+            zoned: HashMap::default(),
             texts_open: Vec::new(),
             answer_seed: None,
             apart: false,
@@ -4469,6 +4564,7 @@ impl<'s> Interp<'s> {
             repeated: Vec::new(),
             missing_modules: refused::refused_by(stubs),
             filled: HashSet::default(),
+            redirected: Vec::new(),
             paths: HashMap::default(),
             external_origins: Vec::new(),
             external_names: HashMap::default(),
@@ -5384,6 +5480,7 @@ impl<'s> Interp<'s> {
             self.keep_repeated(call, (&origin, &asked), args, kwargs, opaque);
         }
         self.external_seen(&result);
+        self.give_buffers(args, kwargs);
         let result = Some(result);
         if shown.starts_with("pathlib.") {
             self.note_path_class_call(shown, args, kwargs, &result);
@@ -5956,12 +6053,83 @@ impl<'s> Interp<'s> {
         if !self.take_ints(&name, &mut args, &mut kwargs)? {
             return Ok(None);
         }
+        if let (Value::DateTime(_), "replace") = (obj, method)
+            && let Some(zone) = take_zone(&mut args, &mut kwargs)
+        {
+            let naive = self.flow(special_method(obj, method, &args, &kwargs))?;
+            return self.with_zone(naive, zone);
+        }
         let r = self.flow(special_method(obj, method, &args, &kwargs));
         let mut all = vec![obj.clone()];
         all.extend_from_slice(&args);
         let named = |(k, v): &(String, Value)| Value::tuple(vec![Value::str(k), v.clone()]);
         all.extend(kwargs.iter().map(named));
         self.or_outside(&format!("{}.{method}", obj.type_name()), &all, r)
+    }
+
+    /// `name(*args, **kwargs)` of a class the run models; `all` are the
+    /// arguments as they name a value from outside.
+    fn construct_known(
+        &mut self,
+        name: &str,
+        mut args: Vec<Value>,
+        mut kwargs: Vec<(String, Value)>,
+        all: &[Value],
+    ) -> R<Val> {
+        if name == "datetime.datetime"
+            && let Some(zone) = take_zone(&mut args, &mut kwargs)
+        {
+            let r = self.flow(stdlib_construct(name, &args, &kwargs));
+            let naive = self.or_outside(name, all, r)?;
+            return match naive {
+                Some(Value::DateTime(_)) => self.with_zone(naive, zone),
+                // Named by all arguments, the zone among them.
+                other => Ok(other),
+            };
+        }
+        let r = self.flow(stdlib_construct(name, &args, &kwargs));
+        self.or_outside(name, all, r)
+    }
+
+    /// The date and time `naive` in the time zone `zone`: a value from
+    /// outside the analyzed code named by both, whose fields are known.
+    fn with_zone(&mut self, naive: Val, zone: Value) -> R<Val> {
+        let Some(naive) = naive else {
+            return Ok(None);
+        };
+        if builtin_value(&zone) {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!(
+                    "tzinfo argument must be None or of a tzinfo subclass, not type '{}'",
+                    zone.type_name()
+                ),
+            });
+        }
+        self.external_called();
+        let made = self.external_text(
+            "datetime.datetime.replace",
+            vec![naive.clone(), zone.clone()],
+        );
+        if let Some(Value::Object(o)) = &made {
+            self.zoned.insert(o.class.clone(), (naive, zone));
+        }
+        Ok(made)
+    }
+
+    /// A field of a date and time with a time zone (see `with_zone`).
+    fn zoned_attribute(&mut self, o: &value::Object, attr: &str) -> R<Val> {
+        match (attr, self.zoned.get(&o.class)) {
+            ("tzinfo", Some((_, zone))) => Ok(Some(zone.clone())),
+            (
+                "year" | "month" | "day" | "hour" | "minute" | "second" | "microsecond",
+                Some((naive, _)),
+            ) => {
+                let naive = naive.clone();
+                self.value_attribute(&naive, attr, 0)
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The outcome `r` of `name(*args)`, a function or method the run
@@ -12534,6 +12702,12 @@ impl<'s> Interp<'s> {
                 None
             };
             if let Some(entered) = entered {
+                if let Value::Object(o) = &cm
+                    && let Some(stream) = redirects(&o.class)
+                {
+                    let to = self.module_state.insert(stream.to_owned(), entered.clone());
+                    self.redirected.push(to);
+                }
                 if let Some(target) = &item.optional_vars
                     && let Some(ctl) = self.assign(f, target, entered, depth)?
                 {
@@ -15686,6 +15860,9 @@ impl<'s> Interp<'s> {
                         if let Some(v) = self.path_attribute(o, attr) {
                             return Ok(v);
                         }
+                        if let Some(v) = self.zoned_attribute(o, attr)? {
+                            return Ok(Some(v));
+                        }
                         if let Some(v) = self.changed_member(&obj, attr, depth)? {
                             return Ok(v);
                         }
@@ -16719,12 +16896,21 @@ impl<'s> Interp<'s> {
             // descriptor or `__setattr__` (a lazily computed attribute).
             Expr::Subscript(s) if let Some(owner) = dict_owner(f, &s.value) => {
                 let obj = self.eval(f, owner, depth)?;
+                // `None.__dict__` fails before the key is looked at.
+                if let Some(v) = &obj
+                    && builtin_attr_table(v)
+                        .is_some_and(|attrs| attrs.binary_search(&"__dict__").is_err())
+                {
+                    self.value_attribute(v, "__dict__", depth)?;
+                }
                 let key = self.eval(f, &s.slice, depth)?;
                 match (obj, key, v) {
                     (Some(Value::Object(o)), Some(Value::Str(name)), Some(v))
-                        if o.kind == value::ObjectKind::Plain
+                        if o.kind != value::ObjectKind::NamedTuple
                             && !value::is_placeholder(&o.class)
-                            && !o.unresolved =>
+                            && !o.unresolved
+                            && (o.kind == value::ObjectKind::Plain
+                                || !self.has_slots(&o.class)) =>
                     {
                         o.set(&name, v);
                         Ok(None)
@@ -17034,6 +17220,15 @@ impl<'s> Interp<'s> {
                 && matches!(o.class.as_str(), "io.StringIO" | "io.BytesIO")
             {
                 o.set("closed", Value::Bool(true));
+            }
+            if let Value::Object(o) = obj
+                && let Some(stream) = redirects(&o.class)
+                && let Some(before) = self.redirected.pop()
+            {
+                match before {
+                    Some(v) => self.module_state.insert(stream.to_owned(), v),
+                    None => self.module_state.remove(stream),
+                };
             }
             return Ok(Some(Value::Bool(false)));
         }
@@ -19937,8 +20132,7 @@ impl<'s> Interp<'s> {
                         .iter()
                         .map(|(k, v)| Value::tuple(vec![Value::str(k), v.clone()])),
                 );
-                let r = self.flow(stdlib_construct(c, &known, &kwargs));
-                self.or_outside(c, &all, r)
+                self.construct_known(c, known, kwargs, &all)
             }
             Value::Class(c) => {
                 if args.iter().any(Option::is_none) {
@@ -22000,6 +22194,14 @@ impl<'s> Interp<'s> {
         if !matches!(o.class.as_str(), "io.StringIO" | "io.BytesIO") {
             return None;
         }
+        if let Some(Value::Object(held)) = iobuf::holder(o, method) {
+            return Some(Ok(self.external_on(
+                &held,
+                &format!(".{method}"),
+                args,
+                kwargs,
+            )));
+        }
         if let Some(r) = self.outside_buffer(o, method, args, kwargs) {
             return Some(Ok(r));
         }
@@ -22012,6 +22214,40 @@ impl<'s> Interp<'s> {
             ))),
             Err(e) => Err(e),
         })
+    }
+
+    /// Buffers given to code outside the analyzed one (`image.save(out)`,
+    /// `Console(file=out)`, `ZipFile(out, "w")`): it may write into them,
+    /// then or later, so what they hold is a value from outside from now on.
+    fn give_buffers(&mut self, args: &[Val], kwargs: &[(String, Val)]) {
+        fn walk(v: &Value, depth: usize, out: &mut Vec<Value>) {
+            match v {
+                Value::Object(o) if iobuf::is_buffer(&o.class) && !iobuf::given(o) => {
+                    out.push(v.clone());
+                }
+                Value::List(l) if depth < 3 => {
+                    l.quiet().iter().for_each(|x| walk(x, depth + 1, out));
+                }
+                Value::Tuple(t) if depth < 3 => t.iter().for_each(|x| walk(x, depth + 1, out)),
+                Value::Dict(d) if depth < 3 => {
+                    d.quiet().iter().for_each(|(_, x)| walk(x, depth + 1, out));
+                }
+                _ => {}
+            }
+        }
+        let mut found = Vec::new();
+        for v in args.iter().chain(kwargs.iter().map(|(_, v)| v)).flatten() {
+            walk(v, 0, &mut found);
+        }
+        for v in found {
+            let Value::Object(o) = &v else { continue };
+            let Some(held) = o.get(iobuf::BUF) else {
+                continue;
+            };
+            if let Some(now) = self.external_text(&o.class.clone(), vec![held]) {
+                iobuf::give(o, now);
+            }
+        }
     }
 
     /// The lines of a buffer whose contents are from outside the analyzed
@@ -22142,6 +22378,21 @@ impl<'s> Interp<'s> {
                 _ => self
                     .unknown("os.getenv() with these arguments is outside the simulation subset"),
             });
+        }
+        // `with redirect_stdout(io.StringIO()) as out:`, also to an object
+        // of the analyzed code that has a `write`.
+        if let Some(full) = resolved
+            && redirects(full).is_some()
+            && let [Some(to)] = args
+            && !self.is_outside(to)
+            && (matches!(to, Value::Object(o) if o.class == "io.StringIO" && !iobuf::given(o))
+                || self.has_method(to, "write"))
+        {
+            let obj = value::plain_object(full);
+            if let Value::Object(o) = &obj {
+                o.set("to", to.clone());
+            }
+            return Some(Some(obj));
         }
         // `with suppress(KeyError, OSError):` swallows those exceptions.
         if resolved == Some("contextlib.suppress") {
@@ -24048,6 +24299,13 @@ impl<'s> Interp<'s> {
                     }
                     Ok(Some(l.borrow_mut().remove(j as usize)))
                 }
+                ("pop", [x]) if builtin_value(x) && !matches!(x, Value::BigInt(_)) => {
+                    let kind = x.type_name();
+                    return raise(
+                        "TypeError",
+                        format!("'{kind}' object cannot be interpreted as an integer"),
+                    );
+                }
                 ("index", [x]) => {
                     let items = l.borrow().clone();
                     for (i, item) in items.iter().enumerate() {
@@ -24799,6 +25057,16 @@ impl<'s> Interp<'s> {
                     "hasattr" => Some(Value::Bool(false)),
                     _ => known.get(2).cloned(),
                 })
+            }
+            // A field of a date and time with a time zone.
+            ("getattr" | "hasattr", [Value::Object(o), Value::Str(name)])
+            | ("getattr", [Value::Object(o), Value::Str(name), _])
+                if let Some(v) = self.zoned_attribute(o, name)? =>
+            {
+                Ok(Some(match builtin {
+                    "hasattr" => Value::Bool(true),
+                    _ => v,
+                }))
             }
             // An attribute of a value from outside the analyzed code:
             // `getattr(v, "x")` and `getattr(v, "x", default)` read it
@@ -28103,6 +28371,23 @@ impl<'s> Interp<'s> {
             {
                 return self.print_to(&to.clone(), &args, &kwargs);
             }
+            // What `sys.stdout` was set to, or `redirect_stdout()` sets.
+            let to = match kwargs.iter().find(|(k, _)| k == "file") {
+                None | Some((_, Some(Value::None))) => Some("sys.stdout"),
+                Some((_, Some(Value::Object(o)))) => {
+                    ["sys.stdout", "sys.stderr"].into_iter().find(|name| {
+                        value::is_external(&o.class) && value::placeholder_label(&o.class) == *name
+                    })
+                }
+                Some(_) => None,
+            };
+            if let Some(Some(Some(to))) = to.map(|name| self.module_state.get(name))
+                && !self.is_outside(to)
+                && (matches!(to, Value::Object(o) if o.class == "io.StringIO")
+                    || self.has_method(to, "write"))
+            {
+                return self.print_to(&to.clone(), &args, &kwargs);
+            }
             // Output is not part of the compared behavior; print returns None.
             self.notes
                 .insert("print() output is not modeled; it returns None".into());
@@ -30303,6 +30588,18 @@ impl<'s> Interp<'s> {
                             && callee.rsplit('.').next() == Some(method.as_str())
                             && matches!(targets.as_slice(), [t] if *t == callee) =>
                     {
+                        // The answers of the run say another class (the
+                        // call graph of the other version knows more of
+                        // them, and asks).
+                        if let Some(told) = self.told_method(obj, method, &callee) {
+                            return match told {
+                                Some(f) => self.call_value(&f, args, kwargs, depth),
+                                None => {
+                                    let of = format!(".{method}");
+                                    Ok(self.external_on(o, &of, &args, &kwargs))
+                                }
+                            };
+                        }
                         let mut all = vec![Some(obj.clone())];
                         all.extend(args);
                         let r =
@@ -30533,8 +30830,7 @@ impl<'s> Interp<'s> {
                 kwargs.into_iter().map(|(k, v)| (k, Some(v))).collect();
             return Ok(self.external_call(name, &args, &kwargs));
         }
-        let r = self.flow(stdlib_construct(name, &args, &kwargs));
-        self.or_outside(name, &all, r)
+        self.construct_known(name, args, kwargs, &all)
     }
 
     /// A call of a function of the standard library that changes what it is
@@ -32059,6 +32355,18 @@ fn kw_ints(
         out[i] = Some(as_int(v)?);
     }
     Ok(out)
+}
+
+/// Takes the time zone out of the arguments of `datetime(...)` or
+/// `replace(...)`: `None` when they give none.
+fn take_zone(args: &mut Vec<Value>, kwargs: &mut Vec<(String, Value)>) -> Option<Value> {
+    if args.len() == 8 && args[7] != Value::None {
+        return args.pop();
+    }
+    let at = kwargs
+        .iter()
+        .position(|(k, v)| k == "tzinfo" && *v != Value::None)?;
+    Some(kwargs.remove(at).1)
 }
 
 pub fn stdlib_construct(name: &str, args: &[Value], kwargs: &[(String, Value)]) -> Flow {
@@ -35834,10 +36142,20 @@ fn opaque_enter(cm: &Value) -> Option<Val> {
         "threading.Lock" | "threading.RLock" => Some(Some(Value::Bool(true))),
         "contextlib.nullcontext" => Some(o.get("enter_result")),
         "contextlib.suppress" => Some(Some(Value::None)),
+        "contextlib.redirect_stdout" | "contextlib.redirect_stderr" => Some(o.get("to")),
         "io.StringIO" | "io.BytesIO" => Some(Some(cm.clone())),
         // `catch_warnings(record=True)` binds a list of warnings: not
         // modeled, so unknown.
         "warnings.catch_warnings" => Some(None),
+        _ => None,
+    }
+}
+
+/// The stream that an object of `class` redirects while its `with` runs.
+fn redirects(class: &str) -> Option<&'static str> {
+    match class {
+        "contextlib.redirect_stdout" => Some("sys.stdout"),
+        "contextlib.redirect_stderr" => Some("sys.stderr"),
         _ => None,
     }
 }
@@ -35951,6 +36269,8 @@ fn is_opaque_stdlib_object(class: &str) -> bool {
             | "warnings.catch_warnings"
             | "contextlib.nullcontext"
             | "contextlib.suppress"
+            | "contextlib.redirect_stdout"
+            | "contextlib.redirect_stderr"
             | "asyncio.Lock"
             | "asyncio.Event"
             | "asyncio.Semaphore"

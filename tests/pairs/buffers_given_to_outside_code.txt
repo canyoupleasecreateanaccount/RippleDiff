@@ -1,0 +1,166 @@
+A buffer given to code outside the repository (`Console(file=out)`,
+`image.save(out)`, `ZipFile(out, "w")`) holds what that code writes: a value
+from outside, not the text it had before. What the code itself prints into it
+is known.
+=== base m.py
+import contextlib
+import csv
+import io
+import zipfile
+
+from rich.console import Console
+from PIL import Image
+
+
+def styled(text: str):
+    console = Console(file=io.StringIO(), width=80)
+    console.print(text, end="")
+    return console.file.getvalue()
+
+
+def drawn(name: str):
+    out = io.BytesIO()
+    Image.open(name).save(out, "PNG")
+    return out.getvalue()
+
+
+def packed(name: str):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr(name, "1")
+    out.seek(0)
+    return out.read()
+
+
+def sized(name: str):
+    out = io.BytesIO()
+    Image.open(name).save(out, "PNG")
+    return len(out.getvalue()) > 0
+
+
+def caught(text: str):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        print(text)
+    return out.getvalue()
+
+
+def table(n: int):
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow([n, "a"])
+    return out.getvalue()
+
+
+def looped(name: str):
+    out = io.StringIO()
+    Console(file=out).print(name)
+    return [line for line in out]
+
+
+def read_only(n: int):
+    src = io.StringIO("a")
+    frame = Image.open(src)
+    return n
+
+
+def own(n: int):
+    out = io.StringIO()
+    out.write(str(n))
+    return out.getvalue()
+
+
+def listed(name: str):
+    out = io.BytesIO()
+    Image.save_all([out, name])
+    return out.getvalue()
+=== head m.py
+import contextlib
+import csv
+import io
+import zipfile
+
+from rich.console import Console
+from PIL import Image
+
+
+def styled(text: str):
+    buffer = io.StringIO()
+    console = Console(file=buffer, width=80)
+    console.print(text, end="")
+    return buffer.getvalue()
+
+
+def drawn(name: str):
+    out = io.BytesIO()
+    image = Image.open(name)
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
+def packed(name: str):
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as z:
+        z.writestr(name, "1")
+    out.seek(0)
+    found = out.read()
+    return found
+
+
+def sized(name: str):
+    out = io.BytesIO()
+    Image.open(name).save(out, "PNG")
+    found = len(out.getvalue()) > 0
+    return found
+
+
+def caught(text: str):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        print(text)
+    found = out.getvalue()
+    return found
+
+
+def table(n: int):
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow([n, "b"])
+    return out.getvalue()
+
+
+def looped(name: str):
+    out = io.StringIO()
+    Console(file=out).print(name)
+    found = [line for line in out]
+    return found
+
+
+def read_only(n: int):
+    src = io.StringIO("a")
+    frame = Image.open(src)
+    return n + 0
+
+
+def own(n: int):
+    out = io.StringIO()
+    out.write(f"{n}")
+    return out.getvalue()
+
+
+def listed(name: str):
+    out = io.BytesIO()
+    Image.save_all([out, name])
+    found = out.getvalue()
+    return found
+=== expect
+m.styled: outside_changed
+m.drawn: same
+m.packed: same
+m.sized: same
+m.caught: same
+m.table: outside_changed
+m.looped: same
+m.read_only: same
+m.own: same
+m.listed: same

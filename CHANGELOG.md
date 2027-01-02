@@ -82,6 +82,8 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
   - Members of an `IntEnum` or `IntFlag`, and objects with `__index__`, wherever Python takes an integer: `bytes([Command.BIND])`, an index, `hex`, `range`, shifts, `math`, `itertools`, `timedelta`, `date`, `"a b".split(" ", n)`.
   - The widths of a format that come from its arguments (`"%*d"`, `"%.*f"`); `math.isqrt`, `math.lcm`, `date.fromordinal`; functions of `math`, `os.path` and other modelled modules held in a value (`f = math.factorial`).
   - `datetime.strptime` of known texts, with its errors, and every form of `date.fromisoformat` and `datetime.fromisoformat`.
+  - Dates with a time zone (`datetime(y, m, d, tzinfo=timezone.utc)`, `when.replace(tzinfo=zone)`): values from outside named by the date and the zone, whose fields are known.
+  - `isdigit`, `isalpha`, `isalnum` and the like of texts in other scripts; `obj.__dict__[name] = value` of dataclasses; the `TypeError` of `list.pop` with something that is no number.
   - What a generator returns (`total = yield from count(rows)`, `StopIteration.value`), and `send()` to one that does not use what it is sent.
   - Coroutines written as generators (`@asyncio.coroutine` with `yield from`), and generator functions behind other decorators from outside (`@defer.inlineCallbacks`, `@pytest.hookimpl(hookwrapper=True)`), when Explore runs them.
   - `super().__doc__`, `fromkeys` of `OrderedDict` and on a dict, and `asyncio.TimeoutError` and `concurrent.futures.TimeoutError` as the `TimeoutError` they are.
@@ -137,6 +139,8 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 
 ### Changed
 
+- `report.html` holds its data compressed: a page with 143 MB of `analysis.json` is 22 MB, one for a small change 4 MB instead of 8, and pages open faster. A page with more than about 500 MB of data stayed empty; now one with 1 GB opens in 8 seconds, and the warning about large pages starts there. Reading it needs a browser from 2023 or later.
+
   - gives `None` to inputs and fields that the code compares with `None`, whatever their annotation says;
   - leaves out an argument that a decorator of the repository gives (`func(connect(), *args, **kwargs)`): such functions failed with `got multiple values for argument` in every case.
 - Loops that only something outside stops (`while True:` around `time.sleep(5)`, `while self.running:`) are run: Explore interrupts them in their third pass and compares what both versions did until then. They were UNKNOWN after using up the steps of a run, and took the longest. A scenario does the same with the stub `"?while in app.monitor is interrupted": true`.
@@ -153,6 +157,12 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - Large repositories take less time: parsers with thousands of string constants, objects that hold thousands of others, class bodies read again for every case, the search for the callers of a function, what importing a module runs in repositories with thousands of modules, and functions held by values, whose code was compared again in every case. On one pull request a run takes 175 seconds instead of more than 600.
 
 ### Fixed
+
+- Three kinds of wrong findings seen in the fourth part of the corpus. A generator wrapped by a decorator that yields the same items again was "changed", because its function has another name. An object from outside ran the method of one class before the change and of another one after it, when the call graph of one version knew fewer classes for the call; both versions now go by the same answers. A call outside the repository that only one version repeats (`print(find())` before `return find()`) gave findings of high confidence from results made up differently for the two calls; they have low confidence now.
+
+- An `io.StringIO` or `io.BytesIO` given to code outside the repository (`Console(file=out)`, `image.save(out)`) was read back as empty, with high confidence: a change that only gave the stream a name looked like a changed result. What it holds is a value from outside now. `print` writes into the stream that `sys.stdout` is set to or that `redirect_stdout()` sets.
+
+- `UnboundLocalError` and `NameError` that only one version raises are a changed error also when the other version goes on to code outside the repository. They were shown as a different use of outside code.
 
 - With `--cache-dir`, a call graph kept from a run in which the same files were the new version was read wrongly when they became the base of the next run, or the other way round: calls lost their targets, and the report left out changed calls and callers. This is the usual order in CI, where the head of one pull request is the base of the next. Versions 0.8.0 and 0.9.0 have this fault; without `--cache-dir` they are not affected.
 

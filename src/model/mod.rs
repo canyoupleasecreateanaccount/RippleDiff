@@ -1278,6 +1278,9 @@ pub struct ExploreCase {
     /// [`SideRun::followed`] of either version.
     #[serde(skip)]
     pub followed: bool,
+    /// The questions about values from outside that only one version asked.
+    #[serde(skip)]
+    pub asked_by_one: Vec<String>,
     /// How far a changed output or error can be trusted, for cases that
     /// have one (docs/SIMULATION.md, "Confidence of a finding").
     #[serde(skip_serializing_if = "Option::is_none")]

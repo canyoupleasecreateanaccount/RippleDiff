@@ -1,0 +1,102 @@
+Dates and times with a time zone: values from outside that are named by both and know their fields.
+=== base m.py
+import datetime as dt
+from datetime import datetime, timedelta, timezone
+
+
+def as_utc(value: datetime):
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return [value, 1]
+
+
+def made(y: int):
+    return [datetime(y, 1, 2, tzinfo=timezone.utc), 1]
+
+
+def made_by_place(y: int):
+    return [datetime(y, 1, 2, 3, 4, 5, 6, timezone.utc), 1]
+
+
+def text(day: dt.date):
+    start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    return start.isoformat() + "x" * 1
+
+
+def other_zone(value: datetime):
+    return [value.replace(tzinfo=timezone(timedelta(hours=1)))]
+
+
+def late(value: datetime):
+    now = datetime(2024, 5, 17, tzinfo=timezone.utc)
+    if value.replace(tzinfo=timezone.utc) < now - timedelta(days=1):
+        return "late"
+    return "in time"
+
+
+def same(value: datetime):
+    stamp = value.replace(tzinfo=timezone.utc).timestamp()
+    return stamp
+
+
+def bad(y: int):
+    return [datetime(y, 13, 1, tzinfo=timezone.utc), 1]
+
+
+def no_zone(value: datetime):
+    return [value.replace(tzinfo=None), 1]
+=== head m.py
+import datetime as dt
+from datetime import datetime, timedelta, timezone
+
+
+def as_utc(value: datetime):
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return [value, 2]
+
+
+def made(y: int):
+    return [datetime(y, 1, 2, tzinfo=timezone.utc), 2]
+
+
+def made_by_place(y: int):
+    return [datetime(y, 1, 2, 3, 4, 5, 6, timezone.utc), 2]
+
+
+def text(day: dt.date):
+    start = datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
+    return start.isoformat() + "x" * 2
+
+
+def other_zone(value: datetime):
+    return [value.replace(tzinfo=timezone(timedelta(hours=2)))]
+
+
+def late(value: datetime):
+    now = datetime(2024, 5, 17, tzinfo=timezone.utc)
+    if value.replace(tzinfo=timezone.utc) < now - timedelta(days=2):
+        return "late"
+    return "in time"
+
+
+def same(value: datetime):
+    stamp = value.replace(tzinfo=timezone.utc).timestamp()
+    return stamp
+
+
+def bad(y: int):
+    return [datetime(y, 13, 1, tzinfo=timezone.utc), 2]
+
+
+def no_zone(value: datetime):
+    return [value.replace(tzinfo=None), 2]
+=== expect
+m.as_utc: output_changed
+m.bad: same_error output_changed
+m.late: same outside_changed
+m.made: same_error output_changed
+m.made_by_place: same_error output_changed
+m.no_zone: output_changed
+m.other_zone: outside_changed
+m.text: output_changed

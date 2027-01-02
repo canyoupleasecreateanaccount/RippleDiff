@@ -14537,6 +14537,47 @@ fn a_class_pattern_on_an_outside_value_asks_isinstance() {
     );
 }
 
+/// A version that asks outside code once more (`print(find())` before
+/// `return find()`) gives another result only where the case answers the two
+/// calls differently: that is made up, so the finding has low confidence. A
+/// loop that asks until the answer changes needs such answers, and its
+/// findings keep theirs.
+#[test]
+fn a_repeated_outside_call_makes_no_certain_finding() {
+    let before = "from shop import client\n\n\ndef board():\n    rows = list(client.find({}))[:10]\n    return rows\n\n\ndef polled():\n    while not client.status():\n        pass\n    return 1\n";
+    let after = before
+        .replace(
+            "    rows = list(client.find({}))[:10]\n    return rows\n",
+            "    print(list(client.find({}))[:10])\n    return list(client.find({}))[:10]\n",
+        )
+        .replace("return 1", "return 2");
+    let repo = scenario_repo(before, &after);
+    let out = tempfile::tempdir().unwrap();
+    let args = ["--base", "HEAD~1", "--explore", "--no-html"];
+    let o = analyze(&repo, out.path(), &args);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let data = report(out.path());
+    let of = |name: &str| -> Vec<(String, String)> {
+        let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+        exploration(&data, name)["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["output_changed"] == true)
+            .map(|c| (text(&c["confidence"]), text(&c["confidence_reason"])))
+            .collect()
+    };
+    let board = of("m.board");
+    assert!(!board.is_empty(), "{data:#}");
+    for (level, why) in &board {
+        assert_eq!(level, "low");
+        assert!(why.contains("another number of times"), "{why}");
+    }
+    let polled = of("m.polled");
+    assert!(!polled.is_empty(), "{data:#}");
+    assert!(polled.iter().all(|(level, _)| level != "low"), "{polled:?}");
+}
+
 /// Code that splits URLs and compares the host (`urlsplit(u).hostname ==
 /// "api.qa.example.ai"`) is explored with that host as a URL, and the split
 /// is computed rather than made up (wandb). A changed result that no
@@ -15940,7 +15981,7 @@ def pay(amount: int) -> int:
     let read = |name: &str| std::fs::read_to_string(out.path().join(name)).unwrap();
     first(&read("summary.md"), "#### 1. ");
     first(&read("verify-prompt.md"), "## Findings");
-    assert!(read("report.html").contains("\"likely_errors\":[{"));
+    assert!(read("analysis.json").contains("\"likely_errors\": [\n"));
 }
 
 /// Docstrings, comments and annotations change nothing a run does, unless

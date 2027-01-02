@@ -185,17 +185,21 @@ fn report_html_is_self_contained_and_escaped() {
         let html = std::fs::read_to_string(out.join("report.html")).unwrap();
         assert!(html.contains("http-equiv=\"Content-Security-Policy\""));
         assert!(html.contains("connect-src 'none'"));
-        // Exactly the three script elements we write (data, wasm, app), each at
-        // the start of a line. (The app's own code contains a "<script>" string
+        // Only the script elements we write (data, wasm, app), each at the
+        // start of a line. (The app's own code contains a "<script>" string
         // literal, which is inert because it cannot close an element.)
+        let data =
+            "\n<script type=\"application/octet-stream\" class=\"ripplediff-data\" data-path=\"";
+        let data = html.matches(data).count();
+        assert!(data > 3, "{data} data elements");
         assert_eq!(
             html.matches("\n<script").count(),
-            3,
+            data + 2,
             "unexpected script elements"
         );
         assert_eq!(
             html.to_ascii_lowercase().matches("</script").count(),
-            3,
+            data + 2,
             "embedded text closed a script element"
         );
         assert!(!html.contains("<script src"), "no external scripts");

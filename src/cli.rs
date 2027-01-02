@@ -2139,14 +2139,17 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         .into());
     }
     report::prepare_output(&args.out)?;
-    let Built { report, bundles } = build_report(args)?;
+    let Built {
+        mut report,
+        bundles,
+    } = build_report(args)?;
     let path = report::write_json(&args.out, &report).map_err(|e| ReportError(format!("{e:#}")))?;
     let prompt_text = report::prompt::render(&report, &bundles.0, &bundles.1);
     let html = if args.no_html {
         None
     } else {
         Some(
-            report::html::write(&args.out, &report, &bundles.0, &bundles.1, &prompt_text)
+            report::html::write(&args.out, &mut report, &bundles.0, &bundles.1, &prompt_text)
                 .map_err(|e| ReportError(format!("{e:#}")))?,
         )
     };
@@ -2358,10 +2361,9 @@ fn analyze(args: &AnalyzeArgs) -> Result<i32> {
         }
     }
     say!("Report: {}", path.display());
-    if let Some(h) = &html {
-        say!("Interactive report: {}", h.display());
-        let bytes = std::fs::metadata(h).map_or(0, |m| m.len());
-        if let Some(warning) = report::html::size_warning(bytes) {
+    if let Some(page) = &html {
+        say!("Interactive report: {}", page.path.display());
+        if let Some(warning) = report::html::size_warning(page.data_bytes) {
             say!("  {warning}");
         }
     }

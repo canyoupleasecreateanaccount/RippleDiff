@@ -260,11 +260,11 @@ Left:
   many of them could take a larger budget by default.
 - 27,584 of 140,840 functions fail with the same error in every case.
 - Size of the reports: `analysis.json` is over 100 MB in 157 of the 2,350
-  runs whose report was kept (26 of 2,144 in 0.8.0) and over 500 MB in 4,
-  where a browser no longer opens `report.html`. Two thirds are the edges
-  and nodes of both snapshots and their matches. Compress the data in the
-  page, leave out what the page does not show, and cap the callers kept by
-  distance.
+  runs whose report was kept (26 of 2,144 in 0.8.0) and over 500 MB in 4.
+  Two thirds are the edges and nodes of both snapshots and their matches.
+  `report.html` holds them compressed since 1.0.0 and opens with 1 GB of
+  them. Left: leave out what the page does not show, and cap the callers
+  kept by distance.
 - Memory and time of the static phase: modelscope over 11 GB, 1Cat-vLLM
   and mlx-vlm over 13 GB with Explore, ludwig over 600 s. In 1.0.0 ids,
   labels and slots are shared texts: dagster (34 MB of Python) peaks at
@@ -846,7 +846,8 @@ goal is 30%. The sixth pilot ranks the first reason a run became unknown
 - Exception objects for the remaining errors the evaluator raises itself
   (those whose wording is not yet checked against CPython), and attributes
   set by custom exception constructors beyond `args`.
-- Aware datetimes and `tzinfo` subclasses (dateutil).
+- What aware datetimes compute, and `tzinfo` subclasses (dateutil): an aware
+  date is a value from outside with known fields.
 - `getattr` on str and other builtin values, `hasattr` beyond objects.
 - More of the standard library: `fractions.Fraction`,
   `urllib.parse`, `pathlib.Path`, `array`; `sort_keys` with keys of mixed

@@ -279,6 +279,12 @@ Pure standard-library functions (also as values: `map(json.dumps, xs)`,
 - In-memory streams: `io.StringIO` and `io.BytesIO` (`write`,
   `writelines`, `getvalue`, `read`, `readline`, `readlines`, `seek`,
   `tell`, `truncate`, `close`, `with`), with CPython's errors.
+  A stream given to code outside the analyzed one (`Console(file=out)`,
+  `image.save(out)`, `ZipFile(out, "w")`, `csv.writer(out)`) may be written
+  into from then on, so what it holds is a value from outside.
+- `print` into a stream: given as `file=`, set as `sys.stdout`, or set by
+  `with redirect_stdout(out)` and `redirect_stderr(out)`, also an object of
+  the analyzed code with a `write`.
 - asyncio primitives of a single task: `asyncio.Lock`, `Semaphore`,
   `BoundedSemaphore` (`async with`, `await acquire()`, `release`,
   `locked`) and `Event` (`set`, `clear`, `is_set`, `await wait()`). A
@@ -585,7 +591,8 @@ including `from module import *` (the module's `__all__` or public
 names) and imports inside a function (`from .timing import STRONG`).
 Builtin types and exceptions are values (`kinds = (bytes,
 bytearray)`), as are module-level aliases such as `text_type = str`.
-`print()` returns None; its output is not compared.
+`print()` returns None; its output is compared only where the code keeps it
+in a stream.
 
 Each run starts from a freshly imported module: a name that functions
 rebind with `global` starts at its module-level value and keeps what the
@@ -978,7 +985,10 @@ which attributes were given one.
 `Decimal` follows the default context (28 digits, `ROUND_HALF_EVEN`), with
 `NaN` and `Infinity`, the methods of the type, and all format specs but
 those with `#`.
-Dates have no time zone: an aware one is a value from outside or UNKNOWN.
+Dates have no time zone: an aware one (`datetime(..., tzinfo=zone)`,
+`when.replace(tzinfo=zone)`) is a value from outside, named by the date
+without the zone and by the zone. Its fields from `year` to `microsecond` and
+its `tzinfo` are known, and a date that does not exist fails as in CPython.
 `date.fromisoformat` and `datetime.fromisoformat` read the texts CPython 3.13
 does (`20240102T0304`, `2024-W05-3`), with its errors; a text with an offset
 gives an aware time, thus a value from outside. `fromordinal` gives a date.
@@ -1808,11 +1818,16 @@ What this assumes, and each run's diagnostics say so when it applies:
   Where it finds the method in several classes, the run asks which of
   them the object is an instance of (`?isinstance(shape, app.Circle)`),
   the most derived first; when it is of none of them, or there are more
-  than five, the call goes outside. An external value read from an attribute that a class of the
-  analyzed code declares as one class of the analyzed code (`origin:
-  Station | None` on the class of an input `req: Request`) is taken to be
-  of that class: `req.origin.id_for(n)` runs `Station.id_for` with the
-  external value as `self`.
+  than five, the call goes outside. These answers hold for both versions:
+  where the call graph of one version resolves the call into one class
+  only, and an answer says that the object is of another one, the method
+  of that class runs there too. An object that is not a `Shape` is no
+  `Circle` either, whatever is answered for `Circle`. An external value
+  read from an attribute that a class of the analyzed code declares as one
+  class of the analyzed code (`origin: Station | None` on the class of an
+  input `req: Request`) is taken to be of that class:
+  `req.origin.id_for(n)` runs `Station.id_for` with the external value as
+  `self`.
 
 A class can derive from `dict`, `list`, `set`, `collections.OrderedDict` or
 `collections.defaultdict`. Its objects keep the items in a plain container
@@ -2106,6 +2121,13 @@ occur. Every such case that is not unknown carries `confidence` (`high`,
 | high | The returned value changed and the case does not rely on code outside the repository: no question about an outside value decided it and the result holds none. Results of calls outside the repository may be made up (a stub), but the code asks nothing about them. |
 | medium | The change relies on made-up values for code outside the repository. |
 | medium | The error changed for made-up inputs, which real callers may not pass. |
+
+A case that is not low by these rules becomes low when one version makes a
+call outside the repository more often than the other (`print(find())`
+before `return find()`), and the case answers a question about the results
+of the two calls differently. Only when other cases answer both alike: a
+loop that asks until the answer changes comes to its second call with no
+such case.
 
 The rules come from 120 findings of the full rerun after 0.7.0, picked at
 random and checked by hand against the source (PILOT.md, "Precision of
@@ -2428,7 +2450,7 @@ first line of the message.
 
 `asyncio` beyond `sleep`, `gather`, `wait_for`, `shield`, `run` and its locks and events, `__enter__()` and `__aenter__()` of an `@contextmanager` or `@asynccontextmanager` object called by name, pydantic validation beyond the values a field keeps, generators that change containers the code reading them looks at in between,
 what a metaclass with `__prepare__`, with `__getattr__` or with class keywords given as `**kwargs` does to its classes, classes with `__getattribute__`, classes with `int`, `float`, `str`, `bytes` or `tuple` as base,
-aware datetimes (`tzinfo=`, `fold=`), I/O, network and the standard library beyond what is
+`fold=` of datetimes, what aware datetimes compute, I/O, network and the standard library beyond what is
 listed. Calls to them can be given a stub value in a scenario; exploration
 stubs calls into project code whose result is unknown, including an
 unchanged helper that stopped on an outside value it was given (`int(seg)`

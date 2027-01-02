@@ -1,0 +1,119 @@
+Which class an object from outside is of: the call graph of the new version
+finds the method of one class only, and the answers to the questions of the old
+version say that the object is of another one. The method of that class runs in
+both versions.
+=== base m.py
+from abc import abstractmethod
+
+
+class System:
+    @abstractmethod
+    def look(self, h):
+        pass
+
+    @abstractmethod
+    def states(self, h, n):
+        pass
+
+
+class Single(System):
+    def look(self, h):
+        h.size = h.spatial
+
+    def states(self, h, n):
+        if h.spatial == 1:
+            kind = "one"
+        elif h.spatial == 2:
+            kind = "flat"
+        return [kind, n]
+
+
+class Pair(System):
+    def look(self, h):
+        h.size = h.spatial * 2
+
+
+class Fermions(Pair):
+    def states(self, h, n):
+        return ["fermions", n]
+
+
+class Hamiltonian:
+    def __init__(self, particles, spatial: int):
+        self.particles = particles
+        self.spatial = spatial
+        self.size = 0
+        self.particles.look(self)
+
+    def solve(self, count: int):
+        return self.particles.states(self, count)
+
+
+def run_one():
+    return Hamiltonian(Single(), 1).solve(1)
+
+
+def run_two():
+    return Hamiltonian(Fermions(), 2).solve(1)
+=== head m.py
+from abc import abstractmethod
+
+
+class System:
+    @abstractmethod
+    def look(self, h):
+        pass
+
+    @abstractmethod
+    def states(self, h, n):
+        pass
+
+
+class Single(System):
+    def look(self, h):
+        h.size = h.spatial
+
+    def states(self, h, n):
+        if h.spatial == 1:
+            kind = "one"
+        elif h.spatial == 2:
+            kind = "flat"
+        elif h.spatial == 3:
+            kind = "space"
+        return [kind, n]
+
+
+class Pair(System):
+    def look(self, h):
+        h.size = h.spatial * 2
+
+
+class Fermions(Pair):
+    def states(self, h, n):
+        return ["fermions", n]
+
+
+class Hamiltonian:
+    def __init__(self, particles, spatial: int):
+        self.particles = particles
+        self.spatial = spatial
+        self.size = 0
+        self.particles.look(self)
+
+    def solve(self, count: int):
+        found = self.particles.states(self, count)
+        return found
+
+
+def run_one():
+    return Hamiltonian(Single(), 1).solve(1)
+
+
+def run_two():
+    return Hamiltonian(Single(), 2).solve(1)
+=== expect
+m.Hamiltonian.__init__: same
+m.Hamiltonian.solve: same same_error outside_changed branch_changed error_changed
+m.Single.states: same same_error branch_changed error_changed
+m.run_one: same
+m.run_two: output_changed

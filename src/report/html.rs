@@ -7,16 +7,19 @@
 //! The page loads nothing from the network: a Content-Security-Policy
 //! allows only the embedded script (named by its SHA-256 hash, so no other
 //! inline script or event handler attribute runs), inline style, wasm
-//! compilation, and a Worker created from a Blob. Repository data is embedded as JSON in a
-//! non-executable script element, with `<`, `>` and `&` written as JSON
-//! `\uXXXX` escapes so it cannot end the element or open a comment; the
-//! frontend renders all strings as text. The frontend's own script and style
-//! are embedded as built, after a check that they contain nothing that
-//! would end their element.
+//! compilation, and a Worker created from a Blob. Repository data is embedded
+//! in non-executable script elements as base64 of gzipped JSON, so no text of
+//! it can end an element or open a comment; the frontend renders all strings
+//! as text. The long lists of the report are elements of their own, in parts
+//! a browser can hold as one string. The frontend's own script and style are
+//! embedded as built, after a check that they contain nothing that would end
+//! their element.
 
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use flate2::{Compression, write::GzEncoder};
 use serde::Serialize;
 
 use crate::languages::python::bundle::BundleData;
@@ -101,40 +104,146 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     digest
 }
 
-#[derive(Serialize)]
-struct Bundles<'a> {
-    before: &'a BundleData,
-    after: &'a BundleData,
-}
-
+/// The report without its long lists and the modules, which are parts of
+/// their own.
 #[derive(Serialize)]
 struct Embedded<'a> {
     report: &'a AnalysisReport,
-    bundles: Bundles<'a>,
+    bundles: Bundles,
     /// The text of `verify-prompt.md`, for the report's copy button.
     verify_prompt: &'a str,
 }
 
-/// Serialized JSON made safe inside a `<script>` element.
-///
-/// In serialized JSON these characters occur only inside strings, where a
-/// `\uXXXX` escape means the same character, so the parsed value does not
-/// change. Without `<` the text cannot contain `</script` or `<!--`.
-/// U+2028 and U+2029 are escaped because some tools still read them as line
-/// ends in script text.
-fn json_for_script(json: &str) -> String {
-    let mut out = String::with_capacity(json.len() + json.len() / 32);
-    for c in json.chars() {
-        match c {
-            '<' => out.push_str("\\u003c"),
-            '>' => out.push_str("\\u003e"),
-            '&' => out.push_str("\\u0026"),
-            '\u{2028}' => out.push_str("\\u2028"),
-            '\u{2029}' => out.push_str("\\u2029"),
-            c => out.push(c),
+#[derive(Serialize)]
+struct Bundles {}
+
+/// JSON text in one element, in bytes before it is compressed. The page reads
+/// each element as one string; the longest string of Chromium is about
+/// 512 MB.
+const PART_BYTES: u64 = 32 << 20;
+
+/// A writer that counts what goes through it.
+struct Counted<W> {
+    inner: W,
+    bytes: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.bytes += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+type Part = Counted<BufWriter<GzEncoder<Vec<u8>>>>;
+
+/// The script elements that hold the report's data.
+#[derive(Default)]
+struct Parts {
+    html: String,
+    /// Bytes of JSON in them before it was compressed.
+    bytes: u64,
+}
+
+impl Parts {
+    fn open() -> Part {
+        // The serializer writes a few bytes at a time, which the encoder
+        // takes twice as long for.
+        let gz = GzEncoder::new(Vec::new(), Compression::new(LEVEL));
+        Counted {
+            inner: BufWriter::with_capacity(1 << 16, gz),
+            bytes: 0,
         }
     }
-    out
+
+    /// `path` says where in the data the JSON belongs; the page splits it at
+    /// the dots.
+    fn close(&mut self, path: &str, part: Part) -> Result<()> {
+        self.bytes += part.bytes;
+        let gz = part.inner.into_inner().map_err(io::Error::from);
+        let gz = gz
+            .and_then(GzEncoder::finish)
+            .context("cannot compress report data")?;
+        self.html.push_str(
+            "<script type=\"application/octet-stream\" class=\"ripplediff-data\" data-path=\"",
+        );
+        self.html.push_str(path);
+        self.html.push_str("\">");
+        self.html.push_str(&base64(&gz));
+        self.html.push_str("</script>\n");
+        Ok(())
+    }
+
+    fn value(&mut self, path: &str, value: &impl Serialize) -> Result<()> {
+        let mut part = Self::open();
+        serde_json::to_writer(&mut part, value).context("cannot serialize report data")?;
+        self.close(path, part)
+    }
+
+    /// A list in as many elements as it needs; the page puts them together.
+    fn rows<T: Serialize>(&mut self, path: &str, rows: &[T], part_bytes: u64) -> Result<()> {
+        let mut rest = rows.iter().peekable();
+        while rest.peek().is_some() {
+            let mut part = Self::open();
+            let mut mark = b'[';
+            while part.bytes < part_bytes
+                && let Some(row) = rest.next()
+            {
+                part.write_all(&[mark])?;
+                serde_json::to_writer(&mut part, row).context("cannot serialize report data")?;
+                mark = b',';
+            }
+            part.write_all(b"]")?;
+            self.close(path, part)?;
+        }
+        Ok(())
+    }
+}
+
+/// Compression of the embedded data: this level makes the lists of a large
+/// report about as small as the highest one, in a fraction of its time.
+const LEVEL: u32 = 4;
+
+/// The data of the page as script elements. The long lists are taken out of
+/// the report while the rest of it is written, and put back.
+fn data_elements(
+    report: &mut AnalysisReport,
+    before: &BundleData,
+    after: &BundleData,
+    verify_prompt: &str,
+    part_bytes: u64,
+) -> Result<Parts> {
+    let mut parts = Parts::default();
+    macro_rules! lists {
+        ($($path:literal $($field:ident).+;)+) => {
+            $(parts.rows($path, &report.$($field).+, part_bytes)?;)+
+            let taken = ($(std::mem::take(&mut report.$($field).+),)+);
+            let written = parts.value("", &Embedded { report, bundles: Bundles {}, verify_prompt });
+            ($(report.$($field).+,)+) = taken;
+            written?;
+        };
+    }
+    lists! {
+        "report.snapshots.before.nodes" snapshots.before.nodes;
+        "report.snapshots.before.edges" snapshots.before.edges;
+        "report.snapshots.before.unresolved_calls" snapshots.before.unresolved_calls;
+        "report.snapshots.after.nodes" snapshots.after.nodes;
+        "report.snapshots.after.edges" snapshots.after.edges;
+        "report.snapshots.after.unresolved_calls" snapshots.after.unresolved_calls;
+        "report.matches" matches;
+        "report.impacts" impacts;
+        "report.value_impacts" value_impacts;
+        "report.node_matches" node_matches;
+        "report.explorations" explorations;
+    }
+    parts.value("bundles.before", before)?;
+    parts.value("bundles.after", after)?;
+    Ok(parts)
 }
 
 /// Whether `text` contains the ASCII `needle`, ignoring ASCII case.
@@ -184,28 +293,27 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-pub fn render(
-    report: &AnalysisReport,
+/// The page, and how many bytes of JSON it holds before compression.
+fn render(
+    report: &mut AnalysisReport,
     before: &BundleData,
     after: &BundleData,
     verify_prompt: &str,
-) -> Result<String> {
+) -> Result<(String, u64)> {
     anyhow::ensure!(
         script_is_embeddable(APP_JS) && style_is_embeddable(APP_CSS),
         "the built report assets contain text that would end their HTML element; rebuild them"
     );
-    let data = serde_json::to_string(&Embedded {
-        report,
-        bundles: Bundles { before, after },
-        verify_prompt,
-    })
-    .context("cannot serialize report data")?;
+    let data = data_elements(report, before, after, verify_prompt, PART_BYTES)?;
+    let mut wasm = GzEncoder::new(Vec::new(), Compression::new(LEVEL));
+    wasm.write_all(SIMULATOR_WASM)?;
+    let wasm = base64(&wasm.finish()?);
     let title = format!(
         "RippleDiff {}..{}",
         &report.comparison.base_sha[..report.comparison.base_sha.len().min(8)],
         &report.comparison.head_sha[..report.comparison.head_sha.len().min(8)]
     );
-    Ok(format!(
+    let html = format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">\n\
@@ -213,37 +321,45 @@ pub fn render(
 <title>{title}</title>\n<style>{css}</style>\n</head>\n<body>\n\
 <noscript>This report needs JavaScript. The same data is in analysis.json.</noscript>\n\
 <div id=\"root\"></div>\n\
-<script id=\"ripplediff-data\" type=\"application/json\">{data}</script>\n\
+{data}\
 <script id=\"ripplediff-wasm\" type=\"application/octet-stream\">{wasm}</script>\n\
 <script>{js}</script>\n</body>\n</html>\n",
         csp = content_security_policy(APP_JS),
         css = APP_CSS,
-        data = json_for_script(&data),
-        wasm = base64(SIMULATOR_WASM),
+        data = data.html,
         js = APP_JS,
-    ))
+    );
+    Ok((html, data.bytes))
+}
+
+/// The written page.
+pub struct Page {
+    pub path: PathBuf,
+    /// Bytes of JSON the browser reads from it.
+    pub data_bytes: u64,
 }
 
 pub fn write(
     dir: &Path,
-    report: &AnalysisReport,
+    report: &mut AnalysisReport,
     before: &BundleData,
     after: &BundleData,
     verify_prompt: &str,
-) -> Result<PathBuf> {
-    let html = render(report, before, after, verify_prompt)?;
-    super::write_atomic(dir, HTML_FILE, html.as_bytes())
+) -> Result<Page> {
+    let (html, data_bytes) = render(report, before, after, verify_prompt)?;
+    let path = super::write_atomic(dir, HTML_FILE, html.as_bytes())?;
+    Ok(Page { path, data_bytes })
 }
 
-/// What to say about a page of `bytes` that a browser may fail to open.
+/// What to say about a page with `bytes` of JSON that a browser may fail to
+/// open.
 ///
-/// Chromium holds the data element in one string of at most about 512 MB
-/// and shows an empty page beyond that (500 MB opened, 560 MB did not); the
-/// parsed data needs several times as much memory.
+/// The parsed data needs two to three times as much memory, and a page of
+/// Chromium has at most 4 GB. One with 1 GB of JSON opened in 8 s.
 pub fn size_warning(bytes: u64) -> Option<String> {
-    (bytes > 400_000_000).then(|| {
+    (bytes > 1_000_000_000).then(|| {
         format!(
-            "{} MB, more than a browser may open; summary.md and analysis.json have the \
+            "{} MB of data, more than a browser may open; summary.md and analysis.json have the \
              same findings, --symbol limits the report to one changed function",
             bytes / 1_000_000
         )
@@ -297,8 +413,8 @@ pub(super) mod tests {
 
     #[test]
     fn the_page_names_the_hash_of_its_script_element() {
-        let (report, before, after) = sample("plain");
-        let html = render(&report, &before, &after, "").unwrap();
+        let (mut report, before, after) = sample("plain");
+        let (html, _) = render(&mut report, &before, &after, "").unwrap();
         // The only script element without attributes; it ends the body.
         let start = html.find("\n<script>").unwrap() + "\n<script>".len();
         let end = html.rfind("</script>").unwrap();
@@ -308,8 +424,9 @@ pub(super) mod tests {
 
     #[test]
     fn a_page_too_large_for_a_browser_is_named() {
-        assert_eq!(size_warning(205_000_000), None);
-        assert!(size_warning(560_000_000).unwrap().starts_with("560 MB, "));
+        assert_eq!(size_warning(560_000_000), None);
+        let warning = size_warning(1_200_000_000).unwrap();
+        assert!(warning.starts_with("1200 MB of data, "));
     }
 
     #[test]
@@ -400,71 +517,145 @@ pub(super) mod tests {
         (report, bundle("b"), bundle("h"))
     }
 
-    /// The text between the data element's tags, as the browser sees it.
-    fn data_block(html: &str) -> &str {
-        let open = "<script id=\"ripplediff-data\" type=\"application/json\">";
-        let start = html.find(open).expect("data element") + open.len();
-        let len = html[start..].find("</script>").expect("data element end");
-        &html[start..start + len]
+    fn from_base64(text: &str) -> Vec<u8> {
+        let digit = |c: u8| {
+            (b'A'..=b'Z')
+                .chain(b'a'..=b'z')
+                .chain(b'0'..=b'9')
+                .chain(*b"+/")
+                .position(|d| d == c)
+                .map(|n| n as u32)
+        };
+        let mut out = Vec::new();
+        for four in text.as_bytes().chunks(4) {
+            let digits: Vec<u32> = four.iter().filter_map(|c| digit(*c)).collect();
+            let n = digits
+                .iter()
+                .chain([0; 4].iter())
+                .take(4)
+                .fold(0, |n, d| n << 6 | d);
+            out.extend_from_slice(&n.to_be_bytes()[1..digits.len()]);
+        }
+        out
+    }
+
+    /// The path and the JSON of each data element, as the page reads them.
+    fn data_parts(html: &str) -> Vec<(String, serde_json::Value)> {
+        html.split(
+            "<script type=\"application/octet-stream\" class=\"ripplediff-data\" data-path=\"",
+        )
+        .skip(1)
+        .map(|rest| {
+            let (path, rest) = rest.split_once("\">").expect("the tag ends");
+            let (text, _) = rest.split_once("</script>").expect("the element ends");
+            let gz = from_base64(text);
+            let json = flate2::read::GzDecoder::new(gz.as_slice());
+            let value = serde_json::from_reader(json).expect("gzipped JSON");
+            (path.to_owned(), value)
+        })
+        .collect()
+    }
+
+    /// The data as the page puts it together.
+    fn data(html: &str) -> serde_json::Value {
+        let parts = data_parts(html);
+        let (_, mut data) = parts.iter().find(|p| p.0.is_empty()).unwrap().clone();
+        for (path, value) in parts.into_iter().filter(|p| !p.0.is_empty()) {
+            let at = path.split('.').fold(&mut data, |at, name| &mut at[name]);
+            match (at, value) {
+                (serde_json::Value::Array(list), serde_json::Value::Array(rows)) => {
+                    list.extend(rows);
+                }
+                (at, value) => *at = value,
+            }
+        }
+        data
+    }
+
+    fn expected(
+        report: &AnalysisReport,
+        before: &BundleData,
+        after: &BundleData,
+        prompt: &str,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "report": serde_json::to_value(report).unwrap(),
+            "bundles": {
+                "before": serde_json::to_value(before).unwrap(),
+                "after": serde_json::to_value(after).unwrap(),
+            },
+            "verify_prompt": prompt,
+        })
     }
 
     #[test]
-    fn hostile_text_round_trips_through_the_data_element() {
-        let (report, before, after) = sample(HOSTILE);
-        let html = render(&report, &before, &after, HOSTILE).unwrap();
-        let block = data_block(&html);
-        for c in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
-            assert!(!block.contains(c), "{c:?} is not escaped");
-        }
-        // What the page's `JSON.parse` gets is the data that was serialized.
-        let parsed: serde_json::Value = serde_json::from_str(block).expect("valid JSON");
-        let expected = serde_json::json!({
-            "report": serde_json::to_value(&report).unwrap(),
-            "bundles": {
-                "before": serde_json::to_value(&before).unwrap(),
-                "after": serde_json::to_value(&after).unwrap(),
-            },
-            "verify_prompt": HOSTILE,
-        });
-        assert_eq!(parsed, expected);
+    fn hostile_text_round_trips_through_the_data_elements() {
+        let (mut report, before, after) = sample(HOSTILE);
+        let (html, bytes) = render(&mut report, &before, &after, HOSTILE).unwrap();
+        let data = data(&html);
+        assert_eq!(data, expected(&report, &before, &after, HOSTILE));
         assert_eq!(
-            parsed["report"]["diagnostics"][0]["message"],
+            data["report"]["diagnostics"][0]["message"],
             serde_json::Value::from(HOSTILE)
         );
         assert!(
-            parsed["bundles"]["after"]["modules"][0]["text"]
+            data["bundles"]["after"]["modules"][0]["text"]
                 .as_str()
                 .unwrap()
                 .contains(HOSTILE)
         );
+        // The elements without lists hold the same text as one document,
+        // but for the two places the modules are put in.
+        let whole = serde_json::to_string(&data).unwrap().len() as u64;
+        assert!(bytes > whole - 50 && bytes <= whole, "{bytes} of {whole}");
+    }
+
+    #[test]
+    fn long_lists_are_split_and_left_in_the_report() {
+        let (mut report, before, after) = sample("plain");
+        report.snapshots.after.nodes = (0..5)
+            .map(|n| crate::model::Node {
+                id: format!("h:fn:m.f{n}").into(),
+                kind: crate::model::NodeKind::Function,
+                language: "python",
+                symbol: format!("m.f{n}").into(),
+                source: None,
+                function: None,
+                label: None,
+                expression: None,
+            })
+            .collect();
+        let whole = expected(&report, &before, &after, "");
+        for (part_bytes, elements) in [(1, 5), (PART_BYTES, 1)] {
+            let parts = data_elements(&mut report, &before, &after, "", part_bytes).unwrap();
+            let nodes = data_parts(&parts.html)
+                .into_iter()
+                .filter(|p| p.0 == "report.snapshots.after.nodes")
+                .count();
+            assert_eq!(nodes, elements);
+            assert_eq!(data(&parts.html), whole);
+            assert_eq!(report.snapshots.after.nodes.len(), 5);
+        }
     }
 
     #[test]
     fn hostile_text_adds_no_element_boundaries() {
-        let (report, before, after) = sample(HOSTILE);
-        let hostile = render(&report, &before, &after, HOSTILE).unwrap();
-        let (report, before, after) = sample("plain");
-        let plain = render(&report, &before, &after, "").unwrap();
+        let (mut report, before, after) = sample(HOSTILE);
+        let (hostile, _) = render(&mut report, &before, &after, HOSTILE).unwrap();
+        let (mut report, before, after) = sample("plain");
+        let (plain, _) = render(&mut report, &before, &after, "").unwrap();
         let count = |html: &str, needle: &str| html.to_ascii_lowercase().matches(needle).count();
         for html in [&hostile, &plain] {
-            // The three script elements we write (data, wasm, app) and the style.
-            assert_eq!(html.matches("\n<script").count(), 3);
-            assert_eq!(count(html, "</script"), 3);
+            // The script elements we write (the data without lists, the
+            // modules of both versions, wasm, app) and the style.
+            assert_eq!(html.matches("\n<script").count(), 5);
+            assert_eq!(count(html, "</script"), 5);
             assert_eq!(count(html, "</style"), 1);
             assert_eq!(count(html, "<!--"), 0);
             assert!(html.ends_with("</script>\n</body>\n</html>\n"));
         }
         // Every `<script` is one of ours or is in the app's own code.
         assert_eq!(count(&hostile, "<script"), count(&plain, "<script"));
-    }
-
-    #[test]
-    fn json_escapes_keep_backslashes_intact() {
-        let text = "a\\<b \\\\</script> \"<!--\" \\u003c";
-        let safe = json_for_script(&serde_json::to_string(text).unwrap());
-        assert!(!safe.contains('<'));
-        let back: String = serde_json::from_str(&safe).unwrap();
-        assert_eq!(back, text);
     }
 
     #[test]

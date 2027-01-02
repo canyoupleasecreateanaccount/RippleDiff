@@ -1,0 +1,111 @@
+Defaults and code set on functions.
+=== base m.py
+def scale(n, by=2):
+    return n * by
+
+
+scale.__defaults__ = (3,)
+
+
+def use(n):
+    return scale(n)
+
+
+def steady(n):
+    return scale(n, 4)
+
+
+def limited(f, limit):
+    f.__defaults__ = (limit,)
+    return f
+
+
+def window(rows):
+    def cut(rows, size=5):
+        return rows[:size]
+    return limited(cut, 1)(rows)
+
+
+def code_of():
+    return scale.__code__.co_name, scale.__code__.co_argcount
+
+
+def text(n: int, by=2):
+    return format(n * by, "n")
+
+
+text.__defaults__ = (3,)
+
+
+def shown(n: int):
+    return text(n)
+
+
+def limit():
+    return 5
+
+
+def nested(n: int):
+    def text(a, by=2):
+        return format(a * by, "n")
+    text.__defaults__ = (limit(),)
+    return text(n)
+=== head m.py
+def scale(n, by=2):
+    return n * by
+
+
+scale.__defaults__ = (4,)
+
+
+def use(n):
+    return scale(n)
+
+
+def steady(n):
+    return scale(n, 4)
+
+
+def limited(f, limit):
+    f.__defaults__ = (limit + 1,)
+    return f
+
+
+def window(rows):
+    def cut(rows, size=5):
+        return rows[:size]
+    return limited(cut, 1)(rows)
+
+
+def code_of():
+    return scale.__code__.co_name, scale.__code__.co_argcount
+
+
+def text(n: int, by=2):
+    return format(n * by, "n")
+
+
+text.__defaults__ = (4,)
+
+
+def shown(n: int):
+    return text(n)
+
+
+def limit():
+    return 6
+
+
+def nested(n: int):
+    def text(a, by=2):
+        return format(a * by, "n")
+    text.__defaults__ = (limit(),)
+    return text(n)
+=== expect
+m.code_of: same
+m.limited: output_changed
+m.nested: outside_changed unknown
+m.shown: same unknown
+m.steady: same
+m.use: same output_changed
+m.window: same output_changed

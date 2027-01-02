@@ -342,7 +342,7 @@ def h19(x: int):
 === expect
 m.h2: output_changed
 m.h3: outside_changed
-m.h4: same unknown
+m.h4: same output_changed unknown
 m.h5: same
 m.h6: outside_changed
 m.h7: same

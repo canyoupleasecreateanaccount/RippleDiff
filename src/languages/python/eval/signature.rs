@@ -289,14 +289,18 @@ impl Interp<'_> {
             Some((owner, _, _)) => around(owner),
             None => snap.module_of(&f.symbol).unwrap_or_default().to_owned(),
         };
+        let set = self.set_defaults(f)?;
         let mut out = Vec::new();
         let note = |p: &ast::Parameter| {
             let text = &snap.parsed_module(&module)?.text;
             Some(text[p.annotation.as_ref()?.range()].to_owned())
         };
         let default = |pd: &ast::ParameterWithDefault| -> Option<Option<Value>> {
-            let d = pd.default.as_deref()?;
             let name = pd.parameter.name.id.as_str();
+            if let Some((_, v)) = set.iter().find(|(n, _)| n == name) {
+                return v.clone();
+            }
+            let d = pd.default.as_deref()?;
             if let Some((_, v)) = f
                 .captured
                 .iter()

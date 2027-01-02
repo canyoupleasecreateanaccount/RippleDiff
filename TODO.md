@@ -123,7 +123,11 @@ From the final rerun for 0.9.0 (docs/BACKLOG.md has the details):
       of the functions whose known cases are all "same" or "same error".
       Those get a further round with inputs that stand for any value;
       what still does not reach the line is to be looked at in the corpus.
-- [ ] The 14 real changes 0.8.0 found and 0.9.0 does not reach.
+- [x] The 14 real changes 0.8.0 found and 0.9.0 does not reach. 1.0.0
+      names 11 in the same function again. Two are named in the function
+      that changed (`to_ips` behind AlliN's `gen_ip`, `infer` behind
+      Bert-VITS2's `generate_audio`), and uni-robot-agent's `_specs` gives
+      the same in both versions.
 - [ ] Functions beyond Explore's budget in 1,158 of 3,767 runs: prove more
       of them to run the same code, or give large changes more time.
 - [ ] Functions whose every case fails with the same error (a fifth of all).

@@ -1492,6 +1492,12 @@ impl ChangedMembers {
         out
     }
 
+    /// Those of them `function` itself calls.
+    pub fn calls_of(&self, function: &str) -> impl Iterator<Item = &str> {
+        let called = self.calls.get(function).into_iter().flatten();
+        called.map(String::as_str)
+    }
+
     /// Whether the change is in the function or in what it calls.
     pub fn reaches(&self, function: &str) -> bool {
         self.reached.contains(function)

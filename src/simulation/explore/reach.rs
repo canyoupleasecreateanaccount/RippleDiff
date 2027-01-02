@@ -288,6 +288,10 @@ pub(super) fn the_change(
     let Some(statements) = Statements::of(&entry, before, after, options.changed) else {
         return Ok(());
     };
+    let statements = match options.changed {
+        Some(changed) => statements.with_moved(&entry, [before, after], changed),
+        None => statements,
+    };
     let left = statements.left_by(&best.cases);
     let failing = statements.failing_in(&best.cases);
     if left.iter().chain(&failing).all(BTreeSet::is_empty) {
@@ -442,10 +446,9 @@ fn with_a_way(
             while tried.len() < WAYS && !past_deadline() && !share_used_up() {
                 let left = statements.left_by(&best.cases);
                 let next = [(1, after), (0, before)].into_iter().find_map(|(v, env)| {
-                    let (def, ..) = env.function(&entry)?;
                     left[v].iter().find_map(|&n| {
                         let way = (!tried.contains(&(v, n)))
-                            .then(|| Way::to(def, &|node| statements.is_at(v, n, node)))??;
+                            .then(|| statements.way_to(&entry, env, v, n))??;
                         let way = from_outside(v, env, way);
                         (!stuck.iter().any(|&s| way.passes(s))).then_some((v, n, way))
                     })

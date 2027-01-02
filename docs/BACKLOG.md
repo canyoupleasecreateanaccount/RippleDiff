@@ -117,7 +117,10 @@ complete report still leaves out (changelog, 0.9.0):
   (`map(cart.add, rows)`); the method and the code around it are.
 - Changed values in an exception (`raise Error(value)`) are a note: the
   code that catches it is not followed.
-- Ways to set or read a value that are rare: `f.__defaults__`,
+- `f.__code__ = g.__code__`: when `g` changes, `f` and what calls it are not
+  named, and a call of `f` is UNKNOWN in a scenario.
+- Ways to set or read a value that are rare and the value flow does not
+  follow (Explore runs the first): `f.__defaults__`,
   `sys.modules[__name__].X = v`, `globals()["X"] = v` in one function read
   in another, a value sent into a generator (`g.send(v)`), a list changed
   by `rows *= n`, `ChainMap.maps.append`, `setattr` or `list.append` itself
@@ -252,25 +255,6 @@ The rerun of the 3,821 commits with the code of 0.9.0 (PILOT.md, "Final
 rerun for 0.9.0"): 75.0% complete, 6.6% of the explored cases UNKNOWN.
 Left:
 
-- Real changes that no case reaches (0.8.0 had findings for these 14):
-  - IvyeaOps' `console_session_list`: the made-up list of sessions is
-    empty in every case that returns, and the others end in
-    `KeyError: 'name'` for a made-up workspace.
-  - hypothesis' `from_dtype` (a dtype class), paramiko's `sign_ssh_data`
-    (`algorithm="ssh-rsa-cert-v01@openssh.com"`), Bert-VITS2's
-    `generate_audio` and `tts_split` (a reference audio), and
-    uni-robot-agent's `_specs`: the cause was not looked for.
-  - UFO's `_is_command_allowed`: `shlex.split` gives one of four made-up
-    lists, none with an allowed command. `shlex.split` of a known text
-    could be computed.
-  - OpenDirector's `adapter_for`: every case ends in the same `KeyError`
-    for a key the function it calls reads (`config['url']`).
-  - LightLLM's `get_state_type`: no made-up `self` passes the assertions
-    of its config class.
-  - claudekit's `batch_process` (every case exits without an API key),
-    http-garden's `from_h2frame`, lol-audio-unpack's
-    `resolve_audio_paths`, Orbital's `build`, AlliN's `gen_ip` (three
-    lists tried, none with `::`).
 - The flow reaches more functions than Explore's budget in 1,158 of 3,767
   runs. More of them could be shown to run the same code, or a run with
   many of them could take a larger budget by default.

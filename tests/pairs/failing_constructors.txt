@@ -201,5 +201,5 @@ m.Loaded.get: output_changed
 m.Fine.get: output_changed
 m.Needs.get: output_changed
 m.Grown.get: output_changed
-m.Moved.get: same_error
+m.Moved.get: same_error output_changed
 m.Raises.get: same_error

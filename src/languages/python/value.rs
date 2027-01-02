@@ -7658,7 +7658,7 @@ pub fn compares_fields(o: &Object) -> bool {
     o.kind == ObjectKind::NamedTuple || o.kind == ObjectKind::Dataclass && (o.eq || o.order)
 }
 
-fn holds(v: &Value, wanted: &dyn Fn(&Value) -> bool) -> bool {
+pub fn holds(v: &Value, wanted: &dyn Fn(&Value) -> bool) -> bool {
     let container = |x: &Value| {
         matches!(
             x,

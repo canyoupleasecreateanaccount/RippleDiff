@@ -137,6 +137,9 @@ const TEXTS: &[(&str, &[&str])] = &[
         &[
             "vars() argument must have __dict__ attribute",
             "pow() 3rd argument not allowed unless all arguments are integers",
+            "__defaults__ must be set to a tuple object",
+            "__kwdefaults__ must be set to a dict object",
+            "__code__ must be set to a code object",
             "isinstance() arg 2 must be a type, a tuple of types, or a union",
             "Can't instantiate abstract class * without an implementation for abstract method*",
             "not expecting type '<class '*",

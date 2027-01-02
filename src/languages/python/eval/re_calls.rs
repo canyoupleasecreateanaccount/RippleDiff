@@ -265,10 +265,10 @@ impl Interp<'_> {
             "sub" | "subn" => Some(1),
             _ => None,
         };
-        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
+        let outside = |v: &Value| self.is_outside(v);
         if let Some(at) = at
             && kwargs.is_empty()
-            && args.get(at).is_some_and(outside)
+            && args.iter().take(at + 1).any(outside)
             && args
                 .iter()
                 .all(|a| outside(a) || matches!(a, Value::Str(_) | Value::Bytes(_) | Value::Int(_)))

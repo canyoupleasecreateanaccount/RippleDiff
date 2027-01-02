@@ -116,7 +116,9 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - When a changed line is not reached because calls of the same outside code (`a = get("a")`, `b = get("b")`) have the same answers, Explore tries cases in which they differ; a note says how many.
 - An UNKNOWN call of a builtin names the kinds of its arguments (``builtin getattr(int, a value from outside) is outside the simulation subset``).
 - Objects of the libraries (`argparse.ArgumentParser()`, `tkinter.Tk()`, `typing.List[str]`) are never `None`: no question and no case for it.
-- Texts that the code reads as dates (`datetime.strptime(text, "%d.%m.%Y")`) are dates in that format, one of them a leap day, or a text that does not fit. An input used as a date (`day.replace(day=1).isoformat()`) is one.
+- Texts that the code reads as dates (`datetime.strptime(text, "%d.%m.%Y")`) are dates in that format, one of them a leap day, or a text that does not fit. An input used as a date (`day.replace(day=1).isoformat()`) is one. The same goes for attributes of inputs (`file.start_date`).
+- Lines that a change moved into a new function and changed on the way are looked for from the function that calls it: the search for the way to a line goes over the calls. Before, a new condition in the code that moved was only reached by chance.
+- Inputs that stand for any value are used like other values from outside everywhere: as a key (`LIMITS[kind]`, `LIMITS.get(kind)`), in `in`, `index`, `count`, `min`, `max`, `sorted`, `abs(x)`, `int(text, base)`, a format (`f"{x:.2f}"`, `format(x, "n")`), `json.dumps({"a": x})`, `datetime.fromisoformat(x)` and regular expressions. These ended in UNKNOWN; `Color[x]` and `"{a}".format(**x)` in a `KeyError` that Python need not raise. Checked with 262 expressions.
 - Explore takes inputs from names the code completes: for `getattr(self, f"{kind}_rows")` it tries the kinds there are.
 - More changed lines are reached. Explore now also:
   - looks for the way to a line behind many conditions on outside values: it follows how far a run comes and gives another answer to the question that turned it away;
@@ -245,6 +247,8 @@ All notable changes are listed here. From 1.0.0 on, options, exit codes, scenari
 - Exceptions of classes from outside the repository were compared by their name and by a number at the start of their text: `ProgrammingError(msg="x", errno=1)` against `errno=2`, `Failed("x", 1)` against `Failed("x", 2)` and `CalledProcessError(returncode=1, ...)` against `2` were the "same error", and what the arguments did (`msg=log.append(n)`) was missing. The same class imported another way (`raise errors.Failed(...)`, then `from lib.errors import Failed`) was a changed error; now the full names are compared, so `requests.Timeout` against `httpx.Timeout` still is one, also when both are written `Timeout`.
 
 - What the import of a module does was taken for what the function does when only one version reads that module: a class that keeps its one object (`CONFIG = Config()` with a `__new__` that stores it) showed as a changed state in a function that did nothing to it.
+
+- Parts of a function that code sets are used when it is called: `f.__defaults__ = (limit,)`, `f.__kwdefaults__ = {...}`, `f.__code__ = f.__code__.replace(...)`, also on methods, at import time and by another function. The call still took the old defaults, so a changed default set this way was "the same" in every case. `hasattr` and `getattr` with a default on locks, loggers, `contextlib.suppress`, `io.StringIO` and code objects said that attributes they have are missing.
 
 - Errors that Python does not raise: `f.__code__.co_firstlineno` was an `AttributeError`; `f.__code__ == f.__code__` was false; `self.__getattribute__("_options")` inside a `__getattr__` was taken for a call of that `__getattr__`, so the function ended in a `RecursionError`.
 

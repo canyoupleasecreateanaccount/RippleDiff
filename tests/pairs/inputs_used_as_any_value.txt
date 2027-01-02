@@ -1,0 +1,136 @@
+Inputs of a class from outside the repository, used as keys, in comparisons, formats and calls of builtins.
+=== base m.py
+import enum
+import json
+from datetime import datetime
+
+from tokens import Token
+
+LIMITS = {"a": 1, "b": 2}
+
+
+class Color(enum.Enum):
+    RED = 1
+    BLUE = 2
+
+
+def item(x: Token):
+    return LIMITS[x] + 1
+
+
+def item_or(x: Token):
+    return LIMITS.get(x, 7) + 1
+
+
+def position(x: Token):
+    return ["a", "b"].index(x) + 1
+
+
+def how_many(x: Token):
+    return ["a", "b"].count(x) + 1
+
+
+def smallest(x: Token):
+    return [min(x, 3), 1]
+
+
+def size(x: Token):
+    return [abs(x), 1]
+
+
+def whole(x: Token):
+    return [int("12", x), 1]
+
+
+def text(x: Token):
+    return format(x, ".2f") + str(1)
+
+
+def dumped(x: Token):
+    return [json.dumps({"a": x}), 1]
+
+
+def day(x: Token):
+    return [datetime.fromisoformat(x), 1]
+
+
+def member(x: Token):
+    return [Color[x], 1]
+
+
+def filled(x: Token):
+    return "{a}-{b}".format(**x) + str(1)
+=== head m.py
+import enum
+import json
+from datetime import datetime
+
+from tokens import Token
+
+LIMITS = {"a": 1, "b": 2}
+
+
+class Color(enum.Enum):
+    RED = 1
+    BLUE = 2
+
+
+def item(x: Token):
+    return LIMITS[x] + 2
+
+
+def item_or(x: Token):
+    return LIMITS.get(x, 7) + 2
+
+
+def position(x: Token):
+    return ["a", "b"].index(x) + 2
+
+
+def how_many(x: Token):
+    return ["a", "b"].count(x) + 2
+
+
+def smallest(x: Token):
+    return [min(x, 3), 2]
+
+
+def size(x: Token):
+    return [abs(x), 2]
+
+
+def whole(x: Token):
+    return [int("12", x), 2]
+
+
+def text(x: Token):
+    return format(x, ".2f") + str(2)
+
+
+def dumped(x: Token):
+    return [json.dumps({"a": x}), 2]
+
+
+def day(x: Token):
+    return [datetime.fromisoformat(x), 2]
+
+
+def member(x: Token):
+    return [Color[x], 2]
+
+
+def filled(x: Token):
+    return "{a}-{b}".format(**x) + str(2)
+=== expect
+m.day: output_changed
+m.dumped: output_changed
+m.filled: output_changed
+m.how_many: output_changed
+m.item: same_error output_changed
+m.item_or: output_changed
+m.member: same_error output_changed
+m.position: same_error output_changed
+m.size: output_changed
+m.smallest: output_changed
+m.text: output_changed
+m.whole: output_changed

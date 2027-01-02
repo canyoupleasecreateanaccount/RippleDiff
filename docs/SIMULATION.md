@@ -718,7 +718,10 @@ or by the function itself, `f.__name__`, `__qualname__`, `__module__`,
 `__doc__`, `__defaults__`, `__dict__`, `__wrapped__` and, of `f.__code__`,
 `co_varnames`, `co_argcount`, `co_flags` and `co_name`; `co_firstlineno`
 and `co_filename` are values from outside, and the code of a function is
-equal to itself. Reading one that
+equal to itself. `f.__defaults__ = (limit,)`, `f.__kwdefaults__ = {...}` and
+`f.__code__ = f.__code__.replace(co_name="other")` change what the next call
+does; a call of a function that was given the code of another one is
+UNKNOWN. Reading one that
 nothing sets is an `AttributeError`; that is only said when the analyzed
 code sets no attribute of that name on a function the run cannot follow.
 
@@ -959,7 +962,8 @@ the derived classes that have them are tried. A text the code gives to
 `[]`, or a text from outside. A text the code reads as a date
 (`date.fromisoformat(text)`, `datetime.strptime(text, "%d.%m.%Y")`) is one
 in that format, for a leap day and for the last second of a year, or one
-that does not fit. An input whose methods and attributes are those of
+that does not fit; so is an attribute of an input (`file.start_date`) the
+code reads that way. An input whose methods and attributes are those of
 dates (`day.replace(day=1).isoformat()`) is a date.
 
 When most cases fail for want of an attribute that other code sets first
@@ -2225,6 +2229,17 @@ that says what was given and how many cases it added:
   that stands for any. Where a later item meets what an earlier one left
   (`if previous: ...`), `"?db.rows()#1 has a second item": true` gives the
   loop two; the second one is named `db.rows()#1[*2]`.
+
+### Code that moved into a new function
+
+A change often moves lines into a function of their own and changes some of
+them on the way. The function that had them then only has the new call as its
+changed line, which every case runs. So the lines of functions the change
+added and this one calls, on its own or through others of them, count as
+changed lines of it too, except those the old version has word for word; the
+same the other way round for functions the change took away. The way to such a
+line goes over the calls that lead there. The counts of changed statements in
+the report are still those of each function.
 
 ### Functions whose every case fails alike
 

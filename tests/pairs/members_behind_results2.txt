@@ -326,7 +326,7 @@ m.i7: same output_changed
 m.i8: outside_changed
 m.i9: same
 m.i10: outside_changed
-m.i11: unknown
+m.i11: same_error unknown
 m.i12: same
 m.i13: same output_changed branch_changed
 m.i14: same

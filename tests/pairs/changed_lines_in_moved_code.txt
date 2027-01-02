@@ -1,0 +1,89 @@
+Code a change moves into a new function and changes on the way: the changed line is looked for from the function that calls the new one.
+=== base m.py
+def level(item, table):
+    row = table.find(item.key)
+    if row is None:
+        return 0
+    if row.kind == "deep":
+        return 1
+    return 2
+
+
+class Store:
+    def __init__(self, db):
+        self.db = db
+
+    def load(self, key):
+        row = self.db.get(key)
+        if row is None:
+            return None
+        if row.state == "open" and row.owner.rank() == 12:
+            return "a"
+        return "b"
+
+
+def moved_as_it_was(item, table):
+    row = table.find(item.key)
+    if row is None:
+        return 0
+    if row.kind == "deep":
+        return 1
+    return 2
+=== head m.py
+def level(item, table):
+    row = table.find(item.key)
+    if row is None:
+        return 0
+    return level_of(row)
+
+
+def level_of(row):
+    if row.kind == "deep":
+        if row.owner.name() == "root":
+            if row.size() > 7 and row.rank() == 3 and row.open():
+                if row.maker().known() and not row.hidden and row.age() < 9:
+                    if row.parts() and row.first().weight() == 4 and row.last():
+                        if row.depth() > 2 and row.place.name() != "x":
+                            return 5
+        return 1
+    return 2
+
+
+class Store:
+    def __init__(self, db):
+        self.db = db
+
+    def load(self, key):
+        row = self.db.get(key)
+        if row is None:
+            return None
+        return self._shown(row)
+
+    def _shown(self, row):
+        return self._state(row)
+
+    def _state(self, row):
+        if row.state == "open" and row.owner.rank() == 12:
+            return "c"
+        return "b"
+
+
+def moved_as_it_was(item, table):
+    row = table.find(item.key)
+    if row is None:
+        return 0
+    return kind_of(row)
+
+
+def kind_of(row):
+    if row.kind == "deep":
+        return 1
+    return 2
+=== expect
+m.Store._shown: same
+m.Store._state: same
+m.Store.load: same same_error output_changed
+m.kind_of: same
+m.level: same outside_changed output_changed
+m.level_of: same
+m.moved_as_it_was: same

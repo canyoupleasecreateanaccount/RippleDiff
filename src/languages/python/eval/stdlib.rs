@@ -1281,7 +1281,7 @@ impl Interp<'_> {
                 // An object of a class with a base from outside is written
                 // the way that base says.
                 let by_outside = match &done {
-                    Err(JsonErr::Unknown(_)) => value::holds_outside(v),
+                    Err(JsonErr::Unknown(_)) => value::holds(v, &|v| self.is_outside(v)),
                     Err(JsonErr::Object(Value::Object(o))) => self.outside_base(&o.class).is_some(),
                     _ => false,
                 };

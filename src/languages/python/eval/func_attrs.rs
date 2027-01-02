@@ -7,8 +7,9 @@
 use ruff_python_ast::{self as ast, Expr, Stmt};
 use ruff_text_size::Ranged;
 
+use super::code_objects::CODE;
 use super::names::{names_of, no_annotations, parameters};
-use super::value::{self, FuncVal, Object, Value};
+use super::value::{self, FuncVal, Value};
 use super::{Abort, Interp, R, Val, dotted, is_identity_decorator, is_method_kind_decorator};
 
 /// `f.cache_clear` of a function whose results are kept, as a value.
@@ -69,17 +70,14 @@ const PYTHON_ONLY: &[&str] = &[
     "__type_params__",
 ];
 
-/// The class of `f.__code__`.
-const CODE: &str = "types.CodeType";
-
 /// Whether `d` is `@abstractmethod`.
 pub(super) fn marks_abstract(d: &ruff_python_ast::Decorator) -> bool {
     dotted(&d.expression).is_some_and(|p| p.last() == Some(&"abstractmethod"))
 }
 
 impl<'s> Interp<'s> {
-    /// Whether `fv` is a function of a module or a method of a class of one:
-    /// one object for the whole run.
+    /// Whether `fv` is a function of a module or a method of a class: one
+    /// object for the whole run.
     pub(super) fn one_function(&self, fv: &FuncVal) -> bool {
         !fv.raw
             && fv.lambda.is_none()
@@ -88,13 +86,14 @@ impl<'s> Interp<'s> {
             && self.of_module_or_class(&fv.symbol)
     }
 
-    fn of_module_or_class(&self, symbol: &str) -> bool {
+    pub(super) fn of_module_or_class(&self, symbol: &str) -> bool {
         let Some((owner, _)) = symbol.rsplit_once('.') else {
             return false;
         };
         self.snap.function(symbol).is_some()
             && (self.snap.module_of(symbol) == Some(owner)
                 || self.snap.enums().records.contains_key(owner)
+                || self.snap.enums().local_records.contains_key(owner)
                 || self.snap.enums().classes.contains_key(owner))
     }
 
@@ -125,6 +124,21 @@ impl<'s> Interp<'s> {
                         "method"
                     }
                 ),
+            });
+        }
+        self.note_part(name);
+        if let Some(v) = &v
+            && let Some(kind) = match name {
+                "__defaults__" if !matches!(v, Value::Tuple(_) | Value::None) => Some("tuple"),
+                "__kwdefaults__" if !matches!(v, Value::Dict(_) | Value::None) => Some("dict"),
+                "__code__" if !matches!(v, Value::Object(_)) => Some("code"),
+                _ => None,
+            }
+            && super::builtin_value(v)
+        {
+            return Err(Abort::Raise {
+                exc: "TypeError".into(),
+                msg: format!("{name} must be set to a {kind} object"),
             });
         }
         if self.one_function(fv) {
@@ -790,59 +804,11 @@ impl<'s> Interp<'s> {
         let text = &module.text[def.range()];
         let code = self.environment_name(&format!("{}.__code__.co_code", f.symbol), text)?;
         o.set("co_code", code);
+        Self::note_function(o, &f.symbol);
         self.class_parts.insert(full, obj.clone());
         Some(obj)
     }
-
-    /// What a code object has as `name` besides what `code_object` sets:
-    /// where the function is written comes from outside, the rest is what
-    /// the compiler makes.
-    pub(super) fn code_attribute(&mut self, o: &Object, name: &str) -> Option<Val> {
-        if o.class != CODE {
-            return None;
-        }
-        if matches!(name, "co_filename" | "co_firstlineno")
-            && let Some(Value::Object(code)) = o.get("co_code")
-            && let Some(of) = value::placeholder_label(&code.class).strip_suffix("co_code")
-        {
-            let full = format!("{of}{name}");
-            return Some(self.external_name(&full));
-        }
-        CODE_ATTRIBUTES.binary_search(&name).is_ok().then(|| {
-            self.unknown(format!(
-                "attribute .{name} of a code object is outside the simulation subset"
-            ))
-        })
-    }
 }
-
-/// What code objects have, sorted.
-const CODE_ATTRIBUTES: [&str; 24] = [
-    "_co_code_adaptive",
-    "_varname_from_oparg",
-    "co_argcount",
-    "co_cellvars",
-    "co_code",
-    "co_consts",
-    "co_exceptiontable",
-    "co_filename",
-    "co_firstlineno",
-    "co_flags",
-    "co_freevars",
-    "co_kwonlyargcount",
-    "co_lines",
-    "co_linetable",
-    "co_lnotab",
-    "co_name",
-    "co_names",
-    "co_nlocals",
-    "co_positions",
-    "co_posonlyargcount",
-    "co_qualname",
-    "co_stacksize",
-    "co_varnames",
-    "replace",
-];
 
 /// Whether `at` is in a lambda or a generator expression of `body`.
 fn in_other_function(body: &[Stmt], at: ruff_text_size::TextRange) -> bool {

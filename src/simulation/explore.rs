@@ -7167,6 +7167,15 @@ fn explore_round(
             // Attributes that are called or read through are methods or
             // objects themselves: they get no made-up plain values and
             // stay values from outside the analyzed code.
+            let module = after.module_of(entry).or_else(|| before.module_of(entry));
+            let dates_of = |attr: &str, tag: Option<&str>| {
+                let text = tag.is_none_or(|t| t.strip_prefix("optional:").unwrap_or(t) == "str");
+                let read = text.then(|| {
+                    let module = module.unwrap_or_default();
+                    date_texts::texts(&users, Some(attr), module, &[after, before])
+                });
+                read.unwrap_or_default()
+            };
             let plain = |attr: &String| -> Option<Option<String>> {
                 // A kind the parameter's class declares (`email: str` in a
                 // pydantic model) is what the attribute holds, whatever it
@@ -7182,7 +7191,8 @@ fn explore_round(
                     .iter()
                     .find_map(|(d, p)| infer_attribute_usage(d, p, attr))
                     .or_else(|| attribute_passed_usage(&[after, before], entry, name, attr))
-                    .or_else(|| members::of_parameter(&[after, before], entry, name, Some(attr)));
+                    .or_else(|| members::of_parameter(&[after, before], entry, name, Some(attr)))
+                    .or_else(|| (!dates_of(attr, None).is_empty()).then(|| "str".to_owned()));
                 let deep = users
                     .iter()
                     .any(|(d, p)| object_use(d, p).deep.contains(attr));
@@ -7206,6 +7216,8 @@ fn explore_round(
                                 .map(|v| v.into_iter().take(most).collect());
                     }
                     let values = values.unwrap_or_else(|| vec![Value::None]);
+                    let mut values = date_texts::in_front(values, dates_of(attr, tag));
+                    values.truncate(MAX_VALUES_PER_STUB);
                     idx.push((attr.clone(), dims.len()));
                     dims.push((format!("{name}.{attr}"), "field", values));
                 }
@@ -7302,13 +7314,9 @@ fn explore_round(
             // `when: str` read as a date: any other text is refused.
             let module = after.module_of(entry).or_else(|| before.module_of(entry));
             let module = module.unwrap_or_default();
-            let dates = date_texts::texts(&users, module, &[after, before]);
+            let dates = date_texts::texts(&users, None, module, &[after, before]);
             if !dates.is_empty() {
-                let mut others = 0;
-                all.retain(|v| {
-                    others += usize::from(matches!(v, Value::Str(_)));
-                    !matches!(v, Value::Str(_)) || others <= date_texts::OTHERS
-                });
+                date_texts::few_others(all);
             }
             texts.extend(dates);
             // Matched with regular expressions.

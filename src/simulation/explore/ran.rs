@@ -7,6 +7,7 @@ use ruff_text_size::TextRange;
 
 use crate::languages::python::changed_code::ChangedCode;
 use crate::languages::python::eval::SimEnv;
+use crate::languages::python::way::Way;
 use crate::model::{CaseResult, ChangedLines, Exploration, ExploreCase, LinesNotRun, RunStatus};
 use crate::simulation::funcs::ChangedMembers;
 
@@ -24,6 +25,9 @@ pub(super) struct Statements<'a> {
     /// Their numbers, of the old version and of the new one.
     numbers: [BTreeSet<u32>; 2],
     code: [&'a ChangedCode; 2],
+    /// The functions of one version the entry calls there, and what calls
+    /// each (see [`Statements::with_moved`]).
+    moved: [BTreeMap<&'a str, &'a str>; 2],
 }
 
 impl<'a> Statements<'a> {
@@ -55,7 +59,81 @@ impl<'a> Statements<'a> {
             functions,
             numbers,
             code: [old, new],
+            moved: Default::default(),
         })
+    }
+
+    /// With the statements of functions the change added or removed and the
+    /// entry calls, on its own or through others of them: code that moved
+    /// there from the entry, or into it. Not what the other version has word
+    /// for word, which only moved.
+    pub(super) fn with_moved(
+        mut self,
+        entry: &'a str,
+        envs: [&'a dyn SimEnv; 2],
+        changed: &'a ChangedMembers,
+    ) -> Statements<'a> {
+        if !self.own || envs.iter().any(|env| env.function(entry).is_none()) {
+            return self;
+        }
+        for (version, env) in envs.into_iter().enumerate() {
+            let other = envs[1 - version];
+            let of_one = |f: &str| env.function(f).is_some() && other.function(f).is_none();
+            let mut todo = vec![entry];
+            while let Some(caller) = todo.pop() {
+                for f in changed.calls_of(caller).filter(|f| of_one(f)) {
+                    if !self.moved[version].contains_key(f) {
+                        self.moved[version].insert(f, caller);
+                        todo.push(f);
+                    }
+                }
+            }
+        }
+        if self.moved.iter().all(BTreeMap::is_empty) {
+            return self;
+        }
+        // The text of each statement, by its number.
+        let texts = [0, 1].map(|v: usize| {
+            let mut out: BTreeMap<u32, String> = BTreeMap::new();
+            for f in self.moved[v].keys().copied().chain([entry]) {
+                let Some((_, _, module)) = envs[v].function(f) else {
+                    continue;
+                };
+                for &n in self.code[v].of.get(f).into_iter().flatten() {
+                    let text = &module.text[self.code[v].places[n as usize]];
+                    out.insert(n, Vec::from_iter(text.split_whitespace()).join(" "));
+                }
+            }
+            out
+        });
+        for (v, numbers) in self.numbers.iter_mut().enumerate() {
+            let there: BTreeSet<&String> = texts[1 - v].values().collect();
+            let differs = texts[v].iter().filter(|(_, text)| !there.contains(text));
+            numbers.extend(differs.map(|(n, _)| *n));
+        }
+        self
+    }
+
+    /// The way from the start of the entry to statement `n` of a version:
+    /// through it or, when the statement is in a function that moved, over
+    /// the calls that lead there.
+    pub(super) fn way_to(&self, entry: &str, env: &dyn SimEnv, v: usize, n: u32) -> Option<Way> {
+        let (def, ..) = env.function(entry)?;
+        let there = |node| self.is_at(v, n, node);
+        if let Some(way) = Way::to(def, &there) {
+            return Some(way);
+        }
+        let holds = |f: &&&str| self.code[v].of.get(**f).is_some_and(|all| all.contains(&n));
+        let mut at = *self.moved[v].keys().find(holds)?;
+        let mut way = Way::to(env.function(at)?.0, &there)?;
+        // `moved` has no cycles: each was found from one found before.
+        while let Some(&caller) = self.moved[v].get(at) {
+            let (def, ..) = env.function(caller)?;
+            let name = at.rsplit('.').next().unwrap_or(at);
+            way = way.after(&Way::to_call_of(def, name)?)?;
+            at = caller;
+        }
+        Some(way)
     }
 
     pub(super) fn len(&self) -> usize {

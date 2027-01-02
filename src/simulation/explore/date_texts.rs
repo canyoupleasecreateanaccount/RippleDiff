@@ -12,7 +12,7 @@ const TIMES: [(i64, i64, i64, i64, i64, i64, i64); 2] = [
 ];
 
 /// Most other texts tried for such a parameter.
-pub(super) const OTHERS: usize = 2;
+const OTHERS: usize = 2;
 
 /// How a function reads the text.
 #[derive(PartialEq)]
@@ -26,6 +26,8 @@ enum Form {
 
 struct Read<'a> {
     param: &'a str,
+    /// The attribute of it that is read so (`file.start_date`).
+    attr: Option<&'a str>,
     forms: Vec<Form>,
 }
 
@@ -33,7 +35,11 @@ impl Read<'_> {
     /// `text`, `text.strip()`, `text[:19]`
     fn is_it(&self, e: &Expr) -> bool {
         match e {
-            Expr::Name(n) => n.id.as_str() == self.param,
+            Expr::Name(n) => self.attr.is_none() && n.id.as_str() == self.param,
+            Expr::Attribute(a) if self.attr.is_some() => {
+                self.attr == Some(a.attr.as_str())
+                    && matches!(&*a.value, Expr::Name(n) if n.id.as_str() == self.param)
+            }
             Expr::Subscript(s) => s.slice.is_slice_expr() && self.is_it(&s.value),
             Expr::Call(c) => match c.func.as_ref() {
                 Expr::Attribute(a) => self.is_it(&a.value),
@@ -198,10 +204,12 @@ fn format_text(
     literal(e).or_else(|| bound(e, def, module, envs, &literal))
 }
 
-/// Texts of dates for a parameter that one of `users` (functions with the
-/// name it has there) reads as one; empty when none does.
+/// Texts of dates for a parameter, or for the attribute `attr` of one, that
+/// one of `users` (functions with the name it has there) reads as one; empty
+/// when none does.
 pub(super) fn texts(
     users: &[(&StmtFunctionDef, String)],
+    attr: Option<&str>,
     module: &str,
     envs: &[&dyn SimEnv],
 ) -> Vec<Value> {
@@ -209,6 +217,7 @@ pub(super) fn texts(
     for (def, param) in users {
         let mut read = Read {
             param,
+            attr,
             forms: Vec::new(),
         };
         read.visit_body(&def.body);
@@ -219,4 +228,24 @@ pub(super) fn texts(
         }
     }
     out
+}
+
+/// Leaves a few texts in `values` for what the code reads as a date: any
+/// other text is refused.
+pub(super) fn few_others(values: &mut Vec<Value>) {
+    let mut others = 0;
+    values.retain(|v| {
+        others += usize::from(matches!(v, Value::Str(_)));
+        !matches!(v, Value::Str(_)) || others <= OTHERS
+    });
+}
+
+/// `values` with `dates` before them.
+pub(super) fn in_front(mut values: Vec<Value>, dates: Vec<Value>) -> Vec<Value> {
+    if dates.is_empty() {
+        return values;
+    }
+    few_others(&mut values);
+    values.retain(|v| !dates.iter().any(|d| d.same(v)));
+    [dates, values].concat()
 }

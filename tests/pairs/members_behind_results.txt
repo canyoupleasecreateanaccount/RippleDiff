@@ -146,4 +146,4 @@ m.i3: output_changed
 m.i4: same
 m.i5: output_changed
 m.i6: outside_changed
-m.i7: outside_changed
+m.i7: outside_changed output_changed

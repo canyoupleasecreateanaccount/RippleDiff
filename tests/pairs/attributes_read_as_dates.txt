@@ -1,0 +1,61 @@
+Attributes of inputs the code reads as dates get texts in the format it reads.
+=== base m.py
+import datetime
+from datetime import date, datetime as dt
+
+FORMAT = "%d.%m.%Y"
+
+
+def started(file):
+    return dt.fromisoformat(file.start_date).year
+
+
+def named(file):
+    return dt.strptime(file.day.strip(), FORMAT).day
+
+
+def typed(file: "File"):
+    return date.fromisoformat(file.day).month
+
+
+def span(job):
+    begin = datetime.datetime.strptime(job.begin, "%Y-%m-%d %H:%M")
+    end = datetime.datetime.strptime(job.end, "%Y-%m-%d %H:%M")
+    return (end - begin).days
+
+
+def plain(file):
+    return file.title + "1"
+=== head m.py
+import datetime
+from datetime import date, datetime as dt
+
+FORMAT = "%d.%m.%Y"
+
+
+def started(file):
+    return dt.fromisoformat(file.start_date).year + 1
+
+
+def named(file):
+    return dt.strptime(file.day.strip(), FORMAT).day + 1
+
+
+def typed(file: "File"):
+    return date.fromisoformat(file.day).month + 1
+
+
+def span(job):
+    begin = datetime.datetime.strptime(job.begin, "%Y-%m-%d %H:%M")
+    end = datetime.datetime.strptime(job.end, "%Y-%m-%d %H:%M")
+    return (end - begin).days + 1
+
+
+def plain(file):
+    return file.title + "2"
+=== expect
+m.named: same_error output_changed
+m.plain: output_changed
+m.span: same_error output_changed
+m.started: same_error output_changed
+m.typed: same_error output_changed

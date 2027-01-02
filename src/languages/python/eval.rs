@@ -35,6 +35,7 @@ mod bytearrays;
 pub(super) mod class_keepers;
 pub(super) mod class_spaces;
 mod classes;
+mod code_objects;
 mod copies;
 mod decimals;
 mod dispatching;
@@ -1264,6 +1265,11 @@ pub struct Interp<'s> {
     /// Names of class attributes assigned during this run (`cls._instance
     /// = obj`); the values are in `module_state` under `Class.name`.
     class_stores: HashSet<String>,
+    /// Whether code has set `__defaults__`, `__kwdefaults__` or `__code__`
+    /// of a function.
+    parts_set: bool,
+    /// The defaults set on the function called next.
+    pending_defaults: Option<code_objects::Defaults>,
     /// The classes metaclasses are making right now.
     making: Vec<classes::Making>,
     /// Whether no order of sets was taken before each import that runs.
@@ -4527,6 +4533,8 @@ impl<'s> Interp<'s> {
             module_state: HashMap::default(),
             constant_objects: Default::default(),
             class_stores: Default::default(),
+            parts_set: code_objects::set_at_import(snap),
+            pending_defaults: None,
             making: Vec::new(),
             set_order_paused: Vec::new(),
             class_names: Default::default(),
@@ -5873,6 +5881,12 @@ impl<'s> Interp<'s> {
     fn is_outside(&self, v: &Value) -> bool {
         matches!(v, Value::Object(o)
             if value::is_external(&o.class) || self.made_up_outside(o))
+    }
+
+    /// Whether comparing `v` is a question about a value from outside: `v` is
+    /// one, or holds one.
+    fn needs_answers(&self, v: &Value) -> bool {
+        value::holds_outside(v) || self.is_outside(v)
     }
 
     /// Whether an operator with a value from outside the analyzed code may
@@ -7481,14 +7495,14 @@ impl<'s> Interp<'s> {
             ast::CmpOp::GtE => CmpOp::GtE,
             _ => return Flow::Unknown("this comparison of items is not known".into()),
         };
-        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
-        if outside(l) || outside(r) {
+        let (of_l, of_r) = (self.is_outside(l), self.is_outside(r));
+        if of_l || of_r {
             if matches!(op, ast::CmpOp::Eq | ast::CmpOp::NotEq) && value::distinct_names(l, r, true)
             {
                 return Flow::Value(Value::Bool(op == ast::CmpOp::NotEq));
             }
             let (l, r, op) = match op {
-                ast::CmpOp::Eq | ast::CmpOp::NotEq if !outside(l) => (r, l, op),
+                ast::CmpOp::Eq | ast::CmpOp::NotEq if !of_l => (r, l, op),
                 _ => (l, r, op),
             };
             return self.external_compare(op, l, r);
@@ -7686,7 +7700,7 @@ impl<'s> Interp<'s> {
         if holds_custom(x) || items.iter().any(holds_custom) {
             return self.find_custom(items, x);
         }
-        if !value::holds_outside(x) && !items.iter().any(value::holds_outside) {
+        if !self.needs_answers(x) && !items.iter().any(|v| self.needs_answers(v)) {
             return value::set_find(items, x);
         }
         value::check_hashable(x)?;
@@ -7817,7 +7831,7 @@ impl<'s> Interp<'s> {
             let keys: Vec<Value> = d.borrow().iter().map(|(key, _)| key.clone()).collect();
             return self.find_custom(&keys, k);
         }
-        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
+        let of_k = self.is_outside(k);
         // An `IntEnum` member whose value is not a literal.
         let named = |v: &Value| match v {
             Value::Enum(m) if m.kind != value::EnumKind::Plain && m.value.is_none() => {
@@ -7826,7 +7840,7 @@ impl<'s> Interp<'s> {
             _ => None,
         };
         let plain = |key: &Value| {
-            !outside(key)
+            !self.is_outside(key)
                 && match (named(key), key, k) {
                     (None, _, _) if named(k).is_none() => true,
                     (_, Value::Enum(a), Value::Enum(b)) => a.class == b.class,
@@ -7834,13 +7848,13 @@ impl<'s> Interp<'s> {
                 }
         };
         // A tuple or an object with such a value in it.
-        let within = |v: &Value| !outside(v) && value::holds_outside(v);
+        let within = |v: &Value| !self.is_outside(v) && value::holds_outside(v);
         if within(k) || d.borrow().iter().any(|(key, _)| within(key)) {
             value::check_hashable(k)?;
             let keys: Vec<Value> = d.borrow().iter().map(|(key, _)| key.clone()).collect();
             return self.find_item(&keys, k);
         }
-        if !outside(k) && d.borrow().iter().all(|(key, _)| plain(key)) {
+        if !of_k && d.borrow().iter().all(|(key, _)| plain(key)) {
             return value::dict_find(&d.borrow(), k);
         }
         let keys: Vec<Value> = d.borrow().iter().map(|(key, _)| key.clone()).collect();
@@ -7864,7 +7878,8 @@ impl<'s> Interp<'s> {
                 (by_value(self, k)?, by_value(self, key)?)
             };
             let (k, key) = (&k, &key);
-            if !outside(k) && !outside(key) {
+            let of_k = self.is_outside(k);
+            if !of_k && !self.is_outside(key) {
                 if value::dict_find(&[(key.clone(), Value::None)], k)?.is_some() {
                     return Ok(Some(i));
                 }
@@ -7873,7 +7888,7 @@ impl<'s> Interp<'s> {
             if value::distinct_names(k, key, true) {
                 continue;
             }
-            let (l, r) = if outside(k) { (k, key) } else { (key, k) };
+            let (l, r) = if of_k { (k, key) } else { (key, k) };
             match self.external_compare(ast::CmpOp::Eq, l, r) {
                 Flow::Value(v) if v.truthy() => return Ok(Some(i)),
                 Flow::Value(_) => {}
@@ -7993,7 +8008,8 @@ impl<'s> Interp<'s> {
     /// plain key in a dict that holds such keys: one `==` question per key.
     fn outside_key_item(&mut self, obj: &Value, key: &Value) -> Option<R<Val>> {
         let Value::Dict(d) = obj else { return None };
-        if !(value::needs_code(key) || d.borrow().iter().any(|(k, _)| value::needs_code(k))) {
+        let asks = |k: &Value| value::needs_code(k) || self.is_outside(k);
+        if !asks(key) && !d.borrow().iter().any(|(k, _)| asks(k)) {
             return None;
         }
         let missing = |key: &Value| Abort::Raise {
@@ -9522,6 +9538,15 @@ impl<'s> Interp<'s> {
         v
     }
 
+    /// Notes that the call of `symbol` that just began runs with other
+    /// defaults or other code than the function has where it is written:
+    /// that it is the same in both versions says nothing about the result.
+    fn not_as_written(&mut self, symbol: &str) {
+        if let Some(call) = self.begun.last_mut().filter(|c| c.number.0 == symbol) {
+            call.stands = Some(None);
+        }
+    }
+
     fn made_for(&mut self, call: &Begun) -> Option<Value> {
         const MAX_ITEMS: usize = 5_000;
         let symbol = call.number.0.as_str();
@@ -10828,6 +10853,7 @@ impl<'s> Interp<'s> {
         watch::global_write();
         self.last_rebound = watch::writes();
         self.class_stores.insert(name.to_owned());
+        self.note_part(name);
         if self.snap.enums().record_def(class).is_some() {
             let makes = (self.making.last()).is_some_and(|m| m.class == class)
                 || (self.being_made.last()).is_some_and(|(made, _)| made == class);
@@ -11259,6 +11285,22 @@ impl<'s> Interp<'s> {
         }
         let raw = std::mem::take(&mut self.raw_next);
         let entry = depth == 0 && self.entry_next.take().is_some_and(|e| e == symbol);
+        let set = match self.pending_defaults.take() {
+            Some(set) => set,
+            None if self.parts_set && self.of_module_or_class(symbol) => {
+                match self.set_defaults_of(symbol) {
+                    Ok(set) => set,
+                    Err(why) => {
+                        self.not_as_written(symbol);
+                        return Ok(self.unknown(why));
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
+        if !set.is_empty() {
+            self.not_as_written(symbol);
+        }
         let mut captured = self.pending_capture.take();
         // A method of a local class held as a value (`x = property(g)`,
         // `C.g`) reads the variables its class kept.
@@ -11277,6 +11319,15 @@ impl<'s> Interp<'s> {
         let Some((def, root, module)) = self.snap.function(symbol) else {
             return Ok(self.unknown(format!("no source for {symbol}")));
         };
+        // What runs later looks at a function of a module again then.
+        if !set.is_empty()
+            && !self.of_module_or_class(symbol)
+            && (def.is_async || !def.decorator_list.is_empty())
+        {
+            return Ok(self.unknown(format!(
+                "defaults set on {symbol}, whose body runs later, are outside the simulation subset"
+            )));
+        }
         if captured.is_none()
             && !self.snap.is_method(symbol)
             && enclosing_function(self.snap, symbol).is_some()
@@ -11561,6 +11612,10 @@ impl<'s> Interp<'s> {
         let positional: Vec<&ast::ParameterWithDefault> =
             p.posonlyargs.iter().chain(p.args.iter()).collect();
         let keyword_only: Vec<&ast::ParameterWithDefault> = p.kwonlyargs.iter().collect();
+        let has_default = |p: &ast::ParameterWithDefault| {
+            let name = p.parameter.name.as_str();
+            (set.iter().find(|(n, _)| n == name)).map_or(p.default.is_some(), |(_, v)| v.is_some())
+        };
         let vararg = p.vararg.as_ref().map(|v| v.name.id.to_string());
         let kwarg = p.kwarg.as_ref().map(|v| v.name.id.to_string());
         let mut bound: Vec<(String, Val, Provenance, Option<String>)> = Vec::new();
@@ -11682,7 +11737,7 @@ impl<'s> Interp<'s> {
                         {
                             continue;
                         }
-                        match self.spread_param(&o, name, pd.default.is_some(), &mut asked) {
+                        match self.spread_param(&o, name, has_default(pd), &mut asked) {
                             Some(Some(v)) => {
                                 bound.push((name.to_owned(), v, Provenance::Computed, None));
                             }
@@ -11741,7 +11796,7 @@ impl<'s> Interp<'s> {
                     }
                 }
                 if given > positional.len() && vararg.is_none() {
-                    let defaults = positional.iter().filter(|p| p.default.is_some()).count();
+                    let defaults = positional.iter().filter(|p| has_default(p)).count();
                     let keywords = keyword_only
                         .iter()
                         .filter(|p| bound.iter().any(|b| b.0 == p.parameter.name.id.as_str()))
@@ -11788,7 +11843,11 @@ impl<'s> Interp<'s> {
                             .then(|| v.clone())
                             .flatten()
                     });
-                    match pd.default.as_deref() {
+                    if let Some((_, Some(v))) = set.iter().find(|(n, _)| *n == name) {
+                        bound.push((name, v.clone(), Provenance::Default, None));
+                        continue;
+                    }
+                    match pd.default.as_deref().filter(|_| has_default(pd)) {
                         Some(_) if evaluated.is_some() => {
                             bound.push((name, evaluated, Provenance::Default, None))
                         }
@@ -11807,7 +11866,7 @@ impl<'s> Interp<'s> {
                             };
                             let names: Vec<String> = all
                                 .iter()
-                                .filter(|p| p.default.is_none())
+                                .filter(|p| !has_default(p))
                                 .map(|p| p.parameter.name.id.to_string())
                                 .filter(|n| !bound.iter().any(|b| b.0 == *n))
                                 .collect();
@@ -15690,9 +15749,6 @@ impl<'s> Interp<'s> {
                             "attribute .{attr} of an object is outside the simulation subset"
                         )));
                     }
-                    if let Some(v) = self.code_attribute(o, attr) {
-                        return Ok(v);
-                    }
                     if let Some(v) = self.exception_attr(o, attr) {
                         return Ok(Some(v));
                     }
@@ -15721,25 +15777,10 @@ impl<'s> Interp<'s> {
                             msg: format!("'_thread._local' object has no attribute '{attr}'"),
                         });
                     }
-                    // `writer(log.debug)`: a logging method held in a value
-                    // logs nothing the run follows, as when called.
-                    if o.class == "logging.Logger" && LOGGER_NOOPS.contains(&attr) {
-                        return Ok(Some(builtin_func(&format!("logging.Logger.{attr}"))));
-                    }
-                    // What a program set up (`log.handlers`, `log.level`):
-                    // not known, the same for the same logger.
-                    if o.class == "logging.Logger" && LOGGER_STATE.contains(&attr) {
-                        let of = match o.get("name") {
-                            Some(Value::Str(n)) => format!("logging.getLogger('{n}').{attr}"),
-                            _ => format!("logging.Logger.{attr}"),
-                        };
-                        return Ok(self.external_name(&of));
-                    }
-                    if is_opaque_stdlib_object(&o.class) {
-                        return Ok(self.unknown(format!(
-                            "attribute .{attr} of a {} is outside the simulation subset",
-                            o.class
-                        )));
+                    if is_opaque_stdlib_object(&o.class)
+                        && let Some(v) = self.library_attribute(o, attr)
+                    {
+                        return Ok(v);
                     }
                     if let Some(got) = self.getattr_hook(o, attr) {
                         return got;
@@ -15910,7 +15951,23 @@ impl<'s> Interp<'s> {
                     let Some(key) = self.eval(f, &s.slice, depth)? else {
                         return Ok(None);
                     };
-                    let found = as_str(&key).and_then(|k| self.snap.enums().member(&class, k));
+                    let mut found = as_str(&key).and_then(|k| self.snap.enums().member(&class, k));
+                    // A name from outside the analyzed code: a question for
+                    // each name of the class.
+                    if self.is_outside(&key) {
+                        let index = self.snap.enums();
+                        let names: Vec<Value> = (index.classes.get(&class).into_iter())
+                            .flat_map(|def| &def.members)
+                            .map(|m| Value::str(&m.name))
+                            .collect();
+                        let at = match self.find_item(&names, &key) {
+                            Ok(at) => at,
+                            Err(e) => return self.flow(e),
+                        };
+                        found = at
+                            .and_then(|i| as_str(&names[i]))
+                            .and_then(|k| index.member(&class, k));
+                    }
                     return match found {
                         Some(m) => Ok(Some(m)),
                         None => Err(Abort::Raise {
@@ -17208,10 +17265,14 @@ impl<'s> Interp<'s> {
         let named = |me: &mut Self, name: &str| -> R<Option<Val>> {
             Ok(match mapping {
                 Some(m) => Some(me.subscript(m.clone(), Value::str(name), depth)?),
-                None => kwargs
-                    .iter()
-                    .find(|(k, _)| k == name)
-                    .map(|(_, v)| Some(v.clone())),
+                None => match kwargs.iter().find(|(k, _)| k == name) {
+                    Some((_, v)) => Some(Some(v.clone())),
+                    // `text.format(**row)` with a mapping from outside.
+                    None => match kwargs.iter().find(|(k, _)| k == SPREAD) {
+                        Some((_, m)) => Some(me.subscript(m.clone(), Value::str(name), depth)?),
+                        None => None,
+                    },
+                },
             })
         };
         while i < chars.len() {
@@ -18014,6 +18075,11 @@ impl<'s> Interp<'s> {
         }
         if spec.is_empty() {
             return self.text_value(v, false);
+        }
+        // As `f"{v:.2f}"`.
+        if self.is_outside(v) {
+            let piece = Value::tuple(vec![Value::str(&format!(":{spec}")), v.clone()]);
+            return Ok(self.text_of(vec![piece]));
         }
         if self.bases_known(v) && !self.snap.enums().class_binds(class, "__format__") {
             return Err(Abort::Raise {
@@ -19789,6 +19855,12 @@ impl<'s> Interp<'s> {
                         kwargs.push((k.clone(), v.clone()));
                     }
                 }
+                if self.parts_set && !self.one_function(func) {
+                    match self.set_defaults(func) {
+                        Ok(set) => self.pending_defaults = Some(set),
+                        Err(why) => return Ok(self.unknown(why)),
+                    }
+                }
                 self.raw_next = func.raw;
                 self.pending_capture = Some(func.captured.clone());
                 self.invoke(&func.symbol, Binding::Call { args: all, kwargs }, depth + 1)
@@ -20449,8 +20521,13 @@ impl<'s> Interp<'s> {
         };
         // The simulation keeps one class by a name: a second one with
         // variables or values of its own would change the first.
+        let of_class = |k: &String| {
+            (k.strip_prefix(symbol.as_str())).is_some_and(|rest| rest.starts_with('.'))
+        };
         if self.local_classes.contains_key(&symbol)
-            && (!rec.class_exprs.is_empty() || free.iter().any(reads))
+            && (!rec.class_exprs.is_empty()
+                || free.iter().any(reads)
+                || self.module_state.keys().any(of_class))
         {
             return Ok(Some(format!(
                 "class {name} is defined a second time in the run, which is outside the simulation subset"
@@ -20787,9 +20864,6 @@ impl<'s> Interp<'s> {
                         Err(why) => self.unknown(why),
                     }));
                 }
-                if let Some(v) = self.code_attribute(o, name) {
-                    return Ok(Some(v));
-                }
                 if let Some(base) = self.outside_init_shadows(o, name) {
                     return Ok(Some(self.set_outside(o, name, &base)));
                 }
@@ -20910,6 +20984,9 @@ impl<'s> Interp<'s> {
                             "attribute .{name} of a builtin {} is outside the simulation subset",
                             o.class_name()
                         ))))
+                    }
+                    None if is_opaque_stdlib_object(&o.class) => {
+                        Ok(self.library_attribute(o, name))
                     }
                     None => Ok(None),
                 }
@@ -24027,7 +24104,7 @@ impl<'s> Interp<'s> {
                 }
                 ("sort", []) => {
                     let items = l.borrow().clone();
-                    if items.iter().any(value::holds_outside) {
+                    if items.iter().any(|v| self.needs_answers(v)) {
                         let keyed = items.into_iter().map(|x| (x.clone(), x)).collect();
                         return Some(self.sort_keyed(keyed, false).map(|sorted| {
                             *l.borrow_mut() = sorted?;
@@ -24587,6 +24664,11 @@ impl<'s> Interp<'s> {
             ("hasattr", [Value::Object(o), Value::Str(name)]) if self.generated(&o.class, name) => {
                 Ok(Some(Value::Bool(true)))
             }
+            ("hasattr", [Value::Object(o), Value::Str(name)])
+                if code_objects::library_attrs(&o.class).is_some_and(|a| a.contains(&&**name)) =>
+            {
+                Ok(Some(Value::Bool(true)))
+            }
             // Of a function decorators from outside made something of.
             ("hasattr", [Value::Func(f), Value::Str(name)])
                 if let Some(made) = self.asked_outside(f, name, depth)? =>
@@ -24828,22 +24910,24 @@ impl<'s> Interp<'s> {
             }
             // Of a value from outside the analyzed code: not known, but
             // the same whenever it is made from the same value.
-            ("int" | "float" | "len" | "abs" | "round", [v @ Value::Object(o)])
-                if value::is_external(&o.class) =>
+            ("int" | "float" | "len" | "abs" | "round", [v @ Value::Object(_)])
+                if self.is_outside(v) =>
             {
                 Ok(self.external_text(builtin, vec![v.clone()]))
             }
-            ("int", [v @ Value::Object(o), base @ Value::Int(_)])
-                if value::is_external(&o.class) =>
-            {
+            ("int", [v @ Value::Object(_), base @ Value::Int(_)]) if self.is_outside(v) => {
                 Ok(self.external_text("int", vec![v.clone(), base.clone()]))
             }
-            ("round", [v @ Value::Object(o), Value::None]) if value::is_external(&o.class) => {
+            // `int(text, base)` with a base from outside.
+            ("int", [text, base])
+                if self.is_outside(base) && (as_str(text).is_some() || self.is_outside(text)) =>
+            {
+                Ok(self.external_text("int", vec![text.clone(), base.clone()]))
+            }
+            ("round", [v @ Value::Object(_), Value::None]) if self.is_outside(v) => {
                 Ok(self.external_text("round", vec![v.clone()]))
             }
-            ("round", [v @ Value::Object(o), n @ Value::Int(_)])
-                if value::is_external(&o.class) =>
-            {
+            ("round", [v @ Value::Object(_), n @ Value::Int(_)]) if self.is_outside(v) => {
                 Ok(self.external_text("round", vec![v.clone(), n.clone()]))
             }
             ("abs", [v @ Value::Object(_)]) if self.has_method(v, "__abs__") => {
@@ -25520,7 +25604,7 @@ impl<'s> Interp<'s> {
         // A question for each pair with a value from outside: only for a few.
         const MAX_ASKED: usize = 6;
         self.note_order("sorted", &keyed, reverse);
-        let asks = keyed.len() <= MAX_ASKED || !keyed.iter().any(|(k, _)| value::holds_outside(k));
+        let asks = keyed.len() <= MAX_ASKED || !keyed.iter().any(|(k, _)| self.needs_answers(k));
         for i in 1..keyed.len() {
             let mut j = i;
             while j > 0 {
@@ -26419,7 +26503,7 @@ impl<'s> Interp<'s> {
     fn extreme(&mut self, min: bool, items: &[Value]) -> R<Val> {
         // `min(loc.count(), limit)` with a value from outside the analyzed
         // code: each pair with it is a question (`?... < 8`), as `<` is.
-        if items.len() <= MAX_ASKED_ITEMS && items.iter().any(value::holds_outside) {
+        if items.len() <= MAX_ASKED_ITEMS && items.iter().any(|v| self.needs_answers(v)) {
             let op = if min { ast::CmpOp::Lt } else { ast::CmpOp::Gt };
             let mut best = items[0].clone();
             for item in &items[1..] {
@@ -28131,7 +28215,7 @@ impl<'s> Interp<'s> {
                 self.note_order(builtin, &keyed, false);
                 let mut best = 0;
                 let asks = keyed.len() <= MAX_ASKED_ITEMS
-                    || !keyed.iter().any(|(k, _)| value::holds_outside(k));
+                    || !keyed.iter().any(|(k, _)| self.needs_answers(k));
                 for i in 1..keyed.len() {
                     let (op, asked) = if builtin == "min" {
                         (value::CmpOp::Lt, ast::CmpOp::Lt)
@@ -29817,6 +29901,12 @@ impl<'s> Interp<'s> {
                             msg: format!("'{}' object has no attribute 'levelno'", v.type_name()),
                         })
                     }
+                    None if o.class == code_objects::CODE
+                        && method == "replace"
+                        && args.is_empty() =>
+                    {
+                        Ok(self.replaced_code(o, &kwargs))
+                    }
                     None if is_opaque_stdlib_object(&o.class) => Ok(self.unknown(format!(
                         "calling {method}() of a {} is outside the simulation subset",
                         o.class
@@ -30340,11 +30430,14 @@ impl<'s> Interp<'s> {
         };
         // Paths and escapes of text from outside the analyzed code: a
         // value named by the call, like the text of such values.
-        let outside = |v: &Value| matches!(v, Value::Object(o) if value::is_external(&o.class));
+        let of_args: Vec<bool> = args.iter().map(|v| self.is_outside(v)).collect();
         if TEXT_CALLS.contains(&name)
             && kwargs.is_empty()
-            && args.iter().any(outside)
-            && args.iter().all(|a| outside(a) || as_str(a).is_some())
+            && of_args.contains(&true)
+            && args
+                .iter()
+                .zip(&of_args)
+                .all(|(a, of)| *of || as_str(a).is_some())
         {
             return Ok(self.external_text(name, args));
         }
@@ -30353,7 +30446,7 @@ impl<'s> Interp<'s> {
         if matches!(name, "os.path.join" | "posixpath.join")
             && kwargs.is_empty()
             && let [first, rest @ ..] = args.as_slice()
-            && outside(first)
+            && self.is_outside(first)
             && let Some(part) = rest.iter().find(|p| as_str(p).is_none())
             && !matches!(part, Value::Object(_) | Value::Bytes(_))
         {
@@ -30432,7 +30525,8 @@ impl<'s> Interp<'s> {
                     == super::isoformat::Read::Aware)
         };
         if name.ends_with(".fromisoformat")
-            && (args.iter().any(outside) || args.iter().any(aware) && kwargs.is_empty())
+            && (args.iter().any(|v| self.is_outside(v))
+                || args.iter().any(aware) && kwargs.is_empty())
         {
             let args: Vec<Val> = args.into_iter().map(Some).collect();
             let kwargs: Vec<(String, Val)> =
@@ -35867,6 +35961,7 @@ fn is_opaque_stdlib_object(class: &str) -> bool {
             | DEFERRED_CM
             | DEFERRED_ASYNC_CM
             | "traceback"
+            | code_objects::CODE
     )
 }
 

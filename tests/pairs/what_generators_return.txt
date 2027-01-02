@@ -44,4 +44,4 @@ def unknown_end(n: int):
 m.early: same output_changed
 m.returns: output_changed
 m.same: same
-m.unknown_end: unknown
+m.unknown_end: same unknown

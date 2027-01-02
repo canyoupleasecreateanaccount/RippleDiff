@@ -65,8 +65,27 @@ impl Way {
     /// The way through `def` to the first statement that calls its variable
     /// `name` (`return f(*args)` in what a decorator puts around `f`).
     pub fn to_call(def: &StmtFunctionDef, name: &str) -> Option<Way> {
+        Way::to_call_by(
+            def,
+            &|f| matches!(f, Expr::Name(n) if n.id.as_str() == name),
+        )
+    }
+
+    /// The way through `def` to the first statement that calls the function
+    /// `name` (`name(x)`) or the method of that name (`self.name(x)`).
+    pub fn to_call_of(def: &StmtFunctionDef, name: &str) -> Option<Way> {
+        Way::to_call_by(def, &|f| match f {
+            Expr::Name(n) => n.id.as_str() == name,
+            Expr::Attribute(a) => a.attr.as_str() == name,
+            _ => false,
+        })
+    }
+
+    /// The way through `def` to the first statement with a call of what
+    /// `is_it` tells.
+    fn to_call_by(def: &StmtFunctionDef, is_it: &dyn Fn(&Expr) -> bool) -> Option<Way> {
         struct Calls<'c> {
-            name: &'c str,
+            is_it: &'c dyn Fn(&Expr) -> bool,
             around: Vec<usize>,
             found: HashSet<usize>,
         }
@@ -81,7 +100,7 @@ impl Way {
             }
             fn visit_expr(&mut self, expr: &'a Expr) {
                 if let Expr::Call(c) = expr
-                    && matches!(&*c.func, Expr::Name(n) if n.id.as_str() == self.name)
+                    && (self.is_it)(&c.func)
                 {
                     self.found.extend(self.around.last());
                 }
@@ -89,7 +108,7 @@ impl Way {
             }
         }
         let mut calls = Calls {
-            name,
+            is_it,
             around: Vec::new(),
             found: HashSet::default(),
         };
@@ -334,6 +353,25 @@ def inner(*args):
         assert_eq!(lines(source, to("f")), Some(vec![2, 3, 5, 6, 7]));
         assert_eq!(lines(source, to("find")), Some(vec![2]));
         assert_eq!(lines(source, to("g")), None);
+    }
+
+    #[test]
+    fn a_way_to_the_call_of_a_method() {
+        let source = "\
+def run(self, items):
+    if not items:
+        return None
+    for item in items:
+        self.log(item)
+        self.store(item)
+    return finish(items)
+";
+        let to = |name: &'static str| {
+            move |def: &StmtFunctionDef, _: &HashMap<usize, usize>| Way::to_call_of(def, name)
+        };
+        assert_eq!(lines(source, to("store")), Some(vec![2, 4, 5, 6]));
+        assert_eq!(lines(source, to("finish")), Some(vec![2, 4, 7]));
+        assert_eq!(lines(source, to("items")), None);
     }
 
     #[test]
